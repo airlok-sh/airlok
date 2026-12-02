@@ -4,7 +4,9 @@
     aiagent.py report        — JSON для отметки сервера в дашборде (healthcheck.sh); {} — агента нет
     aiagent.py status        — то же словами, для человека
     aiagent.py logged-in     — код 0, если Claude вошёл в аккаунт: условие запуска службы Remote Control
-    aiagent.py prepare [--bypass] — от пользователя ai: ответы на вопросы первого запуска в настройках Claude
+    aiagent.py prepare [--mode РЕЖИМ] — от пользователя ai: ответы на вопросы первого запуска в настройках Claude
+    aiagent.py write-rules   — от пользователя ai: блок правил Airlok в ~/.claude/CLAUDE.md (текст — на stdin)
+    aiagent.py create-project ИМЯ [ВЛАДЕЛЕЦ/РЕПОЗИТОРИЙ] — от пользователя ai: проект в ~/projects (токен — на stdin)
     aiagent.py login-start   — начать вход в Claude: JSON со ссылкой для дашборда
     aiagent.py login-code    — передать Claude код со страницы claude.ai (код — на stdin): JSON с итогом
     aiagent.py install-claude-ipv4 — от пользователя ai: поставить Claude Code по IPv4 (запасной путь установки)
@@ -12,6 +14,7 @@
 
 Ставит агента ai-agent.sh. Содержимое сессий отчёт не читает: только версии, вход и состояние службы.
 """
+import base64
 import hashlib
 import json
 import os
@@ -48,6 +51,175 @@ LOGIN_CODE = re.compile(r"^[A-Za-z0-9._~#=+/-]{8,1024}$")
 LOGIN_REFUSED = re.compile(r"Couldn't log in:\s*(.+)")
 # Вопросы Remote Control в строку (readline): на них отвечает y, после входа из дашборда.
 RC_QUESTIONS = (re.compile(r"Enable Remote Control\? \(y/n\)\s*$"), re.compile(r"Trust .+\? \[y/N\]\s*$"))
+
+
+MODES = ("default", "acceptEdits", "auto", "bypassPermissions", "plan")
+# Правила Airlok для Claude — помеченный блок в его пользовательском CLAUDE.md: всё, что вне блока, — человека и
+# самого Claude, это не трогаем. Текст блока человек видит и меняет в кабинете.
+RULES_START = "<!-- airlok:начало — этот блок ставит Airlok; его видно и можно поменять в кабинете: «ИИ на сервере» → «Правила» -->"
+RULES_START_PREFIX = "<!-- airlok:начало"
+RULES_END = "<!-- airlok:конец -->"
+PROJECT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+MAX_PROJECTS = 50
+# Репозиториев внутри одного проекта из нескольких: микросервисы, фронт и бэкенд.
+MAX_REPOS = 20
+
+
+def conf_mode(conf):
+    """Режим Remote Control из ai.env; старые настройки знали только «без подтверждений»."""
+    mode = conf.get("AI_MODE", "")
+    if mode in MODES:
+        return mode
+    return "bypassPermissions" if conf.get("AI_BYPASS") == "1" else "default"
+
+
+def rules_split(text):
+    """(до блока, тело блока или None, после блока)."""
+    i = text.find(RULES_START_PREFIX)
+    j = text.find(RULES_END, i) if i >= 0 else -1
+    if i < 0 or j < 0:
+        return text, None, ""
+    head_end = text.find("-->", i) + 3
+    return text[:i], text[head_end:j].strip(), text[j + len(RULES_END):]
+
+
+def write_rules(home, rules):
+    """Пишет блок правил Airlok в ~/.claude/CLAUDE.md; пустой текст убирает блок. От пользователя ai."""
+    path = os.path.join(home, ".claude", "CLAUDE.md")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as f:
+            current = f.read()
+    except FileNotFoundError:
+        current = ""
+    before, body, after = rules_split(current)
+    if body is None:
+        before, after = "", ("\n\n" + current.strip("\n") + "\n") if current.strip() else "\n"
+    rules = rules.replace("\r\n", "\n").strip()
+    block = f"{RULES_START}\n{rules}\n{RULES_END}" if rules else ""
+    text = (before + block + after).strip("\n") + "\n" if (before + block + after).strip() else ""
+    tmp = f"{path}.airlok-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def rules_sha(home):
+    """sha256 тела блока правил на сервере: дашборд сверяет его со своим текстом. None — блока нет."""
+    try:
+        with open(os.path.join(home, ".claude", "CLAUDE.md"), encoding="utf-8") as f:
+            body = rules_split(f.read())[1]
+    except OSError:
+        return None
+    return hashlib.sha256(body.encode("utf-8")).hexdigest() if body else None
+
+
+def clean_remote(url):
+    """Адрес репозитория без логина и пароля: их в дашборд не отдаём."""
+    return re.sub(r"//[^/@\s]+@", "//", url.strip())[:300]
+
+
+def git_out(home, path, *args):
+    res = run(["git", "-C", path, *args], home, timeout=10)
+    return res[1].strip() if res and res[0] == 0 else ""
+
+
+def is_repo(path):
+    return os.path.exists(os.path.join(path, ".git"))
+
+
+def subdirs(path):
+    try:
+        return sorted(n for n in os.listdir(path) if not n.startswith(".") and os.path.isdir(os.path.join(path, n)))
+    except OSError:
+        return []
+
+
+def repo_info(home, path):
+    info = {
+        # symbolic-ref знает ветку и до первого коммита; без ветки (detached) — коммит.
+        "branch": (git_out(home, path, "symbolic-ref", "--short", "-q", "HEAD") or git_out(home, path, "rev-parse", "--short", "HEAD"))[:100],
+        "remote": clean_remote(git_out(home, path, "remote", "get-url", "origin")),
+        "committed_at": git_out(home, path, "log", "-1", "--format=%cI")[:40],
+        "dirty": bool(git_out(home, path, "status", "--porcelain", "--untracked-files=no")),
+    }
+    return {k: v for k, v in info.items() if v != ""}
+
+
+def projects(home):
+    """Проекты — папки в ~/projects: имя и, если это git, ветка, репозиторий, последний коммит и есть ли
+    несохранённые правки. Папка без своего git с репозиториями внутри — проект из нескольких: о каждом из них
+    то же самое. Содержимого файлов дашборд не получает."""
+    root = os.path.join(home, WORKDIR)
+    out = []
+    for name in subdirs(root)[:MAX_PROJECTS]:
+        path = os.path.join(root, name)
+        item = {"name": name[:64]}
+        if is_repo(path):
+            item.update(repo_info(home, path))
+        else:
+            inner = [n for n in subdirs(path) if is_repo(os.path.join(path, n))][:MAX_REPOS]
+            if inner:
+                item["repos"] = [{"name": n[:64], **repo_info(home, os.path.join(path, n))} for n in inner]
+        out.append(item)
+    return out
+
+
+def create_project(home, name, repo="", token="", into=""):
+    """Новый проект в ~/projects: пустой (git init) или клон репозитория GitHub. into — проект из нескольких
+    репозиториев: репозиторий ложится в его папку, а нет папки — она создаётся с CLAUDE.md о том, как
+    репозитории связаны. Токен — на чтение одного репозитория, живёт час; он уходит в git через окружение, а не
+    в аргументы и не в .git/config."""
+    if not PROJECT_NAME.match(name) or into and not PROJECT_NAME.match(into):
+        raise RuntimeError("имя проекта и папки — латиница, цифры, точка, дефис и подчёркивание, до 64 знаков")
+    if repo and not GITHUB_REPO.match(repo):
+        raise RuntimeError("репозиторий GitHub — в виде владелец/имя")
+    root = os.path.join(home, WORKDIR)
+    os.makedirs(root, exist_ok=True)
+    parent, new_parent = root, False
+    if into:
+        parent = os.path.join(root, into)
+        if os.path.islink(parent) or os.path.lexists(parent) and not os.path.isdir(parent):
+            raise RuntimeError(f"{into} в ~/{WORKDIR} — не папка проекта")
+        if is_repo(parent):
+            raise RuntimeError(f"проект {into} сам — git-репозиторий: добавлять репозитории можно в проект из нескольких")
+        if not os.path.exists(parent):
+            os.makedirs(parent)
+            new_parent = True
+            with open(os.path.join(parent, "CLAUDE.md"), "w", encoding="utf-8") as f:
+                f.write(f"# {into}\n\nПроект из нескольких репозиториев: каждый — своя папка здесь, со своим git. Опиши, как они "
+                        "связаны: что делает каждый, порты, переменные окружения и порядок запуска.\n")
+    path = os.path.join(parent, name)
+    if os.path.lexists(path):
+        raise RuntimeError(f"в проекте {into} уже есть {name}" if into else f"проект {name} уже есть")
+    try:
+        make_repo(path, name, repo, token, into)
+    except Exception:
+        if new_parent:
+            shutil.rmtree(parent, ignore_errors=True)
+        raise
+
+
+def make_repo(path, name, repo, token, into):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if repo:
+        if token:
+            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                       GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}")
+        p = subprocess.run(["git", "clone", "--quiet", f"https://github.com/{repo}.git", path], env=env,
+                           capture_output=True, text=True, timeout=900, check=False)
+        if p.returncode != 0:
+            shutil.rmtree(path, ignore_errors=True)
+            lines = [line for line in p.stderr.splitlines() if line.strip()]
+            raise RuntimeError("git не склонировал репозиторий: " + (lines[-1] if lines else f"код {p.returncode}"))
+        return
+    os.makedirs(path)
+    subprocess.run(["git", "init", "-q", "-b", "main", path], env=env, capture_output=True, timeout=30, check=True)
+    about = f"Новый репозиторий проекта {into}." if into else "Новый проект."
+    with open(os.path.join(path, "CLAUDE.md"), "w", encoding="utf-8") as f:
+        f.write(f"# {name}\n\n{about} Опиши здесь, что это, как его запускать и что важно знать, когда разберёшься.\n")
 
 
 def read_conf(path=CONF):
@@ -167,12 +339,15 @@ def cache_fresh(cache, tools, now, remote):
     return cache.get("tools_set") == tools and isinstance(cache.get("at"), (int, float)) and 0 <= now - cache["at"] < ttl
 
 
-def build_report(conf, versions, login, remote, latest=None):
+def build_report(conf, versions, login, remote, latest=None, extra=None):
     tools = chosen_tools(conf)
+    mode = conf_mode(conf)
     report = {
         "tools": {t: versions.get(t) for t in tools},
         "sudo": conf.get("AI_SUDO") == "1",
-        "bypass": conf.get("AI_BYPASS") == "1",
+        "bypass": mode == "bypassPermissions",
+        "mode": mode,
+        **(extra or {}),
     }
     if "claude" in tools:
         report["login"] = login
@@ -211,10 +386,16 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
             "versions": {t: tool_version(home, t) for t in tools},
             "login": login_state(home) if "claude" in tools else "no",
             "latest": claude_latest() if "claude" in tools else None,
+            "projects": projects(home),
         }
         if cache_path:
             save_cache(cache_path, cache)
-    return build_report(conf, cache.get("versions") or {}, cache.get("login", "unknown"), remote, cache.get("latest"))
+    # Хеш правил — каждую минуту: после «Сохранить» в кабинете дашборд должен увидеть, что они на сервере.
+    extra = {"projects": cache.get("projects") or []}
+    sha = rules_sha(home)
+    if sha:
+        extra["rules"] = sha
+    return build_report(conf, cache.get("versions") or {}, cache.get("login", "unknown"), remote, cache.get("latest"), extra)
 
 
 def load_json(path):
@@ -234,10 +415,10 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
-def prepare(home, bypass):
+def prepare(home, mode="default"):
     """Ответы на вопросы первого запуска — заранее, в настройках Claude, как подсказывает он сам: доверие
-    к ~/projects, согласие на Remote Control и, если человек выбрал, на работу без подтверждений.
-    Запускается от пользователя ai: root по ссылкам в чужой домашней папке не пишет."""
+    к ~/projects, согласие на Remote Control и, если человек выбрал, на работу без подтверждений или в
+    режиме «Авто». Запускается от пользователя ai: root по ссылкам в чужой домашней папке не пишет."""
     path = os.path.join(home, ".claude.json")
     conf = load_json(path)
     projects = conf.get("projects") if isinstance(conf.get("projects"), dict) else {}
@@ -245,11 +426,12 @@ def prepare(home, bypass):
     project = projects.get(workdir) if isinstance(projects.get(workdir), dict) else {}
     projects[workdir] = {**project, "hasTrustDialogAccepted": True}
     save_json(path, {**conf, "projects": projects, "remoteDialogSeen": True})
-    if bypass:
+    consent = {"bypassPermissions": "skipDangerousModePermissionPrompt", "auto": "skipAutoPermissionPrompt"}.get(mode)
+    if consent:
         settings_dir = os.path.join(home, ".claude")
         os.makedirs(settings_dir, mode=0o700, exist_ok=True)
         settings = os.path.join(settings_dir, "settings.json")
-        save_json(settings, {**load_json(settings), "skipDangerousModePermissionPrompt": True})
+        save_json(settings, {**load_json(settings), consent: True})
 
 
 CLAUDE_DOWNLOADS = "https://downloads.claude.ai/claude-code-releases"
@@ -391,7 +573,7 @@ def login_start(conf, wait=40, step=1.0):
     home, why = claude_ready(conf)
     if not home:
         return {"status": "failed", "message": why}
-    prep = [sys.executable, os.path.abspath(__file__), "prepare"] + (["--bypass"] if conf.get("AI_BYPASS") == "1" else [])
+    prep = [sys.executable, os.path.abspath(__file__), "prepare", "--mode", conf_mode(conf)]
     if not run(prep, home):
         return {"status": "failed", "message": "не удалось записать настройки Claude"}
     claude = os.path.join(home, ".local", "bin", "claude")
@@ -513,7 +695,27 @@ def main(argv):
         return 0 if home and login_state(home) == "yes" else 1
     elif cmd == "prepare":
         home = os.path.expanduser("~")
-        prepare(home, "--bypass" in argv[2:])
+        mode = argv[argv.index("--mode") + 1] if "--mode" in argv[2:-1] else ("bypassPermissions" if "--bypass" in argv[2:] else "default")
+        prepare(home, mode if mode in MODES else "default")
+    elif cmd == "write-rules":
+        write_rules(os.path.expanduser("~"), sys.stdin.read(65536))
+    elif cmd == "create-project":
+        args, into = argv[2:], ""
+        if "--into" in args:
+            i = args.index("--into")
+            into = args[i + 1] if i + 1 < len(args) else ""
+            args = args[:i] + args[i + 2:]
+        if not args or not into and "--into" in argv:
+            print("использование: aiagent.py create-project ИМЯ [ВЛАДЕЛЕЦ/РЕПОЗИТОРИЙ] [--into ПРОЕКТ]", file=sys.stderr)
+            return 2
+        name = args[0]
+        try:
+            create_project(os.path.expanduser("~"), name, args[1] if len(args) > 1 else "", sys.stdin.read(4096).strip(), into)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            print(f"проект не создался: {e}", file=sys.stderr)
+            return 1
+        where = f"{into}/{name}" if into else name
+        print(f"Проект {where} готов: ~/{WORKDIR}/{where}")
     elif cmd == "install-claude-ipv4":
         try:
             version = install_claude_ipv4(os.path.expanduser("~"))

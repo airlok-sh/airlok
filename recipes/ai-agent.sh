@@ -2,7 +2,9 @@
 # Сервер под ИИ-агента: отдельный пользователь ai, Claude Code, Codex или Gemini CLI и служба Remote
 # Control, чтобы управлять Claude с телефона или из браузера, пока ноутбук закрыт.
 #
-#   ai-agent.sh setup [--tools claude,codex,gemini] [--remove …] [--update claude] [--sudo|--no-sudo] [--bypass|--no-bypass]
+#   ai-agent.sh setup [--tools claude,codex,gemini] [--remove …] [--update claude] [--sudo|--no-sudo]
+#                     [--mode default|acceptEdits|auto|bypassPermissions|plan] [--rules-file ФАЙЛ]
+#                     [--project ИМЯ [--project-repo ВЛАДЕЛЕЦ/РЕПОЗИТОРИЙ --project-token-file ФАЙЛ] [--project-into ПРОЕКТ]]
 #   ai-agent.sh connect — войти в Claude и запустить Remote Control (человек, в терминале)
 #   ai-agent.sh status  — что стоит и работает ли Remote Control
 #   ai-agent.sh unit    — переписать службу по /etc/airlok/ai.env (так делает update.sh)
@@ -43,9 +45,21 @@ as_ai() {
 # prepare_claude — ответы на вопросы первого запуска в настройках Claude (aiagent.py prepare): доверие
 # к ~/projects, Remote Control и, если выбрано, работа без подтверждений.
 prepare_claude() {
-	local opts=()
-	[[ $(conf_value "$AI_CONF" AI_BYPASS) == 1 ]] && opts+=(--bypass)
-	as_ai python3 "$RECIPES_DIR/aiagent.py" prepare "${opts[@]}" || note "не удалось записать настройки Claude: он задаст вопросы сам"
+	as_ai python3 "$RECIPES_DIR/aiagent.py" prepare --mode "$(ai_mode)" || note "не удалось записать настройки Claude: он задаст вопросы сам"
+}
+
+# ai_mode — режим Remote Control для новых сессий; старые настройки знали только «без подтверждений».
+MODES_RE='^(default|acceptEdits|auto|bypassPermissions|plan)$'
+ai_mode() {
+	local mode
+	mode=$(conf_value "$AI_CONF" AI_MODE)
+	if [[ $mode =~ $MODES_RE ]]; then
+		echo "$mode"
+	elif [[ $(conf_value "$AI_CONF" AI_BYPASS) == 1 ]]; then
+		echo bypassPermissions
+	else
+		echo default
+	fi
 }
 
 # merge_tools БЫЛО НОВОЕ — объединение списков в постоянном порядке.
@@ -301,9 +315,10 @@ install_tools() {
 # ~/projects: доверие к домашней Claude не запоминает. Без входа в аккаунт служба не стартует
 # (ExecCondition), а не перезапускается по кругу. Возвращает 0, если служба изменилась.
 write_unit() {
-	local home args="remote-control"
+	local home args="remote-control" mode
 	home=$(ai_home)
-	[[ $(conf_value "$AI_CONF" AI_BYPASS) == 1 ]] && args+=" --permission-mode bypassPermissions"
+	mode=$(ai_mode)
+	[[ $mode == default ]] || args+=" --permission-mode ${mode}"
 	write_if_changed "/etc/systemd/system/${AI_UNIT}.service" 0644 <<EOF || return 1
 [Unit]
 Description=airlok: Remote Control для Claude Code (пользователь ${AI_USER})
@@ -333,13 +348,14 @@ write_conf() {
 # ИИ-агент airlok: что поставлено. Меняет ai-agent.sh setup.
 AI_TOOLS=$1
 AI_SUDO=$2
-AI_BYPASS=$3
+AI_MODE=$3
+AI_BYPASS=$([[ $3 == bypassPermissions ]] && echo 1 || echo 0)
 EOF
 }
 
 setup() {
 	need_root
-	local tools="" remove="" update="" sudo="" bypass="" prev
+	local tools="" remove="" update="" sudo="" bypass="" mode="" rules_file="" project="" project_repo="" project_into="" token_file="" prev into=()
 	while (($#)); do
 		case $1 in
 		--tools)
@@ -357,6 +373,36 @@ setup() {
 			update=$2
 			shift
 			;;
+		--mode)
+			[[ ${2:-} =~ $MODES_RE ]] || die "после --mode — default, acceptEdits, auto, bypassPermissions или plan"
+			mode=$2
+			shift
+			;;
+		--rules-file)
+			[[ -r ${2:-} ]] || die "после --rules-file — файл с правилами для Claude"
+			rules_file=$2
+			shift
+			;;
+		--project)
+			[[ ${2:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "имя проекта — латиница, цифры, точка, дефис и подчёркивание"
+			project=$2
+			shift
+			;;
+		--project-repo)
+			[[ ${2:-} =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "после --project-repo — репозиторий GitHub: владелец/имя"
+			project_repo=$2
+			shift
+			;;
+		--project-into)
+			[[ ${2:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "после --project-into — имя проекта из нескольких репозиториев"
+			project_into=$2
+			shift
+			;;
+		--project-token-file)
+			[[ -r ${2:-} ]] || die "после --project-token-file — файл с токеном GitHub"
+			token_file=$2
+			shift
+			;;
 		--sudo) sudo=1 ;;
 		--no-sudo) sudo=0 ;;
 		--bypass) bypass=1 ;;
@@ -369,7 +415,13 @@ setup() {
 	[[ -n $prev || -n $tools || -n $remove || -n $update ]] || tools=claude
 	tools=$(drop_tools "$(merge_tools "$prev" "$tools")" "$remove")
 	sudo=${sudo:-$(conf_value "$AI_CONF" AI_SUDO)}
-	bypass=${bypass:-$(conf_value "$AI_CONF" AI_BYPASS)}
+	# --bypass и --no-bypass — от дашборда, который не знает режимов: «без подтверждений» включают и
+	# выключают, а другой выбранный режим не трогают.
+	if [[ -z $mode ]]; then
+		mode=$(ai_mode)
+		[[ $bypass == 1 ]] && mode=bypassPermissions
+		[[ $bypass == 0 && $mode == bypassPermissions ]] && mode=default
+	fi
 	# До всех изменений: иначе пользователь и пакеты встанут зря, а Claude всё равно не запустится.
 	if has_tool "$tools" claude && [[ ! -x $(ai_home)/.local/bin/claude ]] && ! claude_cpu_ok "$(uname -m)" /proc/cpuinfo; then
 		die "$CPU_MESSAGE"
@@ -392,8 +444,20 @@ setup() {
 		step "ИИ-агент: обновление Claude Code"
 		update_claude
 	fi
-	write_conf "$tools" "${sudo:-0}" "${bypass:-0}"
+	write_conf "$tools" "${sudo:-0}" "$mode"
 	rm -f "$AI_CACHE"
+	if [[ -n $rules_file ]]; then
+		as_ai python3 "$RECIPES_DIR/aiagent.py" write-rules <"$rules_file" || die "не удалось записать правила в ~/.claude/CLAUDE.md"
+		ok "правила для Claude — в $(ai_home)/.claude/CLAUDE.md"
+	fi
+	if [[ -n $project ]]; then
+		# --project-into — репозиторий в проект из нескольких: ~/projects/ПРОЕКТ/ИМЯ.
+		[[ -n $project_into ]] && into=(--into "$project_into") && project="${project_into}/${project}"
+		step "ИИ-агент: проект ${project}"
+		logged "Проект ${project}" as_ai python3 "$RECIPES_DIR/aiagent.py" create-project "${project##*/}" "$project_repo" "${into[@]}" <"${token_file:-/dev/null}" ||
+			die "$(why_failed "проект")"
+		ok "проект готов: $(ai_home)/projects/${project}"
+	fi
 
 	if ! has_tool "$tools" claude; then
 		echo

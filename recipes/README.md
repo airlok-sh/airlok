@@ -298,6 +298,10 @@ nginx пишет для каждого сайта отдельный лог `/va
 sudo /opt/airlok/recipes/ai-agent.sh setup --tools claude,codex,gemini   # или install.sh … --ai claude
 sudo /opt/airlok/recipes/ai-agent.sh setup --remove codex                 # убрать инструмент и выйти из его аккаунта
 sudo /opt/airlok/recipes/ai-agent.sh setup --update claude                # обновить Claude Code (по IPv4)
+sudo /opt/airlok/recipes/ai-agent.sh setup --mode auto                    # режим Remote Control для новых сессий
+sudo /opt/airlok/recipes/ai-agent.sh setup --rules-file rules.md          # правила для Claude в ~/.claude/CLAUDE.md
+sudo /opt/airlok/recipes/ai-agent.sh setup --project shop --project-repo acme/shop   # проект в ~/projects
+sudo /opt/airlok/recipes/ai-agent.sh setup --project api --project-repo acme/api --project-into shop   # репозиторий в проект из нескольких
 sudo /opt/airlok/recipes/ai-agent.sh connect                             # войти в Claude, в терминале
 sudo /opt/airlok/recipes/ai-agent.sh status
 ```
@@ -308,7 +312,9 @@ sudo /opt/airlok/recipes/ai-agent.sh status
 `--tools` добавляет инструменты, `--remove` убирает их: сначала выход из аккаунта (`claude auth logout`, `codex logout`,
 файлы входа Gemini), потом программа, а у Claude — и служба Remote Control; проекты в `~/projects` и история сессий
 остаются. Без `--tools` и `--remove` запуск меняет только права: `--sudo` и `--no-sudo` дают и забирают sudo без пароля,
-`--bypass` и `--no-bypass` — работу Claude без подтверждений. Неудача приходит в дашборд причиной словами («сервер
+`--mode` выбирает режим Remote Control для новых сессий (`default`, `acceptEdits`, `auto`, `bypassPermissions`, `plan` —
+как `--permission-mode` у Claude). `--bypass` и `--no-bypass` — прежний вид того же выбора: включают и выключают
+`bypassPermissions`, а другой выбранный режим не трогают; `--mode` важнее них. Неудача приходит в дашборд причиной словами («сервер
 загрузок ответил 403…», «нет связи с сервером загрузок»), а не путём к журналу.
 
 Для Claude Code ставится служба `airlok-ai-remote`: `claude remote-control` в tmux, в папке `/home/ai/projects`. Она не
@@ -327,13 +333,30 @@ Claude или с claude.ai/code. Нужна подписка Claude Pro или M
 `--update claude` (кнопка «Обновить до …» в дашборде) ставит её тем же путём по IPv4, убирает прежние сборки и
 перезапускает Remote Control; где IPv4 нет — обычным `claude update`.
 
+Remote Control один на сервер и работает со всеми проектами: каждый проект — папка в `~/projects`, Claude переходит в
+нужную сам. Как с ними обращаться, ему говорят правила — блок в `~/.claude/CLAUDE.md` пользователя `ai` между метками
+`<!-- airlok:начало … -->` и `<!-- airlok:конец -->`. `--rules-file` пишет текст из файла в этот блок (`aiagent.py
+write-rules`, от пользователя `ai`), пустой файл убирает блок; остальной файл не меняется. Текст по умолчанию и свой текст
+человека хранит дашборд («ИИ на сервере» → «Правила») и отправляет командой `ai_setup` с полем `rules`; в отметке агент
+передаёт sha256 блока (`rules`), и дашборд видит, тот ли текст на сервере. `--project ИМЯ` создаёт `~/projects/ИМЯ`
+(`aiagent.py create-project`): пустой — с `git init` и `CLAUDE.md`, с `--project-repo владелец/имя` — клон с GitHub.
+Проект из нескольких репозиториев (микросервисы, фронт и бэкенд) — папка без своего git, в которой каждый репозиторий —
+своя подпапка: `--project-into ПРОЕКТ` кладёт новый репозиторий в `~/projects/ПРОЕКТ/ИМЯ`, а нет папки — создаёт её с
+`CLAUDE.md`, где Claude опишет, как репозитории связаны. Claude читает `CLAUDE.md` и во всех папках выше рабочей, поэтому
+в любом репозитории проекта он видит общую картину. В проект, который сам git-репозиторий, другой не добавить.
+Токен к закрытому репозиторию приходит в команде (`project.token`): GitHub App Airlok выдаёт его на чтение одного
+репозитория и на час, агент кладёт его в файл на tmpfs (`--project-token-file`), а git получает его через
+`GIT_CONFIG_*` — не в аргументах процессов и не в `.git/config`. Список проектов (имя, ветка, адрес репозитория без
+логина, дата последнего коммита, есть ли несохранённые правки; у проекта из нескольких — то же о каждом репозитории внутри)
+агент присылает в отметке, без содержимого файлов.
+
 Вход из дашборда — команда `ai_login` из двух шагов. `start` запускает `claude auth login` в tmux и отдаёт ссылку
 (`aiagent.py login-start`), `code` вставляет код через буфер tmux со stdin — в аргументах процессов его не видно — и после
 входа перезапускает службу (`aiagent.py login-code`). Код без секрета, который остался у процесса на сервере (PKCE),
 бесполезен: дашборд по нему войти не может. Итоги шагов идут в `/agent/v1/ai-logins/{id}/result`.
 
-В отметке сервера агент передаёт дашборду только версии инструментов, вошёл ли Claude и состояние службы
-(`aiagent.py report`), без содержимого сессий. Из дашборда `setup` запускается командой `ai_setup`; строгий режим её и
+В отметке сервера агент передаёт дашборду только версии инструментов, вошёл ли Claude, состояние службы, режим, хеш
+правил и список проектов (`aiagent.py report`), без содержимого сессий и файлов. Из дашборда `setup` запускается командой `ai_setup`; строгий режим её и
 вход `ai_login` отклоняет — там всё делают на сервере.
 
 ## Let's Encrypt

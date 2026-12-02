@@ -54,6 +54,9 @@ PANEL_ENV=$RUN_DIR/panel.env
 # Запрос к базе из команды: в нём бывают данные из базы, поэтому тоже только tmpfs.
 DBQ_JSON=$RUN_DIR/dbquery.json
 KEYS_JSON=$RUN_DIR/sshkeys.json
+# Правила для Claude и токен GitHub для нового проекта ИИ-агента — тоже только на tmpfs и только на время команды.
+AI_RULES=$RUN_DIR/ai-rules.md
+AI_TOKEN=$RUN_DIR/ai-token
 ENV_ERR=$RUN_DIR/env.err
 CMD_LOG=$STATE_DIR/command.log
 # Долгая команда (публикация, перенос и копии данных) идёт в фоне, а агент тем временем берёт быстрые:
@@ -108,7 +111,7 @@ SELF_INODE=$(stat -c %i "$SELF" 2>/dev/null)
 # первого аргумента, последнее поле выкатки и перезапуска — 1, если они пришли. Запрос к базе
 # пишется во второй, ключи устройств — в третий: их поля целиком проверяют dbquery.py и sshkeys.py.
 PARSE_PY='
-import json, re, sys
+import json, os, re, sys
 
 UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
@@ -131,6 +134,8 @@ ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 # Домен из дашборда — ASCII, кириллица уже в punycode (xn--p1ai для .рф).
 DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
 SEALED = re.compile(r"^v1:[A-Za-z0-9+/=]{1,65536}$")
+PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 LOGIN_CODE = re.compile(r"^[A-Za-z0-9._~#=+/-]{8,1024}$")
 
 
@@ -213,6 +218,30 @@ if kind == "ai_setup":
         emit("bad", cid, "инструменты ИИ-агента — claude, codex или gemini")
     if any(t != "claude" for t in update):
         emit("bad", cid, "обновлять из дашборда умеет только Claude Code")
+    mode = a.get("mode", "")
+    if mode not in ("", "default", "acceptEdits", "auto", "bypassPermissions", "plan"):
+        emit("bad", cid, "режим Claude — default, acceptEdits, auto, bypassPermissions или plan")
+    # Правила и токен — в файлы на tmpfs: текст длинный, а токен не должен попасть в аргументы процессов.
+    rules = a.get("rules")
+    if rules is not None:
+        if not isinstance(rules, str) or len(rules) > 32768 or len(sys.argv) < 5:
+            emit("bad", cid, "правила для Claude — текст до 32 КБ")
+        with open(sys.argv[4], "w", encoding="utf-8") as f:
+            f.write(rules)
+    project = a.get("project")
+    name = repo = into = ""
+    if project is not None:
+        if not isinstance(project, dict) or not isinstance(project.get("name"), str) or not PROJECT.match(project["name"]):
+            emit("bad", cid, "имя проекта — латиница, цифры, точка, дефис и подчёркивание")
+        name, repo, token, into = project["name"], project.get("repo") or "", project.get("token") or "", project.get("into") or ""
+        if not isinstance(into, str) or (into and not PROJECT.match(into)):
+            emit("bad", cid, "проект для репозитория — латиница, цифры, точка, дефис и подчёркивание")
+        if not isinstance(repo, str) or (repo and not GITHUB_REPO.match(repo)) or not isinstance(token, str) or (token and not TOKEN.match(token)):
+            emit("bad", cid, "репозиторий проекта — GitHub, владелец/имя")
+        if token and len(sys.argv) >= 6:
+            fd = os.open(sys.argv[5], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(token)
     if set(tools) & set(remove):
         emit("bad", cid, "один инструмент нельзя и поставить, и убрать")
     sudo, bypass = a.get("sudo", False), a.get("bypass", False)
@@ -220,7 +249,8 @@ if kind == "ai_setup":
     if not isinstance(sudo, bool) or not isinstance(bypass, bool):
         emit("bad", cid, "поля sudo и bypass должны быть true или false")
     emit("ok", cid, "ai_setup", ",".join(t for t in known if t in tools),
-         "1" if sudo else "0", "1" if bypass else "0", ",".join(t for t in known if t in remove), "claude" if update else "")
+         "1" if sudo else "0", "1" if bypass else "0", ",".join(t for t in known if t in remove), "claude" if update else "",
+         mode, "1" if rules is not None else "", name, repo, into)
 # Вход в Claude из дашборда: start — показать ссылку, code — передать код со страницы claude.ai.
 # Код в shell не исполняется: он уходит в aiagent.py через stdin, и его формат проверяется и там.
 if kind == "ai_login":
@@ -957,13 +987,22 @@ run_update() {
 	exec "$SELF"
 }
 
-# run_ai_setup ID ИНСТРУМЕНТЫ SUDO BYPASS [УБРАТЬ] [ОБНОВИТЬ] — ИИ-агент на сервере (ai-agent.sh): поставить, убрать
-# и обновить инструменты. Опции sudo и bypass дашборд присылает всегда: что отмечено в его окне, то и ставится.
+# run_ai_setup ID ИНСТРУМЕНТЫ SUDO BYPASS [УБРАТЬ] [ОБНОВИТЬ] [РЕЖИМ] [ПРАВИЛА] [ПРОЕКТ] [РЕПОЗИТОРИЙ] [В ПРОЕКТ] — ИИ-агент на
+# сервере (ai-agent.sh): инструменты, режим Claude, правила для него и новый проект. Опции sudo и bypass дашборд
+# присылает всегда: что отмечено в его окне, то и ставится. Правила и токен проекта — в файлах на tmpfs.
 run_ai_setup() {
 	local id=$1 tools=$2 log=$CMD_LOG rc message="" args=()
 	[[ -n $2 ]] && args+=(--tools "$2")
 	[[ -n ${5:-} ]] && args+=(--remove "$5")
 	[[ -n ${6:-} ]] && args+=(--update "$6")
+	[[ -n ${7:-} ]] && args+=(--mode "$7")
+	[[ -n ${8:-} ]] && args+=(--rules-file "$AI_RULES")
+	if [[ -n ${9:-} ]]; then
+		args+=(--project "$9")
+		[[ -n ${10:-} ]] && args+=(--project-repo "${10}")
+		[[ -n ${11:-} ]] && args+=(--project-into "${11}")
+		[[ -s $AI_TOKEN ]] && args+=(--project-token-file "$AI_TOKEN")
+	fi
 	if [[ $3 == 1 ]]; then args+=(--sudo); else args+=(--no-sudo); fi
 	if [[ $4 == 1 ]]; then args+=(--bypass); else args+=(--no-bypass); fi
 	echo "команда ${id}: ИИ-агент (поставить: ${tools:-нет}, убрать: ${5:-нет}, обновить: ${6:-нет})"
@@ -1173,8 +1212,8 @@ stop_current() {
 handle() {
 	# CMD_KIND видит send_result: local, чтобы ключи, принятые посреди другой команды, не подменили её вид.
 	local f=() why details app="" flusher="" CMD_KIND=unknown
-	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON"
-	mapfile -d '' -t f < <(python3 -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" <"$1")
+	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN"
+	mapfile -d '' -t f < <(python3 -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" <"$1")
 	rm -f "$1"
 	[[ ${f[0]:-} == ok ]] && CMD_KIND=${f[2]:-unknown}
 	[[ -n ${f[1]:-} ]] && drop_result "${f[1]}"
@@ -1191,7 +1230,7 @@ handle() {
 	data_move) details="op=${f[3]} app=${f[4]}" ;;
 	ssh_password) details="login=${f[3]} user=${f[4]}" ;;
 	os_upgrade) details="action=${f[3]}" ;;
-	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-} update=${f[7]:-}" ;;
+	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-} update=${f[7]:-} mode=${f[8]:-} rules=${f[9]:-} project=${f[10]:-} repo=${f[11]:-} into=${f[12]:-}" ;;
 	ai_login) details="step=${f[3]}" ;;
 	*) details="" ;;
 	esac
@@ -1202,7 +1241,7 @@ handle() {
 	if ! why=$(python3 "$RECIPES_DIR/strict.py" check "${policy[@]}" 2>&1); then
 		audit refused "${f[1]}" "${f[2]}" "$details"
 		refuse "${f[1]}" "${f[2]}" "${why:-не удалось проверить настройки строгого режима}"
-		rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON"
+		rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN"
 		return
 	fi
 	audit accepted "${f[1]}" "${f[2]}" "$details"
@@ -1238,7 +1277,7 @@ handle() {
 	db_query) run_db_query "${f[1]}" ;;
 	ssh_keys) run_ssh_keys "${f[1]}" ;;
 	ssh_password) run_ssh_password "${f[1]}" "${f[3]}" "${f[4]}" ;;
-	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" ;;
+	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" "${f[9]:-}" "${f[10]:-}" "${f[11]:-}" "${f[12]:-}"; rm -f "$AI_RULES" "$AI_TOKEN" ;;
 	ai_login) run_ai_login "${f[1]}" "${f[3]}" "${f[4]:-}" ;;
 	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
 	os_upgrade)

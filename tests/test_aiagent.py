@@ -1,8 +1,12 @@
 """Отчёт об ИИ-агенте на сервере: python3 -m unittest discover tests"""
+import base64
+import hashlib
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,6 +57,8 @@ class ReportTest(unittest.TestCase):
             mock.patch.object(aiagent, "tool_version", side_effect=self.version),
             mock.patch.object(aiagent, "login_state", side_effect=self.login),
             mock.patch.object(aiagent, "claude_latest", side_effect=self.latest),
+            mock.patch.object(aiagent, "projects", return_value=[{"name": "shop"}]),
+            mock.patch.object(aiagent, "rules_sha", return_value=None),
         ]
         for p in patches:
             p.start()
@@ -82,8 +88,8 @@ class ReportTest(unittest.TestCase):
     def test_report(self):
         self.write_conf("# ИИ-агент\nAI_TOOLS=claude,gemini\nAI_SUDO=0\nAI_BYPASS=1\n")
         r = aiagent.report(self.conf, self.cache, now=1000)
-        self.assertEqual(r, {"tools": {"claude": "2.1.296", "gemini": None}, "sudo": False, "bypass": True,
-                             "login": "yes", "remote": "running"})
+        self.assertEqual(r, {"tools": {"claude": "2.1.296", "gemini": None}, "sudo": False, "bypass": True, "mode": "bypassPermissions",
+                             "projects": [{"name": "shop"}], "login": "yes", "remote": "running"})
         json.dumps(r)
 
     def test_latest_claude_for_the_update_button(self):
@@ -94,7 +100,7 @@ class ReportTest(unittest.TestCase):
     def test_without_claude_no_login_and_remote(self):
         self.write_conf("AI_TOOLS=codex\nAI_SUDO=1\n")
         r = aiagent.report(self.conf, self.cache, now=1000)
-        self.assertEqual(r, {"tools": {"codex": "0.60.1"}, "sudo": True, "bypass": False})
+        self.assertEqual(r, {"tools": {"codex": "0.60.1"}, "sudo": True, "bypass": False, "mode": "default", "projects": [{"name": "shop"}]})
         self.assertNotIn("login", self.calls)
 
     def test_slow_checks_are_cached(self):
@@ -141,7 +147,7 @@ class PrepareTest(unittest.TestCase):
     def test_answers_are_written_and_the_rest_is_kept(self):
         with open(os.path.join(self.home, ".claude.json"), "w", encoding="utf-8") as f:
             json.dump({"oauthAccount": {"emailAddress": "x"}, "projects": {"/srv/app": {"allowedTools": ["Bash"]}}}, f)
-        aiagent.prepare(self.home, bypass=False)
+        aiagent.prepare(self.home, "default")
         conf = self.read(".claude.json")
         self.assertEqual(conf["oauthAccount"], {"emailAddress": "x"})
         self.assertEqual(conf["projects"]["/srv/app"], {"allowedTools": ["Bash"]})
@@ -154,8 +160,10 @@ class PrepareTest(unittest.TestCase):
         os.makedirs(os.path.join(self.home, ".claude"))
         with open(os.path.join(self.home, ".claude", "settings.json"), "w", encoding="utf-8") as f:
             json.dump({"model": "opus"}, f)
-        aiagent.prepare(self.home, bypass=True)
+        aiagent.prepare(self.home, "bypassPermissions")
         self.assertEqual(self.read(".claude", "settings.json"), {"model": "opus", "skipDangerousModePermissionPrompt": True})
+        aiagent.prepare(self.home, "auto")
+        self.assertTrue(self.read(".claude", "settings.json")["skipAutoPermissionPrompt"], "согласие на режим «Авто» — тоже заранее")
 
 
 # Экран claude auth login 2.1.334 в tmux: снят на Ubuntu 24.04.
@@ -221,7 +229,7 @@ class LoginFlowTest(unittest.TestCase):
         self.assertEqual(out, {"status": "success", "url": aiagent.login_url(LOGIN_SCREEN)})
         self.assertEqual(self.tmux_calls[:2], ["kill-session", "new-session"], "прошлый вход закрывается")
         prep = aiagent.run.call_args_list[0][0][0]
-        self.assertEqual(prep[-2:], ["prepare", "--bypass"], "ответы на вопросы — до входа, от пользователя ai")
+        self.assertEqual(prep[-3:], ["prepare", "--mode", "bypassPermissions"], "ответы на вопросы — до входа, от пользователя ai")
 
     def test_start_reports_why_it_closed(self):
         self.screens = [("Error: something broke", True)]
@@ -330,6 +338,143 @@ class InstallClaudeIPv4Test(unittest.TestCase):
         self.assertEqual(aiagent.claude_platform("aarch64", True), "linux-arm64-musl")
         with self.assertRaises(RuntimeError):
             aiagent.claude_platform("riscv64", False)
+
+
+class RulesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.path = os.path.join(self.home, ".claude", "CLAUDE.md")
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_block_goes_on_top_and_the_rest_is_kept(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("# Мои заметки\n\nЗапомни: я пишу на Go.\n")
+        aiagent.write_rules(self.home, "Проекты — папки в ~/projects.\r\n")
+        text = self.read()
+        self.assertTrue(text.startswith(aiagent.RULES_START + "\nПроекты — папки в ~/projects.\n" + aiagent.RULES_END))
+        self.assertIn("Запомни: я пишу на Go.", text)
+        self.assertEqual(aiagent.rules_sha(self.home), hashlib.sha256("Проекты — папки в ~/projects.".encode()).hexdigest())
+
+    def test_replacing_and_removing_keeps_notes(self):
+        aiagent.write_rules(self.home, "старое")
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write("\nClaude записал сюда сам.\n")
+        aiagent.write_rules(self.home, "новое")
+        text = self.read()
+        self.assertNotIn("старое", text)
+        self.assertEqual(text.count(aiagent.RULES_END), 1)
+        self.assertIn("Claude записал сюда сам.", text)
+        aiagent.write_rules(self.home, "")
+        self.assertEqual(self.read(), "Claude записал сюда сам.\n")
+        self.assertIsNone(aiagent.rules_sha(self.home))
+
+
+class ProjectsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.root = os.path.join(self.home, "projects")
+        os.makedirs(self.root)
+        p = mock.patch.object(aiagent, "run", side_effect=self.run_local)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_local(self, args, home, timeout=30):
+        p = subprocess.run(args, capture_output=True, text=True, check=False)
+        return p.returncode, p.stdout
+
+    def git(self, path, *args):
+        subprocess.run(["git", "-C", path, "-c", "user.name=t", "-c", "user.email=t@t", *args], capture_output=True, check=True)
+
+    def test_list(self):
+        if not shutil.which("git"):
+            self.skipTest("нужен git")
+        aiagent.create_project(self.home, "shop")
+        self.git(os.path.join(self.root, "shop"), "add", "-A")
+        self.git(os.path.join(self.root, "shop"), "commit", "-qm", "старт")
+        self.git(os.path.join(self.root, "shop"), "remote", "add", "origin", "https://user:secret@github.com/acme/shop.git")
+        os.makedirs(os.path.join(self.root, "notes"))
+        os.makedirs(os.path.join(self.root, ".hidden"))
+        got = aiagent.projects(self.home)
+        self.assertEqual([p["name"] for p in got], ["notes", "shop"])
+        shop = got[1]
+        self.assertEqual(shop["branch"], "main")
+        self.assertEqual(shop["remote"], "https://github.com/acme/shop.git", "логин и пароль из адреса в дашборд не уходят")
+        self.assertFalse(shop["dirty"])
+        self.assertIn("committed_at", shop)
+        self.assertEqual(got[0], {"name": "notes"})
+
+    def test_create_checks_name_and_existing(self):
+        for bad in ("../x", "-x", "", "a b"):
+            with self.assertRaises(RuntimeError):
+                aiagent.create_project(self.home, bad)
+        if not shutil.which("git"):
+            self.skipTest("нужен git")
+        aiagent.create_project(self.home, "site")
+        self.assertTrue(os.path.exists(os.path.join(self.root, "site", "CLAUDE.md")))
+        with self.assertRaisesRegex(RuntimeError, "уже есть"):
+            aiagent.create_project(self.home, "site")
+
+    def test_clone_token_goes_through_env(self):
+        calls = []
+
+        def fake(args, env=None, **kw):
+            calls.append((args, env))
+            os.makedirs(args[-1])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        with mock.patch.object(aiagent.subprocess, "run", side_effect=fake):
+            aiagent.create_project(self.home, "app", "acme/app", "ghs_secret123")
+        args, env = calls[0]
+        self.assertEqual(args[:3], ["git", "clone", "--quiet"])
+        self.assertEqual(args[3], "https://github.com/acme/app.git")
+        self.assertFalse([a for a in args if "ghs_secret" in a], "токена нет в аргументах")
+        self.assertIn(base64.b64encode(b"x-access-token:ghs_secret123").decode(), env["GIT_CONFIG_VALUE_0"])
+        with self.assertRaises(RuntimeError):
+            aiagent.create_project(self.home, "x", "not a repo")
+
+    def test_project_of_several_repos(self):
+        if not shutil.which("git"):
+            self.skipTest("нужен git")
+        aiagent.create_project(self.home, "api", into="shop")
+        shop = os.path.join(self.root, "shop")
+        with open(os.path.join(shop, "CLAUDE.md"), encoding="utf-8") as f:
+            self.assertIn("нескольких репозиториев", f.read(), "у нового проекта — CLAUDE.md о том, как репозитории связаны")
+        aiagent.create_project(self.home, "web", into="shop")
+        os.makedirs(os.path.join(shop, "docs"))
+        got = aiagent.projects(self.home)
+        self.assertEqual([p["name"] for p in got], ["shop"])
+        self.assertNotIn("branch", got[0], "сам проект — не git")
+        self.assertEqual([r["name"] for r in got[0]["repos"]], ["api", "web"], "папка без git — не репозиторий")
+        self.assertEqual(got[0]["repos"][0]["branch"], "main")
+        with self.assertRaisesRegex(RuntimeError, "уже есть"):
+            aiagent.create_project(self.home, "api", into="shop")
+        aiagent.create_project(self.home, "solo")
+        with self.assertRaisesRegex(RuntimeError, "сам — git-репозиторий"):
+            aiagent.create_project(self.home, "api", into="solo")
+        with self.assertRaises(RuntimeError):
+            aiagent.create_project(self.home, "api", into="../etc")
+
+    def test_failed_clone_into_new_project_leaves_nothing(self):
+        def fake(args, env=None, **kw):
+            return subprocess.CompletedProcess(args, 128, "", "fatal: repository not found")
+        with mock.patch.object(aiagent.subprocess, "run", side_effect=fake):
+            with self.assertRaisesRegex(RuntimeError, "repository not found"):
+                aiagent.create_project(self.home, "api", "acme/api", "", into="shop")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "shop")), "пустой проект без репозитория не остаётся")
+
+    def test_cli_into(self):
+        with mock.patch.object(aiagent, "create_project") as create, mock.patch.object(sys, "stdin", io.StringIO("")), \
+                mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(aiagent.main(["aiagent.py", "create-project", "api", "acme/api", "--into", "shop"]), 0)
+            create.assert_called_once_with(os.path.expanduser("~"), "api", "acme/api", "", "shop")
+            self.assertEqual(aiagent.main(["aiagent.py", "create-project", "api", "--into"]), 2)
 
 
 class AnswerQuestionsTest(unittest.TestCase):

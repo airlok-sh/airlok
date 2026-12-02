@@ -2,15 +2,15 @@
 # Сервер под ИИ-агента: отдельный пользователь ai, Claude Code, Codex или Gemini CLI и служба Remote
 # Control, чтобы управлять Claude с телефона или из браузера, пока ноутбук закрыт.
 #
-#   ai-agent.sh setup [--tools claude,codex,gemini] [--sudo|--no-sudo] [--bypass|--no-bypass]
+#   ai-agent.sh setup [--tools claude,codex,gemini] [--remove …] [--sudo|--no-sudo] [--bypass|--no-bypass]
 #   ai-agent.sh connect — войти в Claude и запустить Remote Control (человек, в терминале)
 #   ai-agent.sh status  — что стоит и работает ли Remote Control
 #   ai-agent.sh unit    — переписать службу по /etc/airlok/ai.env (так делает update.sh)
 #
 # Агент работает от пользователя ai, а не от root: Claude Code не пускает режим без подтверждений
 # под root, а без sudo и группы docker агенту не достаются сайты, базы и ключи сервера. --sudo даёт
-# ему права root — это выбор человека. Инструменты setup добавляет и никогда не удаляет; повторный
-# запуск без опций чинит то, что уже выбрано.
+# ему права root — это выбор человека. --tools добавляет инструменты, --remove убирает их вместе с входом
+# в аккаунт; повторный запуск без опций чинит то, что уже выбрано.
 
 source "$(dirname "$0")/lib.sh"
 
@@ -57,6 +57,15 @@ merge_tools() {
 	(IFS=,; echo "${out[*]}")
 }
 
+# drop_tools СПИСОК УБРАТЬ — список без убираемых, в постоянном порядке.
+drop_tools() {
+	local out=() t
+	for t in claude codex gemini; do
+		[[ ,$1, == *,"$t",* && ,$2, != *,"$t",* ]] && out+=("$t")
+	done
+	(IFS=,; echo "${out[*]}")
+}
+
 has_tool() { [[ ,$1, == *,"$2",* ]]; }
 
 # logged ЧТО КОМАНДА… — длинный вывод установщиков в журнал, при ошибке — его хвост. Код выхода — команды.
@@ -66,9 +75,27 @@ logged() {
 	echo "== $(date -u +%FT%TZ) ${what}" >>"$AI_LOG"
 	from=$(wc -l <"$AI_LOG")
 	"$@" >>"$AI_LOG" 2>&1 || rc=$?
-	# Только эта попытка, а строки обрезаны: в журнал попадает и HTML-страница вместо скрипта.
-	((rc == 0)) || tail -n "+$((from + 1))" "$AI_LOG" | tail -20 | cut -c1-300 >&2
+	# Только эта попытка, а строки обрезаны: в журнал попадает и HTML-страница вместо скрипта. Хвост уходит в
+	# вывод команды — его показывает дашборд, — а последняя строка по делу становится причиной (why_failed).
+	if ((rc != 0)); then
+		tail -n "+$((from + 1))" "$AI_LOG" | tail -20 | cut -c1-300 >&2
+		LAST_ERROR=$(tail -n "+$((from + 1))" "$AI_LOG" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' |
+			grep -v -e '^[[:space:]]*$' -e 'complete log of this run' -e '^npm error *$' | tail -1 | cut -c1-200)
+	fi
 	return "$rc"
+}
+
+# why_failed ЧТО — причина неудачи словами для дашборда: частые случаи — по-человечески, остальное — как написал
+# сам инструмент (LAST_ERROR из logged).
+why_failed() {
+	case ${LAST_ERROR:-} in
+	*"error: 403"* | *" 403 "* | *"E403"*) echo "сервер загрузок ответил 403 — он не отдаёт $1 этому серверу" ;;
+	*ETIMEDOUT* | *ECONNRESET* | *ENOTFOUND* | *EAI_AGAIN* | *"Could not resolve host"* | *"timed out"*) echo "нет связи с сервером загрузок, попробуйте ещё раз" ;;
+	*ENOSPC* | *"No space left"*) echo "на диске сервера кончилось место" ;;
+	*"free memory"* | *ENOMEM* | *Killed*) echo "серверу не хватило памяти" ;;
+	"") echo "причина — в выводе установки" ;;
+	*) echo "$LAST_ERROR" ;;
+	esac
 }
 
 # Официальный установщик Anthropic. Серверам из России claude.ai вместо него отдаёт HTML-страницу с
@@ -99,7 +126,47 @@ install_claude() {
 		rm -rf "$curl_home"
 	fi
 	((rc != 3)) || die "claude.ai не отдаёт установщик этому серверу: так Anthropic отвечает серверам из России. Для ИИ-агента нужен сервер за рубежом"
-	((rc == 0)) || die "Claude Code не установился, лог: ${AI_LOG}"
+	((rc == 0)) || die "Claude Code не установился: $(why_failed "Claude Code")"
+}
+
+# missing_tools СПИСОК — есть ли среди инструментов не поставленные: иначе пакеты и Node.js не нужны.
+missing_tools() {
+	local home t
+	home=$(ai_home)
+	for t in claude codex gemini; do
+		has_tool "$1" "$t" && [[ ! -x $home/.local/bin/$t ]] && return 0
+	done
+	return 1
+}
+
+# remove_tools СПИСОК — убрать инструменты пользователя ai и выйти из их аккаунтов: на сервере не должно остаться
+# входа, которым больше не пользуются. Проекты в ~/projects и история сессий остаются. Файлы удаляет сам ai: root по
+# ссылкам в его домашней папке не ходит.
+remove_tools() {
+	local home
+	id "$AI_USER" >/dev/null 2>&1 || return 0
+	home=$(ai_home)
+	if has_tool "$1" claude; then
+		systemctl disable --now "${AI_UNIT}.service" >/dev/null 2>&1 || true
+		as_ai tmux -L "$AI_SOCKET" kill-server >/dev/null 2>&1 || true
+		if [[ -x $home/.local/bin/claude ]]; then as_ai claude auth logout >/dev/null 2>&1 || true; fi
+		as_ai rm -rf "$home/.local/share/claude" "$home/.local/bin/claude" "$home/.claude/.credentials.json"
+		rm -f "/etc/systemd/system/${AI_UNIT}.service"
+		systemctl daemon-reload
+		ok "Claude Code удалён, вход в аккаунт закрыт"
+	fi
+	if has_tool "$1" codex; then
+		if [[ -x $home/.local/bin/codex ]]; then as_ai codex logout >/dev/null 2>&1 || true; fi
+		as_ai rm -f "$home/.codex/auth.json"
+		logged "Удаление Codex" as_ai npm uninstall -g --no-fund --no-audit @openai/codex || die "Codex не удалился: $(why_failed Codex)"
+		ok "Codex удалён"
+	fi
+	if has_tool "$1" gemini; then
+		as_ai rm -f "$home/.gemini/oauth_creds.json" "$home/.gemini/google_accounts.json"
+		logged "Удаление Gemini CLI" as_ai npm uninstall -g --no-fund --no-audit @google/gemini-cli ||
+			die "Gemini CLI не удалился: $(why_failed "Gemini CLI")"
+		ok "Gemini CLI удалён"
+	fi
 }
 
 ensure_user() {
@@ -199,12 +266,12 @@ install_tools() {
 	fi
 	if has_tool "$1" codex; then
 		[[ -x $home/.local/bin/codex ]] || logged "Codex" as_ai npm install -g --no-fund --no-audit @openai/codex ||
-			die "Codex не установился, лог: ${AI_LOG}"
+			die "Codex не установился: $(why_failed Codex)"
 		ok "Codex $(as_ai codex --version 2>/dev/null | head -1)"
 	fi
 	if has_tool "$1" gemini; then
 		[[ -x $home/.local/bin/gemini ]] || logged "Gemini CLI" as_ai npm install -g --no-fund --no-audit @google/gemini-cli ||
-			die "Gemini CLI не установился, лог: ${AI_LOG}"
+			die "Gemini CLI не установился: $(why_failed "Gemini CLI")"
 		ok "Gemini CLI $(as_ai gemini --version 2>/dev/null | head -1)"
 	fi
 }
@@ -252,12 +319,17 @@ EOF
 
 setup() {
 	need_root
-	local tools="" sudo="" bypass="" prev
+	local tools="" remove="" sudo="" bypass="" prev
 	while (($#)); do
 		case $1 in
 		--tools)
 			[[ ${2:-} =~ $TOOLS_RE ]] || die "после --tools — список через запятую: claude, codex, gemini"
 			tools=$2
+			shift
+			;;
+		--remove)
+			[[ ${2:-} =~ $TOOLS_RE ]] || die "после --remove — список через запятую: claude, codex, gemini"
+			remove=$2
 			shift
 			;;
 		--sudo) sudo=1 ;;
@@ -269,29 +341,35 @@ setup() {
 		shift
 	done
 	prev=$(conf_value "$AI_CONF" AI_TOOLS)
-	[[ -n $prev || -n $tools ]] || tools=claude
-	tools=$(merge_tools "$prev" "$tools")
+	[[ -n $prev || -n $tools || -n $remove ]] || tools=claude
+	tools=$(drop_tools "$(merge_tools "$prev" "$tools")" "$remove")
 	sudo=${sudo:-$(conf_value "$AI_CONF" AI_SUDO)}
 	bypass=${bypass:-$(conf_value "$AI_CONF" AI_BYPASS)}
 	# До всех изменений: иначе пользователь и пакеты встанут зря, а Claude всё равно не запустится.
-	if has_tool "$tools" claude && ! claude_cpu_ok "$(uname -m)" /proc/cpuinfo; then
+	if has_tool "$tools" claude && [[ ! -x $(ai_home)/.local/bin/claude ]] && ! claude_cpu_ok "$(uname -m)" /proc/cpuinfo; then
 		die "$CPU_MESSAGE"
 	fi
 
 	step "ИИ-агент: пользователь ${AI_USER}"
 	ensure_user
 	set_sudo "${sudo:-0}"
-	step "ИИ-агент: Node.js и пакеты"
-	install_packages
-	install_node
-	step "ИИ-агент: инструменты"
-	install_tools "$tools"
+	if [[ -n $remove ]]; then
+		step "ИИ-агент: удаление"
+		remove_tools "$remove"
+	fi
+	if missing_tools "$tools"; then
+		step "ИИ-агент: Node.js и пакеты"
+		install_packages
+		install_node
+		step "ИИ-агент: инструменты"
+		install_tools "$tools"
+	fi
 	write_conf "$tools" "${sudo:-0}" "${bypass:-0}"
 	rm -f "$AI_CACHE"
 
 	if ! has_tool "$tools" claude; then
 		echo
-		echo "Готово. Зайдите на сервер и выполните: sudo -iu ${AI_USER}, затем codex или gemini — они попросят войти."
+		[[ -z $tools ]] || echo "Готово. Зайдите на сервер и выполните: sudo -iu ${AI_USER}, затем codex или gemini — они попросят войти."
 		return
 	fi
 	step "ИИ-агент: Remote Control"
@@ -360,5 +438,5 @@ setup)
 connect) connect ;;
 status) python3 "$RECIPES_DIR/aiagent.py" status ;;
 unit) refresh_unit ;;
-*) die "использование: $0 setup [--tools claude,codex,gemini] [--sudo] [--bypass] | connect | status" ;;
+*) die "использование: $0 setup [--tools claude,codex,gemini] [--remove …] [--sudo] [--bypass] | connect | status" ;;
 esac

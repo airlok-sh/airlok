@@ -296,6 +296,7 @@ nginx пишет для каждого сайта отдельный лог `/va
 
 ```bash
 sudo /opt/airlok/recipes/ai-agent.sh setup --tools claude,codex,gemini   # или install.sh … --ai claude
+sudo /opt/airlok/recipes/ai-agent.sh setup --remove codex                 # убрать инструмент и выйти из его аккаунта
 sudo /opt/airlok/recipes/ai-agent.sh connect                             # войти в Claude, в терминале
 sudo /opt/airlok/recipes/ai-agent.sh status
 ```
@@ -303,7 +304,11 @@ sudo /opt/airlok/recipes/ai-agent.sh status
 `setup` заводит пользователя `ai` без пароля, sudo и группы docker: агенту не видны сайты, базы и ключи сервера. В его
 `~/.local` ставятся выбранные инструменты (Claude Code — официальным установщиком, он обновляется сам; Codex и Gemini CLI —
 через npm, обновлять их агент может без sudo), в `/usr/local` — Node.js 22 с nodejs.org, если на сервере нет Node.js 20+.
-Повторный запуск добавляет инструменты и ничего не удаляет; `--sudo` и `--no-sudo` дают и забирают sudo без пароля.
+`--tools` добавляет инструменты, `--remove` убирает их: сначала выход из аккаунта (`claude auth logout`, `codex logout`,
+файлы входа Gemini), потом программа, а у Claude — и служба Remote Control; проекты в `~/projects` и история сессий
+остаются. Без `--tools` и `--remove` запуск меняет только права: `--sudo` и `--no-sudo` дают и забирают sudo без пароля,
+`--bypass` и `--no-bypass` — работу Claude без подтверждений. Неудача приходит в дашборд причиной словами («сервер
+загрузок ответил 403…», «нет связи с сервером загрузок»), а не путём к журналу.
 
 Для Claude Code ставится служба `airlok-ai-remote`: `claude remote-control` в tmux, в папке `/home/ai/projects`. Она не
 стартует, пока Claude не вошёл в аккаунт, и перезапускается, если Claude упал. Ответы на вопросы первого запуска (доверие

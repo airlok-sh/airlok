@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -313,6 +314,69 @@ class ClaudeInstallTest(unittest.TestCase):
     def test_both_attempts_fail(self):
         out, calls = self.run_install(1, 1)
         self.assertIn("DIE Claude Code не установился", out)
+
+    def test_tool_lists(self):
+        script = recipe_functions("merge_tools", "drop_tools") + (
+            '\necho "$(merge_tools codex claude)|$(drop_tools claude,codex,gemini codex)|$(drop_tools codex codex)|'
+            '$(drop_tools "$(merge_tools codex gemini)" gemini)"')
+        self.assertEqual(self.bash(script).stdout.strip(), "claude,codex|claude,gemini||codex")
+
+    def test_reason_in_words(self):
+        cases = {
+            "curl: (22) The requested URL returned error: 403": "сервер загрузок ответил 403 — он не отдаёт Claude Code этому серверу",
+            "npm error code ETIMEDOUT": "нет связи с сервером загрузок, попробуйте ещё раз",
+            "npm error nospc ENOSPC: no space left on device": "на диске сервера кончилось место",
+            "Claude Code needs roughly 512MB of free memory to install.": "серверу не хватило памяти",
+            "": "причина — в выводе установки",
+            "something new": "something new",
+        }
+        for line, want in cases.items():
+            script = recipe_functions("why_failed") + f'\nLAST_ERROR={shlex.quote(line)}; why_failed "Claude Code"'
+            self.assertEqual(self.bash(script).stdout.strip(), want, line)
+
+    def test_last_error_skips_npm_noise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "ai.log")
+            script = "\n".join([
+                f"AI_LOG={log}; : >$AI_LOG",
+                recipe_functions("logged"),
+                r"fail() { printf 'npm error code ETIMEDOUT\nnpm error\nnpm error A complete log of this run can be found in: /x\n'; return 1; }",
+                'logged "Codex" fail 2>/dev/null; echo "$LAST_ERROR"',
+            ])
+            self.assertEqual(self.bash(script).stdout.strip(), "npm error code ETIMEDOUT")
+
+    def test_remove_signs_out_before_deleting(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".local", "bin"))
+            for tool in ("claude", "codex"):
+                path = os.path.join(home, ".local", "bin", tool)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(path, 0o755)
+            calls = os.path.join(home, "calls")
+            # Рецепт глушит вывод этих команд: заглушки пишут в файл.
+            script = "\n".join([
+                f"HOME_DIR={home}; CALLS={calls}; AI_USER=$(id -un); AI_UNIT=airlok-ai-remote; AI_SOCKET=airlok-ai",
+                'ai_home() { echo "$HOME_DIR"; }',
+                'has_tool() { [[ ,$1, == *,"$2",* ]]; }',
+                'as_ai() { echo "as_ai $*" >>"$CALLS"; }',
+                'systemctl() { echo "systemctl $*" >>"$CALLS"; }',
+                'rm() { echo "rm $*" >>"$CALLS"; }',
+                'logged() { shift; "$@"; }',
+                'ok() { :; }',
+                'die() { echo "DIE $*" >>"$CALLS"; exit 1; }',
+                recipe_functions("remove_tools"),
+                "remove_tools claude,codex",
+            ])
+            self.bash(script)
+            with open(calls, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        rm_claude = f"as_ai rm -rf {home}/.local/share/claude {home}/.local/bin/claude {home}/.claude/.credentials.json"
+        self.assertLess(lines.index("systemctl disable --now airlok-ai-remote.service"), lines.index("as_ai claude auth logout"))
+        self.assertLess(lines.index("as_ai claude auth logout"), lines.index(rm_claude), "сначала выход из аккаунта, потом удаление")
+        self.assertIn("as_ai codex logout", lines)
+        self.assertIn("as_ai npm uninstall -g --no-fund --no-audit @openai/codex", lines)
+        self.assertFalse([line for line in lines if "gemini" in line], "чего не просили, не трогаем")
 
     def test_page_instead_of_installer_is_not_retried(self):
         out, calls = self.run_install(3)

@@ -57,6 +57,7 @@ KEYS_JSON=$RUN_DIR/sshkeys.json
 # Правила для Claude и токен GitHub для нового проекта ИИ-агента — тоже только на tmpfs и только на время команды.
 AI_RULES=$RUN_DIR/ai-rules.md
 AI_TOKEN=$RUN_DIR/ai-token
+AI_MCP=$RUN_DIR/ai-mcp.json
 ENV_ERR=$RUN_DIR/env.err
 CMD_LOG=$STATE_DIR/command.log
 # Долгая команда (публикация, перенос и копии данных) идёт в фоне, а агент тем временем берёт быстрые:
@@ -136,6 +137,7 @@ DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z
 SEALED = re.compile(r"^v1:[A-Za-z0-9+/=]{1,65536}$")
 PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+MCP_URL = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$")
 LOGIN_CODE = re.compile(r"^[A-Za-z0-9._~#=+/-]{8,1024}$")
 
 
@@ -242,6 +244,19 @@ if kind == "ai_setup":
             fd = os.open(sys.argv[5], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
                 f.write(token)
+    # MCP-сервер: подключить (с ключом — поэтому в файл на tmpfs, а не в поля) или убрать.
+    mcp = a.get("mcp")
+    if mcp is not None:
+        add, rm = (mcp.get("add"), mcp.get("remove")) if isinstance(mcp, dict) else (None, None)
+        ok_add = isinstance(add, dict) and isinstance(add.get("name"), str) and PROJECT.match(add["name"]) and \
+            isinstance(add.get("url"), str) and MCP_URL.match(add["url"]) and isinstance(add.get("token"), str) and TOKEN.match(add["token"])
+        ok_rm = isinstance(rm, dict) and isinstance(rm.get("name"), str) and 0 < len(rm["name"]) <= 64 and rm.get("scope") in ("user", "local") and \
+            isinstance(rm.get("project", ""), str) and len(rm.get("project", "")) <= 200
+        if (add is None) == (rm is None) or not (ok_add or ok_rm) or len(sys.argv) < 7:
+            emit("bad", cid, "MCP-сервер: подключить — имя, адрес https:// и ключ; убрать — имя и где он записан")
+        fd = os.open(sys.argv[6], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"add": add} if add is not None else {"remove": rm}, f)
     if set(tools) & set(remove):
         emit("bad", cid, "один инструмент нельзя и поставить, и убрать")
     sudo, bypass = a.get("sudo", False), a.get("bypass", False)
@@ -250,7 +265,7 @@ if kind == "ai_setup":
         emit("bad", cid, "поля sudo и bypass должны быть true или false")
     emit("ok", cid, "ai_setup", ",".join(t for t in known if t in tools),
          "1" if sudo else "0", "1" if bypass else "0", ",".join(t for t in known if t in remove), "claude" if update else "",
-         mode, "1" if rules is not None else "", name, repo, into)
+         mode, "1" if rules is not None else "", name, repo, into, "1" if mcp is not None else "")
 # Вход в Claude из дашборда: start — показать ссылку, code — передать код со страницы claude.ai.
 # Код в shell не исполняется: он уходит в aiagent.py через stdin, и его формат проверяется и там.
 if kind == "ai_login":
@@ -987,7 +1002,7 @@ run_update() {
 	exec "$SELF"
 }
 
-# run_ai_setup ID ИНСТРУМЕНТЫ SUDO BYPASS [УБРАТЬ] [ОБНОВИТЬ] [РЕЖИМ] [ПРАВИЛА] [ПРОЕКТ] [РЕПОЗИТОРИЙ] [В ПРОЕКТ] — ИИ-агент на
+# run_ai_setup ID ИНСТРУМЕНТЫ SUDO BYPASS [УБРАТЬ] [ОБНОВИТЬ] [РЕЖИМ] [ПРАВИЛА] [ПРОЕКТ] [РЕПОЗИТОРИЙ] [В ПРОЕКТ] [MCP] — ИИ-агент на
 # сервере (ai-agent.sh): инструменты, режим Claude, правила для него и новый проект. Опции sudo и bypass дашборд
 # присылает всегда: что отмечено в его окне, то и ставится. Правила и токен проекта — в файлах на tmpfs.
 run_ai_setup() {
@@ -1003,6 +1018,7 @@ run_ai_setup() {
 		[[ -n ${11:-} ]] && args+=(--project-into "${11}")
 		[[ -s $AI_TOKEN ]] && args+=(--project-token-file "$AI_TOKEN")
 	fi
+	[[ -n ${12:-} ]] && args+=(--mcp-file "$AI_MCP")
 	if [[ $3 == 1 ]]; then args+=(--sudo); else args+=(--no-sudo); fi
 	if [[ $4 == 1 ]]; then args+=(--bypass); else args+=(--no-bypass); fi
 	echo "команда ${id}: ИИ-агент (поставить: ${tools:-нет}, убрать: ${5:-нет}, обновить: ${6:-нет})"
@@ -1212,8 +1228,8 @@ stop_current() {
 handle() {
 	# CMD_KIND видит send_result: local, чтобы ключи, принятые посреди другой команды, не подменили её вид.
 	local f=() why details app="" flusher="" CMD_KIND=unknown
-	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN"
-	mapfile -d '' -t f < <(python3 -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" <"$1")
+	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
+	mapfile -d '' -t f < <(python3 -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP" <"$1")
 	rm -f "$1"
 	[[ ${f[0]:-} == ok ]] && CMD_KIND=${f[2]:-unknown}
 	[[ -n ${f[1]:-} ]] && drop_result "${f[1]}"
@@ -1230,7 +1246,7 @@ handle() {
 	data_move) details="op=${f[3]} app=${f[4]}" ;;
 	ssh_password) details="login=${f[3]} user=${f[4]}" ;;
 	os_upgrade) details="action=${f[3]}" ;;
-	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-} update=${f[7]:-} mode=${f[8]:-} rules=${f[9]:-} project=${f[10]:-} repo=${f[11]:-} into=${f[12]:-}" ;;
+	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-} update=${f[7]:-} mode=${f[8]:-} rules=${f[9]:-} project=${f[10]:-} repo=${f[11]:-} into=${f[12]:-} mcp=${f[13]:-}" ;;
 	ai_login) details="step=${f[3]}" ;;
 	*) details="" ;;
 	esac
@@ -1241,7 +1257,7 @@ handle() {
 	if ! why=$(python3 "$RECIPES_DIR/strict.py" check "${policy[@]}" 2>&1); then
 		audit refused "${f[1]}" "${f[2]}" "$details"
 		refuse "${f[1]}" "${f[2]}" "${why:-не удалось проверить настройки строгого режима}"
-		rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN"
+		rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
 		return
 	fi
 	audit accepted "${f[1]}" "${f[2]}" "$details"
@@ -1277,7 +1293,7 @@ handle() {
 	db_query) run_db_query "${f[1]}" ;;
 	ssh_keys) run_ssh_keys "${f[1]}" ;;
 	ssh_password) run_ssh_password "${f[1]}" "${f[3]}" "${f[4]}" ;;
-	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" "${f[9]:-}" "${f[10]:-}" "${f[11]:-}" "${f[12]:-}"; rm -f "$AI_RULES" "$AI_TOKEN" ;;
+	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" "${f[9]:-}" "${f[10]:-}" "${f[11]:-}" "${f[12]:-}" "${f[13]:-}"; rm -f "$AI_RULES" "$AI_TOKEN" "$AI_MCP" ;;
 	ai_login) run_ai_login "${f[1]}" "${f[3]}" "${f[4]:-}" ;;
 	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
 	os_upgrade)

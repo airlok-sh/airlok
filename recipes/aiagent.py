@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 
 USER = "ai"
 CONF = "/etc/airlok/ai.env"
@@ -64,6 +65,11 @@ GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 MAX_PROJECTS = 50
 # Репозиториев внутри одного проекта из нескольких: микросервисы, фронт и бэкенд.
 MAX_REPOS = 20
+MAX_MCP = 50
+MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Пакет MCP-сервера в аргументах stdio-команды — его показываем; остальные аргументы могут быть ключами и строками
+# подключения, они в дашборд не уходят.
+MCP_PACKAGE = re.compile(r"^(@[a-z0-9._-]+/[a-z0-9._@^~-]+|[a-z0-9._@^~-]*(mcp|server)[a-z0-9._@^~-]*)$")
 
 
 def conf_mode(conf):
@@ -220,6 +226,86 @@ def make_repo(path, name, repo, token, into):
     about = f"Новый репозиторий проекта {into}." if into else "Новый проект."
     with open(os.path.join(path, "CLAUDE.md"), "w", encoding="utf-8") as f:
         f.write(f"# {name}\n\n{about} Опиши здесь, что это, как его запускать и что важно знать, когда разберёшься.\n")
+
+
+def mcp_target(entry):
+    """Куда смотрит MCP-сервер, без секретов: у http — адрес без логина и параметров, у stdio — команда и пакет."""
+    url = entry.get("url")
+    if isinstance(url, str) and url:
+        try:
+            p = urllib.parse.urlsplit(url)
+            port = f":{p.port}" if p.port else ""
+        except ValueError:
+            return ""
+        return f"{p.scheme}://{p.hostname or ''}{port}{p.path}"[:200]
+    command = entry.get("command")
+    if not isinstance(command, str) or not command:
+        return ""
+    args = entry.get("args") if isinstance(entry.get("args"), list) else []
+    package = next((a for a in args if isinstance(a, str) and len(a) <= 80 and MCP_PACKAGE.match(a)), "")
+    return " ".join(x for x in (os.path.basename(command), package) if x)[:200]
+
+
+def mcp_servers(home):
+    """MCP-серверы Claude: для всех проектов (~/.claude.json), для папки (там же, у проекта) и из .mcp.json
+    проектов. Без ключей, заголовков и переменных — только имя, вид и куда он смотрит."""
+    conf = load_json(os.path.join(home, ".claude.json"))
+    out = []
+
+    def add(entries, scope, where=""):
+        if not isinstance(entries, dict):
+            return
+        for name in sorted(n for n in entries if isinstance(n, str)):
+            e = entries[name]
+            if not isinstance(e, dict):
+                continue
+            kind = e.get("type") if e.get("type") in ("stdio", "http", "sse") else ("http" if e.get("url") else "stdio")
+            item = {"name": name[:64], "scope": scope, "type": kind, "target": mcp_target(e), "project": where[:200]}
+            out.append({k: v for k, v in item.items() if v != ""})
+
+    add(conf.get("mcpServers"), "user")
+    for path, project in sorted((conf.get("projects") or {}).items()) if isinstance(conf.get("projects"), dict) else []:
+        if isinstance(project, dict) and isinstance(path, str) and (path == home or path.startswith(home + os.sep)):
+            add(project.get("mcpServers"), "local", "~" + path[len(home):])
+    root = os.path.join(home, WORKDIR)
+    for name in subdirs(root)[:MAX_PROJECTS]:
+        path = os.path.join(root, name)
+        inner = [os.path.join(name, n) for n in subdirs(path) if is_repo(os.path.join(path, n))][:MAX_REPOS] if not is_repo(path) else []
+        for rel in [name, *inner]:
+            add(load_json(os.path.join(root, rel, ".mcp.json")).get("mcpServers"), "project", f"~/{WORKDIR}/{rel}")
+    return out[:MAX_MCP]
+
+
+def mcp_apply(home, change):
+    """Подключает или убирает MCP-сервер в ~/.claude.json, как claude mcp add/remove. Ключ доступа — в
+    заголовке, как его хранит сам Claude; в аргументы процессов он не попадает. Из .mcp.json проекта сервер
+    не убираем: этот файл — часть репозитория."""
+    path = os.path.join(home, ".claude.json")
+    conf = load_json(path)
+    if "add" in change:
+        a = change["add"]
+        if not MCP_NAME.match(a.get("name", "")) or not str(a.get("url", "")).startswith("https://") or not a.get("token"):
+            raise RuntimeError("для MCP-сервера нужны имя, адрес https:// и ключ")
+        servers = conf.get("mcpServers") if isinstance(conf.get("mcpServers"), dict) else {}
+        servers[a["name"]] = {"type": "http", "url": a["url"], "headers": {"Authorization": f"Bearer {a['token']}"}}
+        save_json(path, {**conf, "mcpServers": servers})
+        return f"MCP-сервер {a['name']} подключён: Claude увидит его в новых сессиях"
+    r = change.get("remove") or {}
+    name, scope = r.get("name"), r.get("scope")
+    if scope == "user":
+        servers = conf.get("mcpServers") if isinstance(conf.get("mcpServers"), dict) else {}
+    elif scope == "local":
+        where = str(r.get("project", ""))
+        full = os.path.normpath(home + where[1:]) if where.startswith("~") else ""
+        projects = conf.get("projects") if isinstance(conf.get("projects"), dict) else {}
+        servers = (projects.get(full) or {}).get("mcpServers") if isinstance(projects.get(full), dict) else None
+    else:
+        raise RuntimeError("этот MCP-сервер записан в .mcp.json проекта: уберите его из файла в репозитории")
+    if not isinstance(servers, dict) or name not in servers:
+        return f"MCP-сервера {name} уже нет"
+    del servers[name]
+    save_json(path, conf if scope == "local" else {**conf, "mcpServers": servers})
+    return f"MCP-сервер {name} убран"
 
 
 def read_conf(path=CONF):
@@ -387,11 +473,12 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
             "login": login_state(home) if "claude" in tools else "no",
             "latest": claude_latest() if "claude" in tools else None,
             "projects": projects(home),
+            "mcp": mcp_servers(home),
         }
         if cache_path:
             save_cache(cache_path, cache)
     # Хеш правил — каждую минуту: после «Сохранить» в кабинете дашборд должен увидеть, что они на сервере.
-    extra = {"projects": cache.get("projects") or []}
+    extra = {"projects": cache.get("projects") or [], "mcp": cache.get("mcp") or []}
     sha = rules_sha(home)
     if sha:
         extra["rules"] = sha
@@ -699,6 +786,15 @@ def main(argv):
         prepare(home, mode if mode in MODES else "default")
     elif cmd == "write-rules":
         write_rules(os.path.expanduser("~"), sys.stdin.read(65536))
+    elif cmd == "mcp-apply":
+        try:
+            change = json.loads(sys.stdin.read(65536))
+            if not isinstance(change, dict):
+                raise ValueError("не объект")
+            print(mcp_apply(os.path.expanduser("~"), change))
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as e:
+            print(f"MCP-сервер не изменился: {e}", file=sys.stderr)
+            return 1
     elif cmd == "create-project":
         args, into = argv[2:], ""
         if "--into" in args:

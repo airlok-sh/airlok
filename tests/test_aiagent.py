@@ -89,7 +89,7 @@ class ReportTest(unittest.TestCase):
         self.write_conf("# ИИ-агент\nAI_TOOLS=claude,gemini\nAI_SUDO=0\nAI_BYPASS=1\n")
         r = aiagent.report(self.conf, self.cache, now=1000)
         self.assertEqual(r, {"tools": {"claude": "2.1.296", "gemini": None}, "sudo": False, "bypass": True, "mode": "bypassPermissions",
-                             "projects": [{"name": "shop"}], "login": "yes", "remote": "running"})
+                             "projects": [{"name": "shop"}], "mcp": [], "login": "yes", "remote": "running"})
         json.dumps(r)
 
     def test_latest_claude_for_the_update_button(self):
@@ -100,7 +100,7 @@ class ReportTest(unittest.TestCase):
     def test_without_claude_no_login_and_remote(self):
         self.write_conf("AI_TOOLS=codex\nAI_SUDO=1\n")
         r = aiagent.report(self.conf, self.cache, now=1000)
-        self.assertEqual(r, {"tools": {"codex": "0.60.1"}, "sudo": True, "bypass": False, "mode": "default", "projects": [{"name": "shop"}]})
+        self.assertEqual(r, {"tools": {"codex": "0.60.1"}, "sudo": True, "bypass": False, "mode": "default", "projects": [{"name": "shop"}], "mcp": []})
         self.assertNotIn("login", self.calls)
 
     def test_slow_checks_are_cached(self):
@@ -475,6 +475,69 @@ class ProjectsTest(unittest.TestCase):
             self.assertEqual(aiagent.main(["aiagent.py", "create-project", "api", "acme/api", "--into", "shop"]), 0)
             create.assert_called_once_with(os.path.expanduser("~"), "api", "acme/api", "", "shop")
             self.assertEqual(aiagent.main(["aiagent.py", "create-project", "api", "--into"]), 2)
+
+
+class MCPTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.root = os.path.join(self.home, "projects")
+        os.makedirs(os.path.join(self.root, "shop", ".git"))
+        os.makedirs(os.path.join(self.root, "market", "api", ".git"))
+
+    def write(self, path, data):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def test_target_hides_secrets(self):
+        self.assertEqual(aiagent.mcp_target({"url": "https://user:pw@mcp.example.com:8443/v1/mcp?key=s3cret"}), "https://mcp.example.com:8443/v1/mcp")
+        self.assertEqual(aiagent.mcp_target({"command": "/usr/bin/npx", "args": ["-y", "@modelcontextprotocol/server-github"]}),
+                         "npx @modelcontextprotocol/server-github")
+        self.assertEqual(aiagent.mcp_target({"command": "uvx", "args": ["mcp-server-fetch"]}), "uvx mcp-server-fetch")
+        for secret in ("postgres://u:p@db/x", "ghp_AbCdEf123", "sk-ant-api03-xyz", "--token=abc"):
+            self.assertEqual(aiagent.mcp_target({"command": "node", "args": [secret]}), "node", secret)
+
+    def test_lists_all_scopes(self):
+        shop = os.path.join(self.root, "shop")
+        self.write(os.path.join(self.home, ".claude.json"), {
+            "mcpServers": {"airlok": {"type": "http", "url": "https://app.airlok.ru/mcp", "headers": {"Authorization": "Bearer airlok_pat_x"}}},
+            "projects": {shop: {"mcpServers": {"pg": {"command": "npx", "args": ["@modelcontextprotocol/server-postgres", "postgres://u:p@h/db"], "env": {"PW": "x"}}}},
+                         "/etc": {"mcpServers": {"x": {"command": "x"}}}},
+        })
+        self.write(os.path.join(shop, ".mcp.json"), {"mcpServers": {"sentry": {"type": "sse", "url": "https://mcp.sentry.dev/sse"}}})
+        self.write(os.path.join(self.root, "market", "api", ".mcp.json"), {"mcpServers": {"fetch": {"command": "uvx", "args": ["mcp-server-fetch"]}}})
+        got = aiagent.mcp_servers(self.home)
+        self.assertEqual(got, [
+            {"name": "airlok", "scope": "user", "type": "http", "target": "https://app.airlok.ru/mcp"},
+            {"name": "pg", "scope": "local", "type": "stdio", "target": "npx @modelcontextprotocol/server-postgres", "project": "~/projects/shop"},
+            {"name": "fetch", "scope": "project", "type": "stdio", "target": "uvx mcp-server-fetch", "project": "~/projects/market/api"},
+            {"name": "sentry", "scope": "project", "type": "sse", "target": "https://mcp.sentry.dev/sse", "project": "~/projects/shop"},
+        ], "папки вне домашней не показываем")
+        self.assertNotIn("airlok_pat_x", json.dumps(got))
+        self.assertNotIn("postgres://", json.dumps(got))
+
+    def test_apply_adds_and_removes(self):
+        shop = os.path.join(self.root, "shop")
+        conf = os.path.join(self.home, ".claude.json")
+        self.write(conf, {"numStartups": 3, "projects": {shop: {"hasTrustDialogAccepted": True, "mcpServers": {"pg": {"command": "npx"}}}}})
+        aiagent.mcp_apply(self.home, {"add": {"name": "airlok", "url": "https://app.airlok.ru/mcp", "token": "airlok_pat_x"}})
+        with open(conf, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["mcpServers"]["airlok"], {"type": "http", "url": "https://app.airlok.ru/mcp", "headers": {"Authorization": "Bearer airlok_pat_x"}})
+        self.assertEqual(data["numStartups"], 3, "остальные настройки Claude на месте")
+        self.assertEqual(os.stat(conf).st_mode & 0o777, 0o600)
+        aiagent.mcp_apply(self.home, {"remove": {"name": "pg", "scope": "local", "project": "~/projects/shop"}})
+        aiagent.mcp_apply(self.home, {"remove": {"name": "airlok", "scope": "user"}})
+        with open(conf, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["mcpServers"], {})
+        self.assertEqual(data["projects"][shop], {"hasTrustDialogAccepted": True, "mcpServers": {}})
+        self.assertIn("уже нет", aiagent.mcp_apply(self.home, {"remove": {"name": "pg", "scope": "user"}}))
+        with self.assertRaisesRegex(RuntimeError, ".mcp.json"):
+            aiagent.mcp_apply(self.home, {"remove": {"name": "sentry", "scope": "project"}})
+        with self.assertRaises(RuntimeError):
+            aiagent.mcp_apply(self.home, {"add": {"name": "x", "url": "http://plain", "token": "t"}})
 
 
 class AnswerQuestionsTest(unittest.TestCase):

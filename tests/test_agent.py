@@ -25,7 +25,8 @@ CID = "0192e000-0000-7000-8000-000000000001"
 
 
 def parse(cmd, env_path=os.devnull, query_path=os.devnull, keys_path=os.devnull):
-    out = subprocess.run([sys.executable, "-c", PARSE_PY, env_path, query_path, keys_path], input=json.dumps(cmd).encode(),
+    # Правила, токен проекта и MCP-сервер PARSE_PY пишет в файлы — здесь их некуда девать.
+    out = subprocess.run([sys.executable, "-c", PARSE_PY, env_path, query_path, keys_path, os.devnull, os.devnull, os.devnull], input=json.dumps(cmd).encode(),
                          capture_output=True, check=True)
     return out.stdout.decode().split("\0")[:-1]
 
@@ -49,33 +50,49 @@ class ParseTest(unittest.TestCase):
 
     def test_ai_setup_is_checked(self):
         cmd = {"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["gemini", "claude"], "sudo": True, "bypass": False}}
-        self.assertEqual(parse(cmd), ["ok", CID, "ai_setup", "claude,gemini", "1", "0", "", "", "", "", "", "", ""], "порядок инструментов постоянный")
-        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["codex"]}}), ["ok", CID, "ai_setup", "codex", "0", "0", "", "", "", "", "", "", ""])
+        self.assertEqual(parse(cmd), ["ok", CID, "ai_setup", "claude,gemini", "1", "0", "", "", "", "", "", "", "", ""], "порядок инструментов постоянный")
+        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["codex"]}}), ["ok", CID, "ai_setup", "codex", "0", "0", "", "", "", "", "", "", "", ""])
         self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"remove": ["gemini", "codex"], "bypass": True}}),
-                         ["ok", CID, "ai_setup", "", "0", "1", "codex,gemini", "", "", "", "", "", ""], "убрать — тоже в постоянном порядке")
-        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": [], "sudo": True}}), ["ok", CID, "ai_setup", "", "1", "0", "", "", "", "", "", "", ""],
+                         ["ok", CID, "ai_setup", "", "0", "1", "codex,gemini", "", "", "", "", "", "", ""], "убрать — тоже в постоянном порядке")
+        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": [], "sudo": True}}), ["ok", CID, "ai_setup", "", "1", "0", "", "", "", "", "", "", "", ""],
                          "без инструментов — только права")
         self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"update": ["claude"], "bypass": True}}),
-                         ["ok", CID, "ai_setup", "", "0", "1", "", "claude", "", "", "", "", ""])
+                         ["ok", CID, "ai_setup", "", "0", "1", "", "claude", "", "", "", "", "", ""])
         with tempfile.TemporaryDirectory() as tmp:
             rules, token = os.path.join(tmp, "rules.md"), os.path.join(tmp, "token")
             cmd = {"id": CID, "kind": "ai_setup", "ai_setup": {"mode": "auto", "rules": "# Правила\n", "project": {"name": "shop", "repo": "acme/shop", "token": "ghs_x1"}}}
             out = subprocess.run([sys.executable, "-c", PARSE_PY, os.devnull, os.devnull, os.devnull, rules, token], input=json.dumps(cmd).encode(),
                                  capture_output=True, check=True).stdout.decode().split("\0")[:-1]
-            self.assertEqual(out, ["ok", CID, "ai_setup", "", "0", "0", "", "", "auto", "1", "shop", "acme/shop", ""], "токен — не в полях, а в файле")
+            self.assertEqual(out, ["ok", CID, "ai_setup", "", "0", "0", "", "", "auto", "1", "shop", "acme/shop", "", ""], "токен — не в полях, а в файле")
             with open(rules, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "# Правила\n")
             with open(token, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "ghs_x1")
             self.assertEqual(os.stat(token).st_mode & 0o777, 0o600)
         into = {"id": CID, "kind": "ai_setup", "ai_setup": {"project": {"name": "api", "repo": "acme/api", "into": "shop"}}}
-        self.assertEqual(parse(into)[10:], ["api", "acme/api", "shop"], "репозиторий в проект из нескольких")
+        self.assertEqual(parse(into)[10:], ["api", "acme/api", "shop", ""], "репозиторий в проект из нескольких")
+        with tempfile.TemporaryDirectory() as tmp:
+            mcp = os.path.join(tmp, "mcp.json")
+            add = {"name": "airlok", "url": "https://app.airlok.ru/mcp", "token": "airlok_pat_x1"}
+            cmd = {"id": CID, "kind": "ai_setup", "ai_setup": {"mcp": {"add": add}}}
+            out = subprocess.run([sys.executable, "-c", PARSE_PY, os.devnull, os.devnull, os.devnull, os.devnull, os.devnull, mcp], input=json.dumps(cmd).encode(),
+                                 capture_output=True, check=True).stdout.decode().split("\0")[:-1]
+            self.assertEqual(out[13], "1")
+            self.assertNotIn("airlok_pat_x1", "".join(out), "ключ — не в полях, а в файле")
+            with open(mcp, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"add": add})
+            self.assertEqual(os.stat(mcp).st_mode & 0o777, 0o600)
+        rm = {"id": CID, "kind": "ai_setup", "ai_setup": {"mcp": {"remove": {"name": "github", "scope": "local", "project": "~/projects/shop"}}}}
+        self.assertEqual(parse(rm)[0], "ok")
         for bad in ({"tools": ["claude;reboot"]}, {"tools": "claude"}, {"tools": ["claude"], "sudo": "false"},
                     {"tools": ["claude"], "bypass": 1}, {"remove": "codex"}, {"remove": ["rm -rf"]},
                     {"tools": ["codex"], "remove": ["codex"]}, {"update": ["codex"]}, {"update": "claude"},
                     {"mode": "yolo"}, {"rules": 5}, {"rules": "x" * 40000}, {"project": {"name": "../x"}}, {"project": {"name": "ok", "repo": "a b"}},
                     {"project": {"name": "ok", "token": "x y"}}, {"project": {"name": "ok", "into": "../etc"}},
-                    {"project": {"name": "ok", "into": ["shop"]}}, None, "claude"):
+                    {"project": {"name": "ok", "into": ["shop"]}},
+                    {"mcp": {"add": {"name": "airlok", "url": "http://evil", "token": "x"}}}, {"mcp": {"add": {"name": "a b", "url": "https://x.ru/mcp", "token": "x"}}},
+                    {"mcp": {"add": {"name": "a", "url": "https://x.ru/mcp", "token": "x y"}}}, {"mcp": {"remove": {"name": "a", "scope": "project"}}},
+                    {"mcp": {}}, {"mcp": {"add": {"name": "a", "url": "https://x.ru/mcp", "token": "x"}, "remove": {"name": "a", "scope": "user"}}}, None, "claude"):
             self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": bad})[0], "bad", bad)
 
     def test_ai_login_is_checked(self):
@@ -628,7 +645,7 @@ class HeartbeatTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
             code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp"]', code)
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],

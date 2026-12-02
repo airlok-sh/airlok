@@ -3,7 +3,7 @@
 # Control, чтобы управлять Claude с телефона или из браузера, пока ноутбук закрыт.
 #
 #   ai-agent.sh setup [--tools claude,codex,gemini] [--remove …] [--update claude] [--sudo|--no-sudo]
-#                     [--mode default|acceptEdits|auto|bypassPermissions|plan] [--rules-file ФАЙЛ]
+#                     [--mode default|acceptEdits|auto|bypassPermissions|plan] [--rules-file ФАЙЛ] [--mcp-file ФАЙЛ]
 #                     [--project ИМЯ [--project-repo ВЛАДЕЛЕЦ/РЕПОЗИТОРИЙ --project-token-file ФАЙЛ] [--project-into ПРОЕКТ]]
 #   ai-agent.sh connect — войти в Claude и запустить Remote Control (человек, в терминале)
 #   ai-agent.sh status  — что стоит и работает ли Remote Control
@@ -355,7 +355,7 @@ EOF
 
 setup() {
 	need_root
-	local tools="" remove="" update="" sudo="" bypass="" mode="" rules_file="" project="" project_repo="" project_into="" token_file="" prev into=()
+	local tools="" remove="" update="" sudo="" bypass="" mode="" rules_file="" mcp_file="" project="" project_repo="" project_into="" token_file="" prev into=()
 	while (($#)); do
 		case $1 in
 		--tools)
@@ -381,6 +381,11 @@ setup() {
 		--rules-file)
 			[[ -r ${2:-} ]] || die "после --rules-file — файл с правилами для Claude"
 			rules_file=$2
+			shift
+			;;
+		--mcp-file)
+			[[ -r ${2:-} ]] || die "после --mcp-file — файл с MCP-сервером: что подключить или убрать"
+			mcp_file=$2
 			shift
 			;;
 		--project)
@@ -446,6 +451,10 @@ setup() {
 	fi
 	write_conf "$tools" "${sudo:-0}" "$mode"
 	rm -f "$AI_CACHE"
+	if [[ -n $mcp_file ]]; then
+		step "ИИ-агент: MCP-сервер"
+		logged "MCP-сервер" as_ai python3 "$RECIPES_DIR/aiagent.py" mcp-apply <"$mcp_file" || die "$(why_failed "MCP-сервер")"
+	fi
 	if [[ -n $rules_file ]]; then
 		as_ai python3 "$RECIPES_DIR/aiagent.py" write-rules <"$rules_file" || die "не удалось записать правила в ~/.claude/CLAUDE.md"
 		ok "правила для Claude — в $(ai_home)/.claude/CLAUDE.md"

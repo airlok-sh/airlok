@@ -12,6 +12,9 @@
 #                          открыты SSH, 80, 443 и все порты, которые уже слушают снаружи
 #   --strict               строгий режим: дашборд не получит доступа к серверу (recipes/strict.py)
 #   --allow-repo РЕПОЗИТОРИЙ  что можно публиковать в строгом режиме: владелец/имя или https://хост/путь.git
+#   --ai claude,codex,gemini  подготовить сервер под ИИ-агента: пользователь ai и эти инструменты (recipes/ai-agent.sh)
+#   --ai-sudo              дать пользователю ai sudo без пароля
+#   --ai-bypass            Remote Control запускает сессии Claude без подтверждений
 #
 # Для строгого режима лучше не запускать скрипт из сети, а прочитать код и поставить именно его:
 #   git clone https://github.com/airlok-sh/airlok /opt/airlok && git -C /opt/airlok checkout КОММИТ
@@ -132,7 +135,7 @@ if [[ -n ${1:-} && ${1:-} != --* ]]; then
 	dashboard=$1
 	shift
 fi
-letsencrypt=0 le_email="" keys_only=0 strict=0 allow=()
+letsencrypt=0 le_email="" keys_only=0 strict=0 allow=() ai="" ai_opts=()
 grep -qx 'AIRLOK_MODE=strict' /etc/airlok/policy.env 2>/dev/null && strict=1
 while (($#)); do
 	case $1 in
@@ -151,11 +154,19 @@ while (($#)); do
 		allow+=(--allow-repo "$2")
 		shift
 		;;
+	--ai)
+		[[ ${2:-} =~ ^(claude|codex|gemini)(,(claude|codex|gemini))*$ ]] || die "после --ai — список через запятую: claude, codex, gemini"
+		ai=$2
+		shift
+		;;
+	--ai-sudo) ai_opts+=(--sudo) ;;
+	--ai-bypass) ai_opts+=(--bypass) ;;
 	*) die "неизвестная опция: $1" ;;
 	esac
 	shift
 done
 ((strict || !${#allow[@]})) || die "--allow-repo работает только вместе с --strict"
+[[ -n $ai || ${#ai_opts[@]} -eq 0 ]] || die "--ai-sudo и --ai-bypass работают только вместе с --ai"
 # Проверяем до установки: опечатка в email не должна обнаружиться через десять минут.
 if [[ -n $le_email && ! $le_email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
 	die "это не похоже на email: ${le_email}"
@@ -204,6 +215,18 @@ if [[ -n $dashboard ]]; then
 	printf '%s\n' "$token" | "$DIR/recipes/notify.sh" dashboard "$dashboard"
 fi
 
+# После подключения к дашборду: ИИ-агент ставится несколько минут и может не встать (Anthropic и
+# OpenAI не пускают серверы из России), а сервер к этому времени уже должен быть на связи.
+ai_ok=0
+if [[ -n $ai ]]; then
+	if "$DIR/recipes/ai-agent.sh" setup --tools "$ai" "${ai_opts[@]}"; then
+		ai_ok=1
+		[[ -n $dashboard ]] && systemctl start --no-block airlok-healthcheck.service
+	else
+		echo "ИИ-агент не настроился, остальное готово. Повторить: sudo ${DIR}/recipes/ai-agent.sh setup --tools ${ai}" >&2
+	fi
+fi
+
 cat <<EOF
 
 Сервер готов. Дальше:
@@ -218,6 +241,11 @@ if ((strict)); then
 fi
 if ((!letsencrypt)) && ! grep -qx 'LETSENCRYPT=1' /etc/airlok/server.env 2>/dev/null; then
 	echo "  настоящий сертификат вместо самоподписанного: sudo ${DIR}/recipes/server-base.sh letsencrypt"
+fi
+if ((ai_ok)) && [[ ,$ai, == *,claude,* ]]; then
+	echo "  войти в Claude и включить Remote Control: sudo ${DIR}/recipes/ai-agent.sh connect"
+elif ((ai_ok)); then
+	echo "  ИИ-агент: sudo -iu ai, затем ${ai//,/ или }"
 fi
 
 if ((!keys_only)); then

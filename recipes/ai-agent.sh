@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# Сервер под ИИ-агента: отдельный пользователь ai, Claude Code, Codex или Gemini CLI и служба Remote
+# Control, чтобы управлять Claude с телефона или из браузера, пока ноутбук закрыт.
+#
+#   ai-agent.sh setup [--tools claude,codex,gemini] [--sudo|--no-sudo] [--bypass|--no-bypass]
+#   ai-agent.sh connect — войти в Claude и запустить Remote Control (человек, в терминале)
+#   ai-agent.sh status  — что стоит и работает ли Remote Control
+#   ai-agent.sh unit    — переписать службу по /etc/airlok/ai.env (так делает update.sh)
+#
+# Агент работает от пользователя ai, а не от root: Claude Code не пускает режим без подтверждений
+# под root, а без sudo и группы docker агенту не достаются сайты, базы и ключи сервера. --sudo даёт
+# ему права root — это выбор человека. Инструменты setup добавляет и никогда не удаляет; повторный
+# запуск без опций чинит то, что уже выбрано.
+
+source "$(dirname "$0")/lib.sh"
+
+AI_USER=ai
+AI_COMMENT="airlok AI agent"
+AI_CONF=/etc/airlok/ai.env
+AI_UNIT=airlok-ai-remote
+AI_SUDOERS=/etc/sudoers.d/airlok-ai
+AI_SOCKET=airlok-ai
+AI_SESSION=remote
+AI_LOG=/var/log/airlok-ai.log
+AI_CACHE=/var/lib/airlok/health/ai-cache.json
+TOOLS_RE='^(claude|codex|gemini)(,(claude|codex|gemini))*$'
+NODE_MAJOR=22
+# Gemini CLI и Codex требуют Node.js 20 и новее.
+NODE_MIN=20
+NODE_DIR=/usr/local/lib/nodejs
+PACKAGES=(git tmux curl ca-certificates xz-utils build-essential python3-venv ripgrep unzip)
+
+ai_home() { getent passwd "$AI_USER" | cut -d: -f6; }
+
+# as_ai КОМАНДА… — от пользователя ai, с его HOME и ~/.local/bin в PATH и без окружения root.
+as_ai() {
+	local home
+	home=$(ai_home)
+	(cd "$home" && runuser -u "$AI_USER" -- env -i HOME="$home" USER="$AI_USER" LOGNAME="$AI_USER" SHELL=/bin/bash \
+		LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@")
+}
+
+# merge_tools БЫЛО НОВОЕ — объединение списков в постоянном порядке.
+merge_tools() {
+	local out=() t
+	for t in claude codex gemini; do
+		[[ ,$1,$2, == *,"$t",* ]] && out+=("$t")
+	done
+	(IFS=,; echo "${out[*]}")
+}
+
+has_tool() { [[ ,$1, == *,"$2",* ]]; }
+
+# logged ЧТО КОМАНДА… — длинный вывод установщиков в журнал, при ошибке — его хвост. Код выхода — команды.
+logged() {
+	local what=$1 rc=0 from
+	shift
+	echo "== $(date -u +%FT%TZ) ${what}" >>"$AI_LOG"
+	from=$(wc -l <"$AI_LOG")
+	"$@" >>"$AI_LOG" 2>&1 || rc=$?
+	# Только эта попытка, а строки обрезаны: в журнал попадает и HTML-страница вместо скрипта.
+	((rc == 0)) || tail -n "+$((from + 1))" "$AI_LOG" | tail -20 | cut -c1-300 >&2
+	return "$rc"
+}
+
+# Официальный установщик Anthropic. Серверам из России claude.ai вместо него отдаёт HTML-страницу с
+# кодом 200 — её отличаем по первой строке, а не выполняем. Код 3 — не скрипт.
+CLAUDE_INSTALL='s=$(curl -fsSL --max-time 120 https://claude.ai/install.sh) || exit 1
+[[ $s == "#!"* ]] || { echo "claude.ai отдал не установщик, а страницу: $(head -c 200 <<<"$s")"; exit 3; }
+bash -c "$s"'
+
+ensure_user() {
+	local home g
+	if ! id "$AI_USER" >/dev/null 2>&1; then
+		useradd --create-home --shell /bin/bash --comment "$AI_COMMENT" "$AI_USER"
+		ok "пользователь ${AI_USER}"
+	elif [[ $(getent passwd "$AI_USER" | cut -d: -f5) != "$AI_COMMENT" ]]; then
+		die "пользователь ${AI_USER} уже есть и создан не airlok: чужого пользователя мы не трогаем"
+	else
+		ok "пользователь ${AI_USER} уже есть"
+	fi
+	home=$(ai_home)
+	chmod 750 "$home"
+	install -d -o "$AI_USER" -g "$AI_USER" -m 750 "$home/projects" "$home/.local" "$home/.local/bin"
+	# docker и sudo — те же права root. Агент получает их только опцией --sudo, а не через группы.
+	for g in docker sudo admin lxd; do
+		gpasswd -d "$AI_USER" "$g" >/dev/null 2>&1 || true
+	done
+}
+
+set_sudo() {
+	local tmp
+	if [[ $1 == 1 ]]; then
+		tmp=$(mktemp)
+		echo "${AI_USER} ALL=(ALL:ALL) NOPASSWD: ALL" >"$tmp"
+		visudo -cqf "$tmp" || {
+			rm -f "$tmp"
+			die "sudo не принял правило для ${AI_USER}"
+		}
+		install -m 440 "$tmp" "$AI_SUDOERS"
+		rm -f "$tmp"
+		ok "у ${AI_USER} есть sudo без пароля: агент может всё, что может root"
+	else
+		rm -f "$AI_SUDOERS"
+		ok "у ${AI_USER} нет sudo: сайты, базы и ключи сервера агенту не видны"
+	fi
+}
+
+install_packages() {
+	local missing=() p
+	for p in "${PACKAGES[@]}"; do
+		[[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null) == ii* ]] || missing+=("$p")
+	done
+	if ((${#missing[@]})); then
+		"$RECIPES_DIR/server-base.sh" apt-install "пакеты для ИИ-агента" "${missing[@]}" || exit 1
+	fi
+	ok "git, tmux, сборка пакетов, Python venv"
+}
+
+node_major() {
+	command -v node >/dev/null || return 0
+	node -v | sed -nE 's/^v([0-9]+)\..*/\1/p'
+}
+
+# install_node — Node.js с nodejs.org в /usr/local: в Ubuntu 22.04 и 24.04 он старше, чем нужно
+# агентам, а сторонний репозиторий apt ради него не заводим. Архив сверяем с SHASUMS256.txt.
+install_node() {
+	local major arch base tmp file dir b
+	major=$(node_major)
+	if [[ -n $major ]] && ((major >= NODE_MIN)); then
+		ok "Node.js $(node -v)"
+		return
+	fi
+	case $(uname -m) in
+	x86_64) arch=x64 ;;
+	aarch64) arch=arm64 ;;
+	*) die "Node.js для $(uname -m) не ставим: поставьте Node.js ${NODE_MIN}+ сами и запустите setup ещё раз" ;;
+	esac
+	base=https://nodejs.org/dist/latest-v${NODE_MAJOR}.x
+	tmp=$(mktemp -d)
+	curl -fsSL --max-time 60 "$base/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt" || die "не удалось скачать список версий Node.js с nodejs.org"
+	file=$(awk -v want="linux-${arch}.tar.xz" '$2 ~ ("^node-v[0-9.]+-" want "$") {print $2; exit}' "$tmp/SHASUMS256.txt")
+	[[ -n $file ]] || die "на nodejs.org нет Node.js ${NODE_MAJOR} для linux-${arch}"
+	curl -fsSL --max-time 600 "$base/$file" -o "$tmp/$file" || die "не удалось скачать ${file}"
+	(cd "$tmp" && grep -F "  ${file}" SHASUMS256.txt | sha256sum -c --quiet -) || die "контрольная сумма ${file} не сошлась"
+	dir=$NODE_DIR/${file%.tar.xz}
+	install -d -m 755 "$NODE_DIR"
+	rm -rf "$dir"
+	tar -xJf "$tmp/$file" -C "$NODE_DIR" --no-same-owner
+	for b in node npm npx corepack; do
+		ln -sfn "$dir/bin/$b" "/usr/local/bin/$b"
+	done
+	rm -rf "$tmp"
+	ok "Node.js $(node -v)"
+}
+
+# install_tools СПИСОК — инструменты ставятся в ~/.local пользователя ai: обновлять их агент может
+# сам, без sudo. Уже стоящие не трогаем: Claude Code обновляется сам, остальные — npm update -g.
+install_tools() {
+	local home
+	home=$(ai_home)
+	as_ai npm config set prefix "$home/.local" >/dev/null
+	if has_tool "$1" claude; then
+		if [[ ! -x $home/.local/bin/claude ]]; then
+			local rc=0
+			logged "Claude Code" as_ai bash -c "$CLAUDE_INSTALL" || rc=$?
+			((rc != 3)) || die "claude.ai не отдаёт установщик этому серверу: так Anthropic отвечает серверам из России. Для ИИ-агента нужен сервер за рубежом"
+			((rc == 0)) || die "Claude Code не установился, лог: ${AI_LOG}"
+		fi
+		ok "Claude Code $(as_ai claude --version 2>/dev/null | head -1)"
+	fi
+	if has_tool "$1" codex; then
+		[[ -x $home/.local/bin/codex ]] || logged "Codex" as_ai npm install -g --no-fund --no-audit @openai/codex ||
+			die "Codex не установился, лог: ${AI_LOG}"
+		ok "Codex $(as_ai codex --version 2>/dev/null | head -1)"
+	fi
+	if has_tool "$1" gemini; then
+		[[ -x $home/.local/bin/gemini ]] || logged "Gemini CLI" as_ai npm install -g --no-fund --no-audit @google/gemini-cli ||
+			die "Gemini CLI не установился, лог: ${AI_LOG}"
+		ok "Gemini CLI $(as_ai gemini --version 2>/dev/null | head -1)"
+	fi
+}
+
+# write_unit — служба Remote Control. Claude работает в tmux: при первом запуске он спрашивает на экране,
+# доверять ли папке и включать ли Remote Control, а connect подключает человека к этому экрану. Папка —
+# ~/projects: доверие к домашней Claude не запоминает. Без входа в аккаунт служба не стартует
+# (ExecCondition), а не перезапускается по кругу. Возвращает 0, если служба изменилась.
+write_unit() {
+	local home args="remote-control"
+	home=$(ai_home)
+	[[ $(conf_value "$AI_CONF" AI_BYPASS) == 1 ]] && args+=" --permission-mode bypassPermissions"
+	write_if_changed "/etc/systemd/system/${AI_UNIT}.service" 0644 <<EOF || return 1
+[Unit]
+Description=airlok: Remote Control для Claude Code (пользователь ${AI_USER})
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=forking
+User=${AI_USER}
+WorkingDirectory=${home}/projects
+Environment=PATH=${home}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecCondition=/usr/bin/python3 ${RECIPES_DIR}/aiagent.py logged-in
+ExecStart=/usr/bin/tmux -L ${AI_SOCKET} new-session -d -s ${AI_SESSION} -x 120 -y 40 claude ${args}
+ExecStop=/usr/bin/tmux -L ${AI_SOCKET} kill-session -t ${AI_SESSION}
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	systemctl daemon-reload
+}
+
+write_conf() {
+	install -d -m 755 "${AI_CONF%/*}"
+	write_if_changed "$AI_CONF" 0644 <<EOF || true
+# ИИ-агент airlok: что поставлено. Меняет ai-agent.sh setup.
+AI_TOOLS=$1
+AI_SUDO=$2
+AI_BYPASS=$3
+EOF
+}
+
+setup() {
+	need_root
+	local tools="" sudo="" bypass="" prev
+	while (($#)); do
+		case $1 in
+		--tools)
+			[[ ${2:-} =~ $TOOLS_RE ]] || die "после --tools — список через запятую: claude, codex, gemini"
+			tools=$2
+			shift
+			;;
+		--sudo) sudo=1 ;;
+		--no-sudo) sudo=0 ;;
+		--bypass) bypass=1 ;;
+		--no-bypass) bypass=0 ;;
+		*) die "неизвестная опция: $1" ;;
+		esac
+		shift
+	done
+	prev=$(conf_value "$AI_CONF" AI_TOOLS)
+	[[ -n $prev || -n $tools ]] || tools=claude
+	tools=$(merge_tools "$prev" "$tools")
+	sudo=${sudo:-$(conf_value "$AI_CONF" AI_SUDO)}
+	bypass=${bypass:-$(conf_value "$AI_CONF" AI_BYPASS)}
+
+	step "ИИ-агент: пользователь ${AI_USER}"
+	ensure_user
+	set_sudo "${sudo:-0}"
+	step "ИИ-агент: Node.js и пакеты"
+	install_packages
+	install_node
+	step "ИИ-агент: инструменты"
+	install_tools "$tools"
+	write_conf "$tools" "${sudo:-0}" "${bypass:-0}"
+	rm -f "$AI_CACHE"
+
+	if ! has_tool "$tools" claude; then
+		echo
+		echo "Готово. Зайдите на сервер и выполните: sudo -iu ${AI_USER}, затем codex или gemini — они попросят войти."
+		return
+	fi
+	step "ИИ-агент: Remote Control"
+	write_unit && systemctl try-restart "${AI_UNIT}.service"
+	systemctl enable "${AI_UNIT}.service" >/dev/null 2>&1
+	if python3 "$RECIPES_DIR/aiagent.py" logged-in; then
+		systemctl start "${AI_UNIT}.service"
+		ok "Claude уже вошёл в аккаунт, Remote Control запущен"
+		return
+	fi
+	ok "служба готова и запустится, когда Claude войдёт в аккаунт"
+	cat <<EOF
+
+Остался один шаг, который делаете вы: зайдите на сервер по SSH и выполните
+  sudo ${RECIPES_DIR}/ai-agent.sh connect
+Claude попросит войти в аккаунт с подпиской и один раз — подтвердить доверие к папке и Remote Control.
+EOF
+}
+
+connect() {
+	need_root
+	[[ -t 0 && -t 1 ]] || die "connect запускают в терминале: Claude попросит войти и ответить на вопросы"
+	has_tool "$(conf_value "$AI_CONF" AI_TOOLS)" claude || die "Claude Code не установлен: sudo $0 setup --tools claude"
+	rm -f "$AI_CACHE"
+	if ! python3 "$RECIPES_DIR/aiagent.py" logged-in; then
+		step "Вход в Claude"
+		cat <<'EOF'
+Claude покажет ссылку. Откройте её в браузере на любом устройстве, войдите в аккаунт с подпиской
+(Pro или Max: Remote Control работает только с ней) и вставьте сюда код со страницы.
+EOF
+		as_ai claude auth login --claudeai || die "вход не получился: запустите команду ещё раз"
+		python3 "$RECIPES_DIR/aiagent.py" logged-in || die "Claude так и не вошёл в аккаунт: запустите команду ещё раз"
+	fi
+	step "Remote Control"
+	write_unit || true
+	systemctl enable "${AI_UNIT}.service" >/dev/null 2>&1
+	systemctl restart "${AI_UNIT}.service" || die "служба не запустилась: journalctl -u ${AI_UNIT}"
+	sleep 2
+	systemctl is-active --quiet "${AI_UNIT}.service" || die "служба не запустилась: journalctl -u ${AI_UNIT}"
+	cat <<EOF
+
+Сейчас откроется экран Claude на сервере. Если он спросит, доверять ли папке («Yes, I trust this folder»)
+и включать ли Remote Control (y), — согласитесь. Когда вопросов не останется, просто закройте окно
+терминала: Claude продолжит работать. Подключаться к нему — из приложения Claude или на claude.ai/code.
+EOF
+	read -rp "Нажмите Enter, чтобы открыть экран Claude… " _
+	as_ai tmux -L "$AI_SOCKET" attach -t "$AI_SESSION" || true
+}
+
+refresh_unit() {
+	need_root
+	has_tool "$(conf_value "$AI_CONF" AI_TOOLS)" claude || return 0
+	id "$AI_USER" >/dev/null 2>&1 || return 0
+	write_unit && systemctl try-restart "${AI_UNIT}.service"
+	return 0
+}
+
+case ${1:-} in
+setup)
+	shift
+	setup "$@"
+	;;
+connect) connect ;;
+status) python3 "$RECIPES_DIR/aiagent.py" status ;;
+unit) refresh_unit ;;
+*) die "использование: $0 setup [--tools claude,codex,gemini] [--sudo] [--bypass] | connect | status" ;;
+esac

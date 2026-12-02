@@ -10,6 +10,7 @@
 #   server-base.sh confirm-ssh — подтвердить, что вход по ключу работает, и отменить откат
 #   server-base.sh ssh-open    — вернуть вход по паролю, который закрыл airlok
 #   server-base.sh letsencrypt [EMAIL] — выпускать для сайтов сертификаты Let's Encrypt
+#   server-base.sh apt-install ЧТО ПАКЕТ… — поставить пакеты, дождавшись занятого apt
 #
 # AIRLOK_FIREWALL=off — при первой установке не включать ufw (опция --no-firewall установщика).
 
@@ -550,6 +551,11 @@ ssh)
 letsencrypt)
 	need_root
 	letsencrypt "${2:-}"
+	;;
+apt-install)
+	need_root
+	(($# >= 3)) || die "использование: $0 apt-install ЧТО ПАКЕТ…"
+	apt_install "$2" "${@:3}"
 	;;
 --skip-ssh) main skip-ssh ;;
 "") main ;;

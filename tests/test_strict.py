@@ -43,7 +43,7 @@ class RefusalTest(unittest.TestCase):
             self.assertIsNone(self.refuse(kind, "shop", "other/repo", is_strict=False), kind)
 
     def test_access_to_the_server_is_closed(self):
-        for kind in ("update", "ssh_keys", "ssh_password", "db_query", "data_move", "os_upgrade"):
+        for kind in ("update", "ssh_keys", "ssh_password", "db_query", "data_move", "os_upgrade", "ai_setup"):
             self.assertIn("строгий режим", self.refuse(kind), kind)
         self.assertIn("строгий режим запрещает запросы к базе из дашборда на этом сервере.", self.refuse("db_query"))
 
@@ -184,7 +184,7 @@ class HandleTest(unittest.TestCase):
             f'ENV_JSON={self.tmp.name!r}/env.json DBQ_JSON={self.tmp.name!r}/q.json KEYS_JSON={self.tmp.name!r}/k.json',
             'send_result() { echo "result $1 $2 $3"; }',
             'dashboard_fetch() { { echo "db-result $2"; cat "${4#@}"; echo; } >&2; }',
-            *[f'run_{n}() {{ echo "RUN {n} $*"; }}' for n in ("update", "restart", "remove", "db_query", "ssh_keys", "ssh_password", "data_move", "os_reboot", "os_upgrade", "deploy")],
+            *[f'run_{n}() {{ echo "RUN {n} $*"; }}' for n in ("update", "restart", "remove", "db_query", "ssh_keys", "ssh_password", "data_move", "os_reboot", "os_upgrade", "ai_setup", "deploy")],
             parse, funcs,
             # Выкатка и перенос данных идут в фоне: дождаться их вывода.
             'handle "$2"; wait_long',
@@ -210,6 +210,7 @@ class HandleTest(unittest.TestCase):
         {"kind": "os_upgrade", "os_upgrade": {"action": "reboot"}},
         {"kind": "data_move", "data_move": {"op": "export", "app": "shop", "db_url": "https://evil.example/x"}},
         {"kind": "remove", "remove": {"app": "shop", "with_data": True}},
+        {"kind": "ai_setup", "ai_setup": {"tools": ["claude"], "sudo": True}},
     ]
 
     def test_normal_mode_runs_everything(self):

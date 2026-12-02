@@ -47,6 +47,14 @@ class ParseTest(unittest.TestCase):
         for bad in ({"action": "reboot; rm -rf /"}, {"action": ["reboot"]}, {}, "reboot", None):
             self.assertEqual(parse({"id": CID, "kind": "os_upgrade", "os_upgrade": bad})[0], "bad", bad)
 
+    def test_ai_setup_is_checked(self):
+        cmd = {"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["gemini", "claude"], "sudo": True, "bypass": False}}
+        self.assertEqual(parse(cmd), ["ok", CID, "ai_setup", "claude,gemini", "1", "0"], "порядок инструментов постоянный")
+        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["codex"]}}), ["ok", CID, "ai_setup", "codex", "0", "0"])
+        for bad in ({"tools": []}, {"tools": ["claude;reboot"]}, {"tools": "claude"}, {"tools": ["claude"], "sudo": "false"},
+                    {"tools": ["claude"], "bypass": 1}, None, "claude"):
+            self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": bad})[0], "bad", bad)
+
     def test_db_query_goes_to_file(self):
         q = {"app": "shop", "statements": [{"sql": "SELECT 'a\x00'; DROP", "params": []}], "max_rows": 50, "max_cell": 300}
         with tempfile.TemporaryDirectory() as tmp:
@@ -589,12 +597,25 @@ class HeartbeatTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
             code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup"]', code)
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
-        out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0"],
+        out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],
                              capture_output=True, text=True, check=True)
         self.assertIn("release_links", json.loads(out.stdout)["caps"])
+        self.assertNotIn("ai_agent", json.loads(out.stdout), "без агента поля нет: дашборд не покажет пустой блок")
+
+    def test_reports_ai_agent(self):
+        with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
+            code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
+        if not os.path.exists("/proc/meminfo"):
+            self.skipTest("отметка читает /proc, как на сервере")
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as ai:
+            json.dump({"tools": {"claude": "2.1.0"}, "login": "yes", "remote": "running"}, ai)
+            ai.flush()
+            out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", ai.name],
+                                 capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(out.stdout)["ai_agent"]["remote"], "running")
 
 
 class StageMarkTest(unittest.TestCase):

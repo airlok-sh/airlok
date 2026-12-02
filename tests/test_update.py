@@ -157,7 +157,7 @@ class UpdateScriptTest(unittest.TestCase):
             PORTABLE_WRITE, self.conf, self.policy, os.path.join(self.tmp, "etc", "dashboard.env"))
         self.write("recipes/lib.sh", lib)
         shutil.copy(os.path.join(RECIPES, "update.sh"), os.path.join(self.origin, "recipes", "update.sh"))
-        for stub in ("server-base.sh", "notify.sh"):
+        for stub in ("server-base.sh", "notify.sh", "ai-agent.sh"):
             self.write("recipes/" + stub, "#!/bin/sh\nexit 0\n", mode=0o755)
 
     def write(self, path, content, mode=0o644):

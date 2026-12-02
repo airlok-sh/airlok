@@ -68,6 +68,8 @@ fi
 # Дальше работают уже новые скрипты: они досоздают то, что появилось в этой версии. Причину
 # неудачи они пишут сами.
 "$RECIPES_DIR/server-base.sh" --skip-ssh || exit 1
+# Служба Remote Control — из новой версии рецепта; инструменты агента обновление не трогает.
+"$RECIPES_DIR/ai-agent.sh" unit || exit 1
 if [[ -r $DASHBOARD_CONF ]]; then
 	"$RECIPES_DIR/notify.sh" install-healthcheck || exit 1
 	AIRLOK_DEFER_AGENT_RESTART=1 "$RECIPES_DIR/notify.sh" install-agent || exit 1

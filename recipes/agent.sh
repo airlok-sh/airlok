@@ -7,7 +7,7 @@
 # устройств (sshkeys.py), закрыть или открыть вход по паролю, выгрузить и загрузить данные
 # приложения при переезде, сделать копию базы в хранилище и восстановить её оттуда (app-data.sh),
 # а по подтверждению человека в дашборде — обновиться сам, поставить обновления системы и
-# перезагрузить сервер (os-upgrade.sh):
+# перезагрузить сервер (os-upgrade.sh), подготовить сервер под ИИ-агента (ai-agent.sh):
 # произвольную команду дашборд прислать не может, а каждое поле команды проверяется здесь
 # заново — значения доходят до команд от root.
 # Сервер сам ходит в дашборд, входящих соединений агент не принимает.
@@ -36,6 +36,8 @@ SSH_LOGIN_WAIT=300
 SSH_LOGIN_SLICE=6
 PROGRESS_EVERY=3
 OS_UPGRADE_TIMEOUT=2700
+# Node.js, Claude Code и пакеты на медленном сервере — до нескольких минут каждый.
+AI_SETUP_TIMEOUT=1800
 # За столько сервер точно ушёл в перезагрузку, если собирался: дальше — итог «не перезагрузился».
 OS_REBOOT_WAIT=180
 OS_UNIT=airlok-os-upgrade
@@ -199,6 +201,19 @@ if kind == "os_upgrade":
     if not isinstance(u, dict) or u.get("action") not in ("upgrade", "reboot"):
         emit("bad", cid, "в команде нет нужного действия с системой: upgrade или reboot")
     emit("ok", cid, "os_upgrade", u["action"])
+if kind == "ai_setup":
+    a = cmd.get("ai_setup")
+    if not isinstance(a, dict):
+        emit("bad", cid, "в команде нет параметров ИИ-агента")
+    tools = a.get("tools")
+    if not isinstance(tools, list) or not tools or not all(t in ("claude", "codex", "gemini") for t in tools):
+        emit("bad", cid, "инструменты ИИ-агента — claude, codex или gemini")
+    sudo, bypass = a.get("sudo", False), a.get("bypass", False)
+    # Только настоящий bool: строка "false" не должна дать агенту sudo.
+    if not isinstance(sudo, bool) or not isinstance(bypass, bool):
+        emit("bad", cid, "поля sudo и bypass должны быть true или false")
+    emit("ok", cid, "ai_setup", ",".join(t for t in ("claude", "codex", "gemini") if t in tools),
+         "1" if sudo else "0", "1" if bypass else "0")
 if kind == "data_move":
     m = cmd.get("data_move")
     if not isinstance(m, dict) or m.get("op") not in ("export", "import", "resume", "backup", "restore"):
@@ -923,6 +938,27 @@ run_update() {
 	exec "$SELF"
 }
 
+# run_ai_setup ID ИНСТРУМЕНТЫ SUDO BYPASS — подготовить сервер под ИИ-агента (ai-agent.sh). Опции sudo и
+# bypass дашборд присылает всегда: что отмечено в его окне, то и ставится.
+run_ai_setup() {
+	local id=$1 tools=$2 log=$CMD_LOG rc message="" args=(--tools "$2")
+	if [[ $3 == 1 ]]; then args+=(--sudo); else args+=(--no-sudo); fi
+	if [[ $4 == 1 ]]; then args+=(--bypass); else args+=(--no-bypass); fi
+	echo "команда ${id}: ИИ-агент (${tools})"
+	install -m 600 /dev/null "$log"
+	timeout --kill-after=30 "$AI_SETUP_TIMEOUT" "$RECIPES_DIR/ai-agent.sh" setup "${args[@]}" </dev/null >"$log" 2>&1
+	rc=$?
+	if ((rc == 124 || rc == 137)); then
+		message="настройка не уложилась в $((AI_SETUP_TIMEOUT / 60)) минут и была остановлена"
+	fi
+	heartbeat_now
+	if ((rc == 0)); then
+		send_result "$id" success "$message" "$log"
+	else
+		send_result "$id" failed "$message" "$log"
+	fi
+}
+
 # audit РЕШЕНИЕ ID ВИД [ПОДРОБНОСТИ] — строка в журнал команд, без токенов и ссылок на хранилище.
 audit() {
 	local size
@@ -1109,6 +1145,7 @@ handle() {
 	data_move) details="op=${f[3]} app=${f[4]}" ;;
 	ssh_password) details="login=${f[3]} user=${f[4]}" ;;
 	os_upgrade) details="action=${f[3]}" ;;
+	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]}" ;;
 	*) details="" ;;
 	esac
 	# Сбой проверки — тоже отказ: в строгом режиме лучше не выполнить команду, чем выполнить лишнюю.
@@ -1151,6 +1188,7 @@ handle() {
 	db_query) run_db_query "${f[1]}" ;;
 	ssh_keys) run_ssh_keys "${f[1]}" ;;
 	ssh_password) run_ssh_password "${f[1]}" "${f[3]}" "${f[4]}" ;;
+	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" ;;
 	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
 	os_upgrade)
 		if [[ ${f[3]} == reboot ]]; then

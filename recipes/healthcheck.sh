@@ -112,7 +112,7 @@ check_app() {
 HEARTBEAT_PY='
 import json, os, sys
 
-version, password, letsencrypt, env_key, ssh_report, os_report, strict = sys.argv[1:8]
+version, password, letsencrypt, env_key, ssh_report, os_report, strict, ai_report = sys.argv[1:9]
 mem = {}
 with open("/proc/meminfo") as f:
     for line in f:
@@ -139,6 +139,11 @@ try:
         os_updates = json.load(f)
 except (OSError, ValueError):
     os_updates = {}
+try:
+    with open(ai_report, encoding="utf-8") as f:
+        ai_agent = json.load(f)
+except (OSError, ValueError):
+    ai_agent = {}
 print(json.dumps({
     **{k: v for k, v in ssh.items() if k in ("ssh_keys", "ssh_users", "ssh_logins")},
     "agent_version": version,
@@ -156,9 +161,12 @@ print(json.dumps({
     "strict": strict == "1",
     # Что умеет агент. release_links — ссылки за пределы проекта не доходят до сборки: без этого
     # дашборд не даёт участникам проекта публиковать на сервер.
-    "caps": ["release_links"],
+    # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh).
+    "caps": ["release_links", "ai_setup"],
     # Подсчёт не удался — поля нет, и дашборд оставит прежнее значение.
     **({"os_updates": os_updates} if os_updates else {}),
+    # Пользователь ai и его инструменты: без содержимого сессий, только версии, вход и Remote Control.
+    **({"ai_agent": ai_agent} if isinstance(ai_agent, dict) and ai_agent else {}),
 }))
 '
 
@@ -166,7 +174,8 @@ print(json.dumps({
 # изменениях, и без неё молчащий исправный сервер выглядел бы в дашборде пропавшим. В ней же —
 # опись SSH-ключей и новые входы: тело бывает в сотни килобайт, поэтому идёт из файла.
 heartbeat() {
-	local conf password=null le=false key="" strict=0 body=$STATE_DIR/heartbeat.json ssh=$STATE_DIR/ssh-report.json os=$STATE_DIR/os-report.json code
+	local conf password=null le=false key="" strict=0 body=$STATE_DIR/heartbeat.json ssh=$STATE_DIR/ssh-report.json os=$STATE_DIR/os-report.json
+	local ai=$STATE_DIR/ai-report.json code
 	strict_mode && strict=1
 	if conf=$(sshd -T 2>/dev/null); then
 		password=false
@@ -183,11 +192,12 @@ heartbeat() {
 		timeout 60 python3 "$RECIPES_DIR/sshkeys.py" report "$STATE_DIR" >"$ssh" 2>/dev/null || echo '{}' >"$ssh"
 	fi
 	timeout 120 python3 "$RECIPES_DIR/osupdates.py" report "$STATE_DIR" >"$os" 2>/dev/null || echo '{}' >"$os"
-	python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" >"$body" || return
+	timeout 60 python3 "$RECIPES_DIR/aiagent.py" report >"$ai" 2>/dev/null || echo '{}' >"$ai"
+	python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" >"$body" || return
 	code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	# Дашборд старше описи ключей не примет большое тело: отмечаемся без неё, опись уйдёт позже.
 	if [[ $code == 413 ]]; then
-		python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" >"$body" || return
+		python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" >"$body" || return
 		code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	elif [[ $code == 2?? ]] && ! ((strict)); then
 		python3 "$RECIPES_DIR/sshkeys.py" report-sent "$STATE_DIR"

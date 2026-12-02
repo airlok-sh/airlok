@@ -43,7 +43,7 @@ class RefusalTest(unittest.TestCase):
             self.assertIsNone(self.refuse(kind, "shop", "other/repo", is_strict=False), kind)
 
     def test_access_to_the_server_is_closed(self):
-        for kind in ("update", "ssh_keys", "ssh_password", "db_query", "data_move", "os_upgrade", "ai_setup"):
+        for kind in ("update", "ssh_keys", "ssh_password", "db_query", "data_move", "os_upgrade", "ai_setup", "ai_login"):
             self.assertIn("строгий режим", self.refuse(kind), kind)
         self.assertIn("строгий режим запрещает запросы к базе из дашборда на этом сервере.", self.refuse("db_query"))
 
@@ -184,7 +184,7 @@ class HandleTest(unittest.TestCase):
             f'ENV_JSON={self.tmp.name!r}/env.json DBQ_JSON={self.tmp.name!r}/q.json KEYS_JSON={self.tmp.name!r}/k.json',
             'send_result() { echo "result $1 $2 $3"; }',
             'dashboard_fetch() { { echo "db-result $2"; cat "${4#@}"; echo; } >&2; }',
-            *[f'run_{n}() {{ echo "RUN {n} $*"; }}' for n in ("update", "restart", "remove", "db_query", "ssh_keys", "ssh_password", "data_move", "os_reboot", "os_upgrade", "ai_setup", "deploy")],
+            *[f'run_{n}() {{ echo "RUN {n} $*"; }}' for n in ("update", "restart", "remove", "db_query", "ssh_keys", "ssh_password", "data_move", "os_reboot", "os_upgrade", "ai_setup", "ai_login", "deploy")],
             parse, funcs,
             # Выкатка и перенос данных идут в фоне: дождаться их вывода.
             'handle "$2"; wait_long',
@@ -232,6 +232,15 @@ class HandleTest(unittest.TestCase):
         self.assertIn(f"db-result /agent/v1/db-queries/{CID}/result", out)
         self.assertIn("строгий режим", json.loads(out.splitlines()[-1])["error"]["message"])
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "q.json")), "текст запроса не остаётся на диске")
+
+    def test_ai_login_gets_an_answer_on_its_own_route(self):
+        self.enable()
+        out = self.handle({"kind": "ai_login", "ai_login": {"step": "code", "code": "SeCrEtCoDe123#state"}})
+        self.assertNotIn("RUN ", out)
+        self.assertIn(f"db-result /agent/v1/ai-logins/{CID}/result", out)
+        self.assertIn("строгий режим", json.loads(out.splitlines()[-1])["message"])
+        with open(self.audit, encoding="utf-8") as f:
+            self.assertNotIn("SeCrEtCoDe", f.read(), "код входа в журнал команд не попадает")
 
     def test_strict_deploy(self):
         self.enable("owner/shop")

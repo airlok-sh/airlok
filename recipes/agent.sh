@@ -63,7 +63,7 @@ LONG_ENV_JSON=$RUN_DIR/long-env.json
 LONG_PANEL_ENV=$RUN_DIR/long-panel.env
 LONG_ENV_ERR=$RUN_DIR/long-env.err
 SIDE_LOG=$STATE_DIR/side-command.log
-QUICK_KINDS=db_query,ssh_keys,ssh_password,restart,remove
+QUICK_KINDS=db_query,ssh_keys,ssh_password,restart,remove,ai_login
 # Опрос посреди долгой команды короче: её конец агент замечает только между опросами.
 SIDE_WAIT=10
 # Как часто снова пробовать опрос со списком видов, если дашборд его не знал: его могли обновить.
@@ -131,6 +131,7 @@ ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 # Домен из дашборда — ASCII, кириллица уже в punycode (xn--p1ai для .рф).
 DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
 SEALED = re.compile(r"^v1:[A-Za-z0-9+/=]{1,65536}$")
+LOGIN_CODE = re.compile(r"^[A-Za-z0-9._~#=+/-]{8,1024}$")
 
 
 def emit(*fields):
@@ -214,6 +215,18 @@ if kind == "ai_setup":
         emit("bad", cid, "поля sudo и bypass должны быть true или false")
     emit("ok", cid, "ai_setup", ",".join(t for t in ("claude", "codex", "gemini") if t in tools),
          "1" if sudo else "0", "1" if bypass else "0")
+# Вход в Claude из дашборда: start — показать ссылку, code — передать код со страницы claude.ai.
+# Код в shell не исполняется: он уходит в aiagent.py через stdin, и его формат проверяется и там.
+if kind == "ai_login":
+    a = cmd.get("ai_login")
+    if not isinstance(a, dict) or a.get("step") not in ("start", "code"):
+        emit("bad", cid, "в команде входа в Claude нет шага: start или code")
+    if a["step"] == "start":
+        emit("ok", cid, "ai_login", "start")
+    code = a.get("code")
+    if not isinstance(code, str) or not LOGIN_CODE.match(code):
+        emit("bad", cid, "это не похоже на код со страницы claude.ai")
+    emit("ok", cid, "ai_login", "code", code)
 if kind == "data_move":
     m = cmd.get("data_move")
     if not isinstance(m, dict) or m.get("op") not in ("export", "import", "resume", "backup", "restore"):
@@ -959,6 +972,24 @@ run_ai_setup() {
 	fi
 }
 
+# run_ai_login ID ШАГ [КОД] — вход в Claude из дашборда (aiagent.py): start запускает вход и отдаёт
+# ссылку, code передаёт код со страницы claude.ai. Итог уходит своей ручкой: человек ждёт его в окне.
+run_ai_login() {
+	local id=$1 step=$2 out=$RUN_DIR/ai-login.out code
+	echo "команда ${id}: вход в Claude (${step})"
+	if [[ $step == start ]]; then
+		timeout --kill-after=5 90 python3 "$RECIPES_DIR/aiagent.py" login-start </dev/null >"$out" 2>/dev/null
+	else
+		# printf — встроенная команда: код не попадает в аргументы процессов.
+		printf '%s' "$3" | timeout --kill-after=5 180 python3 "$RECIPES_DIR/aiagent.py" login-code >"$out" 2>/dev/null
+		heartbeat_now
+	fi
+	[[ -s $out ]] || printf '{"status": "failed", "message": "вход в Claude на сервере оборвался"}' >"$out"
+	code=$(dashboard_fetch POST "/agent/v1/ai-logins/${id}/result" /dev/null "@${out}" 30) || code=000
+	rm -f "$out"
+	[[ $code == 2?? ]] || echo "итог входа в Claude не принят (код ${code})"
+}
+
 # audit РЕШЕНИЕ ID ВИД [ПОДРОБНОСТИ] — строка в журнал команд, без токенов и ссылок на хранилище.
 audit() {
 	local size
@@ -975,6 +1006,12 @@ refuse() {
 	if [[ $kind == db_query ]]; then
 		python3 -c 'import json, sys; json.dump({"error": {"kind": "failed", "message": sys.argv[1]}}, sys.stdout)' "$why" >"$out"
 		dashboard_fetch POST "/agent/v1/db-queries/${id}/result" /dev/null "@${out}" >/dev/null
+		rm -f "$out"
+		return
+	fi
+	if [[ $kind == ai_login ]]; then
+		python3 -c 'import json, sys; json.dump({"status": "failed", "message": sys.argv[1]}, sys.stdout)' "$why" >"$out"
+		dashboard_fetch POST "/agent/v1/ai-logins/${id}/result" /dev/null "@${out}" >/dev/null
 		rm -f "$out"
 		return
 	fi
@@ -1022,7 +1059,7 @@ wait_long() {
 must_wait_long() {
 	[[ -n $LONG_PID ]] || return 1
 	case $1 in
-	db_query | ssh_keys | ssh_password) return 1 ;;
+	db_query | ssh_keys | ssh_password | ai_login) return 1 ;;
 	restart | remove) [[ $2 == "$LONG_APP" ]] ;;
 	*) return 0 ;;
 	esac
@@ -1112,7 +1149,7 @@ stop_current() {
 	[[ -n $CUR_ID ]] && ! sent_already "$CUR_ID" || return 0
 	case $CUR_KIND in
 	os_upgrade) ;;
-	db_query) refuse "$CUR_ID" db_query "$STOP_MESSAGE" ;;
+	db_query | ai_login) refuse "$CUR_ID" "$CUR_KIND" "$STOP_MESSAGE" ;;
 	restart)
 		if job_pending "$CUR_ID" "airlok-restart-${CUR_APP}"; then
 			resume_later "$CUR_ID" restart "airlok-restart-${CUR_APP}" "$CUR_LOG"
@@ -1146,10 +1183,14 @@ handle() {
 	ssh_password) details="login=${f[3]} user=${f[4]}" ;;
 	os_upgrade) details="action=${f[3]}" ;;
 	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]}" ;;
+	ai_login) details="step=${f[3]}" ;;
 	*) details="" ;;
 	esac
-	# Сбой проверки — тоже отказ: в строгом режиме лучше не выполнить команду, чем выполнить лишнюю.
-	if ! why=$(python3 "$RECIPES_DIR/strict.py" check "${f[2]}" "${f[3]:-}" "${f[4]:-}" 2>&1); then
+	# Сбой проверки — тоже отказ: в строгом режиме лучше не выполнить команду, чем выполнить лишнюю. Код
+	# входа в Claude в аргументы не идёт: их видят все пользователи сервера.
+	local policy=("${f[2]}" "${f[3]:-}" "${f[4]:-}")
+	[[ ${f[2]} == ai_login ]] && policy=(ai_login)
+	if ! why=$(python3 "$RECIPES_DIR/strict.py" check "${policy[@]}" 2>&1); then
 		audit refused "${f[1]}" "${f[2]}" "$details"
 		refuse "${f[1]}" "${f[2]}" "${why:-не удалось проверить настройки строгого режима}"
 		rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON"
@@ -1189,6 +1230,7 @@ handle() {
 	ssh_keys) run_ssh_keys "${f[1]}" ;;
 	ssh_password) run_ssh_password "${f[1]}" "${f[3]}" "${f[4]}" ;;
 	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" ;;
+	ai_login) run_ai_login "${f[1]}" "${f[3]}" "${f[4]:-}" ;;
 	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
 	os_upgrade)
 		if [[ ${f[3]} == reboot ]]; then

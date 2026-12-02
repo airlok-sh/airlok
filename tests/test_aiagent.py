@@ -112,5 +112,149 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(aiagent.status_lines({}), ["ИИ-агент не настроен: sudo /opt/airlok/recipes/ai-agent.sh setup"])
 
 
+
+class PrepareTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+
+    def read(self, *path):
+        with open(os.path.join(self.home, *path), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_answers_are_written_and_the_rest_is_kept(self):
+        with open(os.path.join(self.home, ".claude.json"), "w", encoding="utf-8") as f:
+            json.dump({"oauthAccount": {"emailAddress": "x"}, "projects": {"/srv/app": {"allowedTools": ["Bash"]}}}, f)
+        aiagent.prepare(self.home, bypass=False)
+        conf = self.read(".claude.json")
+        self.assertEqual(conf["oauthAccount"], {"emailAddress": "x"})
+        self.assertEqual(conf["projects"]["/srv/app"], {"allowedTools": ["Bash"]})
+        self.assertTrue(conf["projects"][os.path.join(self.home, "projects")]["hasTrustDialogAccepted"])
+        self.assertTrue(conf["remoteDialogSeen"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "settings.json")), "без подтверждений — только по выбору человека")
+        self.assertEqual(os.stat(os.path.join(self.home, ".claude.json")).st_mode & 0o777, 0o600)
+
+    def test_bypass_consent(self):
+        os.makedirs(os.path.join(self.home, ".claude"))
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w", encoding="utf-8") as f:
+            json.dump({"model": "opus"}, f)
+        aiagent.prepare(self.home, bypass=True)
+        self.assertEqual(self.read(".claude", "settings.json"), {"model": "opus", "skipDangerousModePermissionPrompt": True})
+
+
+# Экран claude auth login 2.1.334 в tmux: снят на Ubuntu 24.04.
+LOGIN_SCREEN = """Opening browser to sign in…
+If the browser didn't open, visit:
+https://claude.ai/oauth/authorize?z-zhqULZbxR-_frzbCKqfhSljqG15re4cbjf1W166uUZA
+Paste code here if prompted >"""
+REFUSED_SCREEN = LOGIN_SCREEN + """ abcdef123#notastate
+Signing in…
+Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Sign in again to get a new code."""
+
+
+class LoginScreenTest(unittest.TestCase):
+    def test_url(self):
+        self.assertEqual(aiagent.login_url(LOGIN_SCREEN), "https://claude.ai/oauth/authorize?z-zhqULZbxR-_frzbCKqfhSljqG15re4cbjf1W166uUZA")
+        self.assertEqual(aiagent.login_url("visit: https://evil.example/claude.ai/oauth"), "", "ссылка только на сайты Anthropic")
+        self.assertEqual(aiagent.login_url(""), "")
+
+    def test_refusal_in_words(self):
+        self.assertIn("Код не подошёл", aiagent.refusal(REFUSED_SCREEN))
+        self.assertIn("Claude не принял код: Account on hold", aiagent.refusal("Couldn't log in: Account on hold"))
+        self.assertIn("Получите новую ссылку", aiagent.refusal(""))
+
+
+class LoginFlowTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        os.makedirs(os.path.join(self.home, ".local", "bin"))
+        claude = os.path.join(self.home, ".local", "bin", "claude")
+        with open(claude, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(claude, 0o755)
+        self.conf = {"AI_TOOLS": "claude", "AI_BYPASS": "1"}
+        self.tmux_calls, self.screens, self.stdin = [], [], []
+        self.systemctl = []
+        patches = [
+            mock.patch.object(aiagent, "home_dir", return_value=self.home),
+            mock.patch.object(aiagent, "tmux", side_effect=self.tmux),
+            mock.patch.object(aiagent, "pane", side_effect=self.pane),
+            mock.patch.object(aiagent, "run", return_value=(0, "")),
+            mock.patch.object(aiagent, "answer_questions"),
+            mock.patch.object(aiagent, "CACHE", os.path.join(self.home, "cache.json")),
+            mock.patch.object(aiagent.subprocess, "run", side_effect=lambda cmd, **kw: self.systemctl.append(cmd[1:])),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tmux(self, home, *args, stdin=None, timeout=10):
+        self.tmux_calls.append(args[0])
+        if stdin is not None:
+            self.stdin.append(stdin)
+        return True
+
+    def pane(self, home, session):
+        return self.screens.pop(0) if len(self.screens) > 1 else (self.screens[0] if self.screens else None)
+
+    def test_start_returns_the_link(self):
+        self.screens = [("", False), (LOGIN_SCREEN, False)]
+        out = aiagent.login_start(self.conf, step=0)
+        self.assertEqual(out, {"status": "success", "url": aiagent.login_url(LOGIN_SCREEN)})
+        self.assertEqual(self.tmux_calls[:2], ["kill-session", "new-session"], "прошлый вход закрывается")
+        prep = aiagent.run.call_args_list[0][0][0]
+        self.assertEqual(prep[-2:], ["prepare", "--bypass"], "ответы на вопросы — до входа, от пользователя ai")
+
+    def test_start_reports_why_it_closed(self):
+        self.screens = [("Error: something broke", True)]
+        out = aiagent.login_start(self.conf, step=0)
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("something broke", out["message"])
+
+    def test_start_without_claude(self):
+        out = aiagent.login_start({"AI_TOOLS": "codex"}, step=0)
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(self.tmux_calls, [])
+
+    def test_code_goes_through_stdin_and_starts_remote_control(self):
+        self.screens = [(LOGIN_SCREEN, False), ("Login successful", True)]
+        with mock.patch.object(aiagent, "login_state", return_value="yes"):
+            out = aiagent.login_code(self.conf, "  AbC-123_x.y~z#St4te-9\n", step=0)
+        self.assertEqual(out["status"], "success")
+        self.assertEqual(self.stdin, ["AbC-123_x.y~z#St4te-9"], "код — через буфер tmux, не аргументом")
+        self.assertIn(["restart", aiagent.UNIT], self.systemctl)
+        aiagent.answer_questions.assert_called_once()
+
+    def test_refused_code(self):
+        self.screens = [(LOGIN_SCREEN, False), (REFUSED_SCREEN, True)]
+        with mock.patch.object(aiagent, "login_state", return_value="no"):
+            out = aiagent.login_code(self.conf, "abcdef123#notastate", step=0)
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("Код не подошёл", out["message"])
+        self.assertEqual(self.systemctl, [])
+
+    def test_bad_code_and_closed_login(self):
+        for code in ("abc", "abcdefgh; reboot", ""):
+            self.assertEqual(aiagent.login_code(self.conf, code, step=0)["status"], "failed", code)
+        self.assertEqual(self.tmux_calls, [], "такой код Claude не получает")
+        self.screens = []
+        out = aiagent.login_code(self.conf, "abcdef123#state", step=0)
+        self.assertIn("получите новую ссылку", out["message"])
+
+
+class AnswerQuestionsTest(unittest.TestCase):
+    def test_answers_remote_control_questions_only(self):
+        screens = ["Take this session with you\nEnable Remote Control? (y/n) ", "Trust ~/projects? [y/N] ", "Remote Control connected"]
+        sent = []
+        with mock.patch.object(aiagent, "screen_text", side_effect=lambda home: screens.pop(0) if len(screens) > 1 else screens[0]), \
+                mock.patch.object(aiagent, "service_active", return_value="active"), \
+                mock.patch.object(aiagent, "tmux", side_effect=lambda home, *a, **kw: sent.append(a)):
+            aiagent.answer_questions("/home/ai", wait=5, step=0)
+        self.assertEqual(sent, [("send-keys", "-t", "remote", "y", "Enter")] * 2)
+
+
 if __name__ == "__main__":
     unittest.main()

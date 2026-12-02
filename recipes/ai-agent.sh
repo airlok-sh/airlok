@@ -40,6 +40,14 @@ as_ai() {
 		LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@")
 }
 
+# prepare_claude — ответы на вопросы первого запуска в настройках Claude (aiagent.py prepare): доверие
+# к ~/projects, Remote Control и, если выбрано, работа без подтверждений.
+prepare_claude() {
+	local opts=()
+	[[ $(conf_value "$AI_CONF" AI_BYPASS) == 1 ]] && opts+=(--bypass)
+	as_ai python3 "$RECIPES_DIR/aiagent.py" prepare "${opts[@]}" || note "не удалось записать настройки Claude: он задаст вопросы сам"
+}
+
 # merge_tools БЫЛО НОВОЕ — объединение списков в постоянном порядке.
 merge_tools() {
 	local out=() t
@@ -263,6 +271,7 @@ setup() {
 		return
 	fi
 	step "ИИ-агент: Remote Control"
+	prepare_claude
 	write_unit && systemctl try-restart "${AI_UNIT}.service"
 	systemctl enable "${AI_UNIT}.service" >/dev/null 2>&1
 	if python3 "$RECIPES_DIR/aiagent.py" logged-in; then
@@ -273,9 +282,10 @@ setup() {
 	ok "служба готова и запустится, когда Claude войдёт в аккаунт"
 	cat <<EOF
 
-Остался один шаг, который делаете вы: зайдите на сервер по SSH и выполните
+Остался один шаг, который делаете вы: войдите в Claude — кнопкой «Войти в Claude» в дашборде Airlok
+(«ИИ на сервере» → «Серверы») или на сервере по SSH:
   sudo ${RECIPES_DIR}/ai-agent.sh connect
-Claude попросит войти в аккаунт с подпиской и один раз — подтвердить доверие к папке и Remote Control.
+Нужен аккаунт с подпиской Claude Pro или Max.
 EOF
 }
 
@@ -284,6 +294,7 @@ connect() {
 	[[ -t 0 && -t 1 ]] || die "connect запускают в терминале: Claude попросит войти и ответить на вопросы"
 	has_tool "$(conf_value "$AI_CONF" AI_TOOLS)" claude || die "Claude Code не установлен: sudo $0 setup --tools claude"
 	rm -f "$AI_CACHE"
+	prepare_claude
 	if ! python3 "$RECIPES_DIR/aiagent.py" logged-in; then
 		step "Вход в Claude"
 		cat <<'EOF'
@@ -301,9 +312,9 @@ EOF
 	systemctl is-active --quiet "${AI_UNIT}.service" || die "служба не запустилась: journalctl -u ${AI_UNIT}"
 	cat <<EOF
 
-Сейчас откроется экран Claude на сервере. Если он спросит, доверять ли папке («Yes, I trust this folder»)
-и включать ли Remote Control (y), — согласитесь. Когда вопросов не останется, просто закройте окно
-терминала: Claude продолжит работать. Подключаться к нему — из приложения Claude или на claude.ai/code.
+Сейчас откроется экран Claude на сервере. Если он всё же спросит, доверять ли папке или включать ли
+Remote Control, — согласитесь (y). Когда вопросов не останется, просто закройте окно терминала: Claude
+продолжит работать. Подключаться к нему — из приложения Claude или на claude.ai/code.
 EOF
 	read -rp "Нажмите Enter, чтобы открыть экран Claude… " _
 	as_ai tmux -L "$AI_SOCKET" attach -t "$AI_SESSION" || true

@@ -55,6 +55,14 @@ class ParseTest(unittest.TestCase):
                     {"tools": ["claude"], "bypass": 1}, None, "claude"):
             self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": bad})[0], "bad", bad)
 
+    def test_ai_login_is_checked(self):
+        self.assertEqual(parse({"id": CID, "kind": "ai_login", "ai_login": {"step": "start"}}), ["ok", CID, "ai_login", "start"])
+        code = "AbC-123_x.y~z#St4te-9"
+        self.assertEqual(parse({"id": CID, "kind": "ai_login", "ai_login": {"step": "code", "code": code}}), ["ok", CID, "ai_login", "code", code])
+        for bad in (None, {}, {"step": "logout"}, {"step": "code"}, {"step": "code", "code": "abc"},
+                    {"step": "code", "code": "abcdefgh; reboot"}, {"step": "code", "code": "abcdefgh$(id)"}, {"step": "code", "code": 12345678}):
+            self.assertEqual(parse({"id": CID, "kind": "ai_login", "ai_login": bad})[0], "bad", bad)
+
     def test_db_query_goes_to_file(self):
         q = {"app": "shop", "statements": [{"sql": "SELECT 'a\x00'; DROP", "params": []}], "max_rows": 50, "max_cell": 300}
         with tempfile.TemporaryDirectory() as tmp:
@@ -597,7 +605,7 @@ class HeartbeatTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
             code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login"]', code)
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],
@@ -1189,7 +1197,7 @@ run_deploy() {
         events = [e for e in events if e.startswith(("GET", "deploy"))]
         gets = [e for e in events if e.startswith("GET")]
         self.assertEqual(gets, ["GET /agent/v1/commands/next?wait=25",
-                                "GET /agent/v1/commands/next?wait=10&only=db_query,ssh_keys,ssh_password,restart,remove&busy_app=shop",
+                                "GET /agent/v1/commands/next?wait=10&only=db_query,ssh_keys,ssh_password,restart,remove,ai_login&busy_app=shop",
                                 "GET /agent/v1/commands/next?wait=10&only=ssh_keys",
                                 "GET /agent/v1/commands/next?wait=25"], out.stdout + out.stderr)
         last_get = max(i for i, e in enumerate(events) if e.startswith("GET"))

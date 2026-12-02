@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """ИИ-агент на сервере: что стоит, вошёл ли Claude в аккаунт и работает ли Remote Control.
 
-    aiagent.py report     — JSON для отметки сервера в дашборде (healthcheck.sh); {} — агента нет
-    aiagent.py status     — то же словами, для человека
-    aiagent.py logged-in  — код 0, если Claude вошёл в аккаунт: условие запуска службы Remote Control
+    aiagent.py report        — JSON для отметки сервера в дашборде (healthcheck.sh); {} — агента нет
+    aiagent.py status        — то же словами, для человека
+    aiagent.py logged-in     — код 0, если Claude вошёл в аккаунт: условие запуска службы Remote Control
+    aiagent.py prepare [--bypass] — от пользователя ai: ответы на вопросы первого запуска в настройках Claude
+    aiagent.py login-start   — начать вход в Claude: JSON со ссылкой для дашборда
+    aiagent.py login-code    — передать Claude код со страницы claude.ai (код — на stdin): JSON с итогом
 
 Ставит агента ai-agent.sh. Содержимое сессий отчёт не читает: только версии, вход и состояние службы.
 """
@@ -32,6 +35,16 @@ VERSION = re.compile(r"\d+\.\d+\.\d+")
 PROMPTS = ("Enable Remote Control? (y/n)", "Yes, I trust this folder", "Quick safety check")
 # Ищем по PATH root: в PATH пользователя ai, с которым идёт команда, /usr/sbin нет.
 RUNUSER = shutil.which("runuser") or "/usr/sbin/runuser"
+WORKDIR = "projects"
+LOGIN_SESSION = "login"
+# Столько окно дашборда ждёт код со страницы claude.ai: потом вход начинают заново.
+LOGIN_TIMEOUT = 900
+LOGIN_URL = re.compile(r"https://(?:claude\.ai|claude\.com|platform\.claude\.com)/\S+")
+# Код со страницы claude.ai — знаки base64url, состояние входа — после #.
+LOGIN_CODE = re.compile(r"^[A-Za-z0-9._~#=+/-]{8,1024}$")
+LOGIN_REFUSED = re.compile(r"Couldn't log in:\s*(.+)")
+# Вопросы Remote Control в строку (readline): на них отвечает y, после входа из дашборда.
+RC_QUESTIONS = (re.compile(r"Enable Remote Control\? \(y/n\)\s*$"), re.compile(r"Trust .+\? \[y/N\]\s*$"))
 
 
 def read_conf(path=CONF):
@@ -188,6 +201,183 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
     return build_report(conf, cache.get("versions") or {}, cache.get("login", "unknown"), remote)
 
 
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_json(path, data):
+    tmp = f"{path}.airlok-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def prepare(home, bypass):
+    """Ответы на вопросы первого запуска — заранее, в настройках Claude, как подсказывает он сам: доверие
+    к ~/projects, согласие на Remote Control и, если человек выбрал, на работу без подтверждений.
+    Запускается от пользователя ai: root по ссылкам в чужой домашней папке не пишет."""
+    path = os.path.join(home, ".claude.json")
+    conf = load_json(path)
+    projects = conf.get("projects") if isinstance(conf.get("projects"), dict) else {}
+    workdir = os.path.join(home, WORKDIR)
+    project = projects.get(workdir) if isinstance(projects.get(workdir), dict) else {}
+    projects[workdir] = {**project, "hasTrustDialogAccepted": True}
+    save_json(path, {**conf, "projects": projects, "remoteDialogSeen": True})
+    if bypass:
+        settings_dir = os.path.join(home, ".claude")
+        os.makedirs(settings_dir, mode=0o700, exist_ok=True)
+        settings = os.path.join(settings_dir, "settings.json")
+        save_json(settings, {**load_json(settings), "skipDangerousModePermissionPrompt": True})
+
+
+def tmux(home, *args, stdin=None, timeout=10):
+    """Команда tmux пользователя ai на сокете агента; True — удалась."""
+    if os.geteuid() == 0:
+        cmd = [RUNUSER, "-u", USER, "--", "tmux", "-L", TMUX_SOCKET, *args]
+    else:
+        cmd = ["tmux", "-L", TMUX_SOCKET, *args]
+    env = {"HOME": home, "USER": USER, "LOGNAME": USER, "LANG": "C.UTF-8", "TERM": "xterm-256color",
+           "PATH": f"{home}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
+    try:
+        p = subprocess.run(cmd, env=env, cwd=home, input=stdin, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return p.returncode == 0
+
+
+def pane(home, session):
+    """Экран сессии tmux и закончился ли её процесс; None — сессии нет."""
+    res = run(["tmux", "-L", TMUX_SOCKET, "display-message", "-p", "-t", session, "#{pane_dead}"], home, timeout=10)
+    if not res or res[0] != 0:
+        return None
+    shot = run(["tmux", "-L", TMUX_SOCKET, "capture-pane", "-p", "-J", "-t", session], home, timeout=10)
+    return (shot[1] if shot and shot[0] == 0 else ""), res[1].strip() == "1"
+
+
+def login_url(screen):
+    m = LOGIN_URL.search(screen or "")
+    return m.group(0) if m else ""
+
+
+def refusal(screen):
+    """Почему Claude не принял код — словами для человека."""
+    m = LOGIN_REFUSED.search(screen or "")
+    if not m:
+        return "Claude не вошёл в аккаунт. Получите новую ссылку и попробуйте ещё раз."
+    if "wasn't accepted" in m.group(1):
+        return "Код не подошёл: он неполный, устарел или уже использован. Получите новую ссылку и войдите снова."
+    return "Claude не принял код: " + m.group(1).strip()[:300]
+
+
+def claude_ready(conf):
+    home = home_dir()
+    if "claude" not in chosen_tools(conf) or not home:
+        return None, "Claude Code на сервере не настроен: подготовьте сервер под ИИ-агента"
+    claude = os.path.join(home, ".local", "bin", "claude")
+    if not os.access(claude, os.X_OK):
+        return None, "Claude Code не найден на сервере: запустите подготовку ещё раз"
+    return home, ""
+
+
+def login_start(conf, wait=40, step=1.0):
+    """Запускает claude auth login в tmux и ждёт ссылку: процесс живёт, пока человек не пришлёт код."""
+    home, why = claude_ready(conf)
+    if not home:
+        return {"status": "failed", "message": why}
+    prep = [sys.executable, os.path.abspath(__file__), "prepare"] + (["--bypass"] if conf.get("AI_BYPASS") == "1" else [])
+    if not run(prep, home):
+        return {"status": "failed", "message": "не удалось записать настройки Claude"}
+    claude = os.path.join(home, ".local", "bin", "claude")
+    tmux(home, "kill-session", "-t", LOGIN_SESSION)
+    # Окно широкое, чтобы ссылка уместилась в строку; экран остаётся после выхода — там причина отказа.
+    started = tmux(home, "new-session", "-d", "-s", LOGIN_SESSION, "-x", "500", "-y", "50", "-c", os.path.join(home, WORKDIR),
+                   f"timeout {LOGIN_TIMEOUT} {claude} auth login --claudeai", ";",
+                   "set-option", "-t", LOGIN_SESSION, "remain-on-exit", "on")
+    if not started:
+        return {"status": "failed", "message": "не удалось запустить вход в Claude"}
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        time.sleep(step)
+        state = pane(home, LOGIN_SESSION)
+        if state is None:
+            break
+        screen, dead = state
+        url = login_url(screen)
+        if url and not dead:
+            return {"status": "success", "url": url}
+        if dead:
+            tail = " ".join(screen.split())[-300:]
+            return {"status": "failed", "message": "вход в Claude закрылся, не показав ссылку" + (f": {tail}" if tail else "")}
+    tmux(home, "kill-session", "-t", LOGIN_SESSION)
+    return {"status": "failed", "message": "Claude не показал ссылку для входа за 40 секунд"}
+
+
+def answer_questions(home, wait=45, step=3.0):
+    """После входа из дашборда отвечает y на вопросы Remote Control в строку, если они всё же появились:
+    человек согласился на Remote Control, нажав «Войти». Ответ сразу после вопроса Claude не засчитывает,
+    поэтому отвечаем, пока вопрос на экране."""
+    deadline = time.monotonic() + wait
+    calm = 0
+    while time.monotonic() < deadline and calm < 3:
+        time.sleep(step)
+        lines = [line for line in screen_text(home).splitlines() if line.strip()]
+        if lines and any(q.search(lines[-1]) for q in RC_QUESTIONS):
+            tmux(home, "send-keys", "-t", TMUX_SESSION, "y", "Enter")
+            calm = 0
+        elif service_active() == "active":
+            calm += 1
+
+
+def login_code(conf, code, wait=60, step=1.0):
+    """Передаёт код в идущий вход и ждёт итога; удачный вход запускает Remote Control."""
+    home, why = claude_ready(conf)
+    if not home:
+        return {"status": "failed", "message": why}
+    code = code.strip()
+    if not LOGIN_CODE.match(code):
+        return {"status": "failed", "message": "Это не похоже на код со страницы claude.ai: скопируйте его целиком."}
+    state = pane(home, LOGIN_SESSION)
+    if state is None or state[1]:
+        return {"status": "failed", "message": "Вход уже закрылся: получите новую ссылку."}
+    # Код — через буфер tmux со stdin: в аргументах команд его увидел бы любой пользователь сервера.
+    if not (tmux(home, "load-buffer", "-b", "airlok-login", "-", stdin=code)
+            and tmux(home, "paste-buffer", "-d", "-b", "airlok-login", "-t", LOGIN_SESSION)
+            and tmux(home, "send-keys", "-t", LOGIN_SESSION, "Enter")):
+        tmux(home, "delete-buffer", "-b", "airlok-login")
+        return {"status": "failed", "message": "не удалось передать код Claude"}
+    deadline = time.monotonic() + wait
+    screen = ""
+    while time.monotonic() < deadline:
+        time.sleep(step)
+        state = pane(home, LOGIN_SESSION)
+        if state is None:
+            break
+        screen, dead = state
+        if dead:
+            break
+    tmux(home, "kill-session", "-t", LOGIN_SESSION)
+    try:
+        os.remove(CACHE)
+    except OSError:
+        pass
+    if login_state(home) != "yes":
+        return {"status": "failed", "message": refusal(screen)}
+    try:
+        subprocess.run(["systemctl", "enable", UNIT], capture_output=True, timeout=30, check=False)
+        subprocess.run(["systemctl", "restart", UNIT], capture_output=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        # Вход уже удался: служба поднимется сама, её условие запуска — вход в Claude.
+        pass
+    answer_questions(home)
+    return {"status": "success", "message": "Claude вошёл в аккаунт, Remote Control запускается"}
+
+
 TOOL_NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI"}
 REMOTE_WORDS = {
     "running": "работает: подключайтесь из приложения Claude или с claude.ai/code",
@@ -220,6 +410,16 @@ def main(argv):
     elif cmd == "logged-in":
         home = home_dir()
         return 0 if home and login_state(home) == "yes" else 1
+    elif cmd == "prepare":
+        home = os.path.expanduser("~")
+        prepare(home, "--bypass" in argv[2:])
+    elif cmd in ("login-start", "login-code"):
+        # Дашборд ждёт JSON в любом случае: сбой — тоже итог, а не обрыв.
+        try:
+            out = login_start(read_conf()) if cmd == "login-start" else login_code(read_conf(), sys.stdin.read(4096))
+        except Exception as e:  # noqa: BLE001
+            out = {"status": "failed", "message": f"сбой входа на сервере: {type(e).__name__}"}
+        print(json.dumps(out, ensure_ascii=False))
     else:
         print(__doc__.strip(), file=sys.stderr)
         return 2

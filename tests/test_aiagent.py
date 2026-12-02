@@ -1,6 +1,8 @@
 """Отчёт об ИИ-агенте на сервере: python3 -m unittest discover tests"""
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -254,6 +256,68 @@ class AnswerQuestionsTest(unittest.TestCase):
                 mock.patch.object(aiagent, "tmux", side_effect=lambda home, *a, **kw: sent.append(a)):
             aiagent.answer_questions("/home/ai", wait=5, step=0)
         self.assertEqual(sent, [("send-keys", "-t", "remote", "y", "Enter")] * 2)
+
+
+
+def recipe_functions(*names):
+    """Определения функций из ai-agent.sh: сам рецепт при запуске сразу берётся за дело."""
+    with open(os.path.join(RECIPES, "ai-agent.sh"), encoding="utf-8") as f:
+        text = f.read()
+    out = []
+    for name in names:
+        one_line = re.search(rf"^{name}\(\) {{.*}}$", text, re.M)
+        out.append(one_line.group(0) if one_line else re.search(rf"^{name}\(\) {{\n.*?^}}$", text, re.M | re.S).group(0))
+    return "\n".join(out)
+
+
+class ClaudeInstallTest(unittest.TestCase):
+    def bash(self, script):
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+    def test_cpu_without_sse42(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".cpuinfo") as cpu:
+            cpu.write("model name\t: QEMU Virtual CPU version 2.5+\nflags\t\t: fpu de pse tsc msr pae mce cx8 apic sep mtrr pge cmov sse sse2 syscall nx lm\n")
+            cpu.flush()
+            check = recipe_functions("claude_cpu_ok") + f'\nclaude_cpu_ok "$1" {cpu.name} && echo ok || echo no'
+            self.assertEqual(self.bash(check.replace('"$1"', "x86_64")).stdout.strip(), "no")
+            self.assertEqual(self.bash(check.replace('"$1"', "aarch64")).stdout.strip(), "ok", "на ARM проверять нечего")
+            cpu.write("flags\t\t: fpu sse sse2 ssse3 sse4_1 sse4_2 avx\n")
+            cpu.flush()
+            self.assertEqual(self.bash(check.replace('"$1"', "x86_64")).stdout.strip(), "ok")
+
+    def run_install(self, *codes):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = os.path.join(tmp, "calls")
+            script = "\n".join([
+                f"CALLS={calls}; RCS=({' '.join(map(str, codes))}); CLAUDE_INSTALL=install; AI_LOG=/var/log/airlok-ai.log",
+                'logged() { echo "$1" >>"$CALLS"; for a in "$@"; do [[ $a == CURL_HOME=* ]] && cat "${a#CURL_HOME=}/.curlrc" >>"$CALLS"; done; '
+                'local rc=${RCS[0]}; RCS=("${RCS[@]:1}"); return "$rc"; }',
+                'die() { echo "DIE $*"; exit 1; }',
+                recipe_functions("install_claude"),
+                "install_claude; echo done",
+            ])
+            out = self.bash(script).stdout
+            with open(calls, encoding="utf-8") as f:
+                return out, f.read().splitlines()
+
+    def test_installs_at_once(self):
+        out, calls = self.run_install(0)
+        self.assertEqual(calls, ["Claude Code"])
+        self.assertIn("done", out)
+
+    def test_retries_over_ipv4(self):
+        out, calls = self.run_install(1, 0)
+        self.assertEqual(calls, ["Claude Code", "Claude Code по IPv4", "ipv4"], "curl и установщика, и его загрузок — только по IPv4")
+        self.assertIn("done", out)
+
+    def test_both_attempts_fail(self):
+        out, calls = self.run_install(1, 1)
+        self.assertIn("DIE Claude Code не установился", out)
+
+    def test_page_instead_of_installer_is_not_retried(self):
+        out, calls = self.run_install(3)
+        self.assertEqual(calls, ["Claude Code"])
+        self.assertIn("серверам из России", out)
 
 
 if __name__ == "__main__":

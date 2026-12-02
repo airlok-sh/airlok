@@ -76,6 +76,31 @@ logged() {
 CLAUDE_INSTALL='s=$(curl -fsSL --max-time 120 https://claude.ai/install.sh) || exit 1
 [[ $s == "#!"* ]] || { echo "claude.ai отдал не установщик, а страницу: $(head -c 200 <<<"$s")"; exit 3; }
 bash -c "$s"'
+CPU_MESSAGE="процессор этого сервера не поддерживает инструкции SSE4.2, а без них Claude Code не запускается. Обычно это \
+виртуальная машина со старой моделью процессора: попросите хостера включить для неё host CPU passthrough (модель \
+процессора host). Codex и Gemini CLI здесь работают — их можно поставить без Claude Code"
+
+# claude_cpu_ok АРХИТЕКТУРА CPUINFO — Claude Code собран на Bun, а ему на x86-64 нужны инструкции SSE4.2. Виртуальные
+# машины с моделью «QEMU Virtual CPU» их не отдают, и Claude падает при запуске.
+claude_cpu_ok() { [[ $1 != x86_64 ]] || grep -qw sse4_2 "$2"; }
+
+# install_claude — официальный установщик от пользователя ai. Загрузки Claude Code (downloads.claude.ai, CDN Google)
+# у некоторых хостеров отвечают 403 на IPv6 сервера, а по IPv4 отдают: тогда установка повторяется с curl только по
+# IPv4 — и для самого установщика, и для его загрузок (CURL_HOME с .curlrc).
+install_claude() {
+	local rc=0 curl_home
+	logged "Claude Code" as_ai bash -c "$CLAUDE_INSTALL" || rc=$?
+	if ((rc != 0 && rc != 3)); then
+		curl_home=$(mktemp -d)
+		printf 'ipv4\n' >"$curl_home/.curlrc"
+		chmod 755 "$curl_home" && chmod 644 "$curl_home/.curlrc"
+		rc=0
+		logged "Claude Code по IPv4" as_ai env CURL_HOME="$curl_home" bash -c "$CLAUDE_INSTALL" || rc=$?
+		rm -rf "$curl_home"
+	fi
+	((rc != 3)) || die "claude.ai не отдаёт установщик этому серверу: так Anthropic отвечает серверам из России. Для ИИ-агента нужен сервер за рубежом"
+	((rc == 0)) || die "Claude Code не установился, лог: ${AI_LOG}"
+}
 
 ensure_user() {
 	local home g
@@ -169,12 +194,7 @@ install_tools() {
 	home=$(ai_home)
 	as_ai npm config set prefix "$home/.local" >/dev/null
 	if has_tool "$1" claude; then
-		if [[ ! -x $home/.local/bin/claude ]]; then
-			local rc=0
-			logged "Claude Code" as_ai bash -c "$CLAUDE_INSTALL" || rc=$?
-			((rc != 3)) || die "claude.ai не отдаёт установщик этому серверу: так Anthropic отвечает серверам из России. Для ИИ-агента нужен сервер за рубежом"
-			((rc == 0)) || die "Claude Code не установился, лог: ${AI_LOG}"
-		fi
+		[[ -x $home/.local/bin/claude ]] || install_claude
 		ok "Claude Code $(as_ai claude --version 2>/dev/null | head -1)"
 	fi
 	if has_tool "$1" codex; then
@@ -253,6 +273,10 @@ setup() {
 	tools=$(merge_tools "$prev" "$tools")
 	sudo=${sudo:-$(conf_value "$AI_CONF" AI_SUDO)}
 	bypass=${bypass:-$(conf_value "$AI_CONF" AI_BYPASS)}
+	# До всех изменений: иначе пользователь и пакеты встанут зря, а Claude всё равно не запустится.
+	if has_tool "$tools" claude && ! claude_cpu_ok "$(uname -m)" /proc/cpuinfo; then
+		die "$CPU_MESSAGE"
+	fi
 
 	step "ИИ-агент: пользователь ${AI_USER}"
 	ensure_user

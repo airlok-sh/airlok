@@ -49,15 +49,17 @@ class ParseTest(unittest.TestCase):
 
     def test_ai_setup_is_checked(self):
         cmd = {"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["gemini", "claude"], "sudo": True, "bypass": False}}
-        self.assertEqual(parse(cmd), ["ok", CID, "ai_setup", "claude,gemini", "1", "0", ""], "порядок инструментов постоянный")
-        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["codex"]}}), ["ok", CID, "ai_setup", "codex", "0", "0", ""])
+        self.assertEqual(parse(cmd), ["ok", CID, "ai_setup", "claude,gemini", "1", "0", "", ""], "порядок инструментов постоянный")
+        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": ["codex"]}}), ["ok", CID, "ai_setup", "codex", "0", "0", "", ""])
         self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"remove": ["gemini", "codex"], "bypass": True}}),
-                         ["ok", CID, "ai_setup", "", "0", "1", "codex,gemini"], "убрать — тоже в постоянном порядке")
-        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": [], "sudo": True}}), ["ok", CID, "ai_setup", "", "1", "0", ""],
+                         ["ok", CID, "ai_setup", "", "0", "1", "codex,gemini", ""], "убрать — тоже в постоянном порядке")
+        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"tools": [], "sudo": True}}), ["ok", CID, "ai_setup", "", "1", "0", "", ""],
                          "без инструментов — только права")
+        self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": {"update": ["claude"], "bypass": True}}),
+                         ["ok", CID, "ai_setup", "", "0", "1", "", "claude"])
         for bad in ({"tools": ["claude;reboot"]}, {"tools": "claude"}, {"tools": ["claude"], "sudo": "false"},
                     {"tools": ["claude"], "bypass": 1}, {"remove": "codex"}, {"remove": ["rm -rf"]},
-                    {"tools": ["codex"], "remove": ["codex"]}, None, "claude"):
+                    {"tools": ["codex"], "remove": ["codex"]}, {"update": ["codex"]}, {"update": "claude"}, None, "claude"):
             self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": bad})[0], "bad", bad)
 
     def test_ai_login_is_checked(self):
@@ -610,7 +612,7 @@ class HeartbeatTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
             code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update"]', code)
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],

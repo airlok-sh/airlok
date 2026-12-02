@@ -52,6 +52,7 @@ class ReportTest(unittest.TestCase):
             mock.patch.object(aiagent, "screen_text", return_value="Remote Control connected"),
             mock.patch.object(aiagent, "tool_version", side_effect=self.version),
             mock.patch.object(aiagent, "login_state", side_effect=self.login),
+            mock.patch.object(aiagent, "claude_latest", side_effect=self.latest),
         ]
         for p in patches:
             p.start()
@@ -64,6 +65,12 @@ class ReportTest(unittest.TestCase):
     def login(self, home):
         self.calls.append("login")
         return "yes"
+
+    latest_version = None
+
+    def latest(self):
+        self.calls.append("latest")
+        return self.latest_version
 
     def write_conf(self, text):
         with open(self.conf, "w", encoding="utf-8") as f:
@@ -79,6 +86,11 @@ class ReportTest(unittest.TestCase):
                              "login": "yes", "remote": "running"})
         json.dumps(r)
 
+    def test_latest_claude_for_the_update_button(self):
+        self.write_conf("AI_TOOLS=claude,codex\n")
+        self.latest_version = "2.1.340"
+        self.assertEqual(aiagent.report(self.conf, self.cache, now=1000)["latest"], {"claude": "2.1.340"})
+
     def test_without_claude_no_login_and_remote(self):
         self.write_conf("AI_TOOLS=codex\nAI_SUDO=1\n")
         r = aiagent.report(self.conf, self.cache, now=1000)
@@ -89,7 +101,7 @@ class ReportTest(unittest.TestCase):
         self.write_conf("AI_TOOLS=claude\n")
         aiagent.report(self.conf, self.cache, now=1000)
         aiagent.report(self.conf, self.cache, now=1000 + aiagent.CACHE_TTL - 1)
-        self.assertEqual(self.calls, ["claude", "login"], "версии и вход — раз в несколько минут, а не каждую минуту")
+        self.assertEqual(self.calls, ["claude", "login", "latest"], "версии и вход — раз в несколько минут, а не каждую минуту")
         aiagent.report(self.conf, self.cache, now=1000 + aiagent.CACHE_TTL)
         self.assertEqual(self.calls.count("login"), 2)
 
@@ -290,6 +302,28 @@ class InstallClaudeIPv4Test(unittest.TestCase):
         versions = os.path.join(self.home, ".local", "share", "claude", "versions")
         self.assertEqual(os.listdir(versions), [], "недокачанное и чужое не остаётся")
         self.assertFalse(os.path.lexists(os.path.join(self.home, ".local", "bin", "claude")))
+
+    def test_update_replaces_the_build_and_cleans_old_ones(self):
+        if os.uname().machine not in aiagent.ARCHES:
+            self.skipTest("архитектура без сборки Claude")
+        versions = os.path.join(self.home, ".local", "share", "claude", "versions")
+        os.makedirs(versions)
+        os.makedirs(os.path.join(self.home, ".local", "bin"))
+        old = os.path.join(versions, "2.1.300")
+        with open(old, "wb") as f:
+            f.write(b"old")
+        os.symlink(old, os.path.join(self.home, ".local", "bin", "claude"))
+        self.assertEqual(aiagent.update_claude_ipv4(self.home, fetch=self.fetch()), ("2.1.300", "2.1.334"))
+        self.assertEqual(aiagent.installed_claude(self.home), "2.1.334")
+        self.assertEqual(os.listdir(versions), ["2.1.334"], "прежняя сборка убрана: каждая — около 200 МБ")
+
+    def test_update_when_already_latest(self):
+        versions = os.path.join(self.home, ".local", "share", "claude", "versions")
+        os.makedirs(versions)
+        os.makedirs(os.path.join(self.home, ".local", "bin"))
+        os.symlink(os.path.join(versions, "2.1.334"), os.path.join(self.home, ".local", "bin", "claude"))
+        self.assertEqual(aiagent.update_claude_ipv4(self.home, fetch=self.fetch()), ("2.1.334", "2.1.334"))
+        self.assertEqual(self.urls, ["https://downloads.claude.ai/claude-code-releases/latest"], "сборку заново не качаем")
 
     def test_platform(self):
         self.assertEqual(aiagent.claude_platform("x86_64", False), "linux-x64")

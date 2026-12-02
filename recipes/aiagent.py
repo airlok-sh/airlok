@@ -8,6 +8,7 @@
     aiagent.py login-start   — начать вход в Claude: JSON со ссылкой для дашборда
     aiagent.py login-code    — передать Claude код со страницы claude.ai (код — на stdin): JSON с итогом
     aiagent.py install-claude-ipv4 — от пользователя ai: поставить Claude Code по IPv4 (запасной путь установки)
+    aiagent.py update-claude-ipv4  — от пользователя ai: обновить Claude Code по IPv4 и убрать прежние сборки
 
 Ставит агента ai-agent.sh. Содержимое сессий отчёт не читает: только версии, вход и состояние службы.
 """
@@ -166,7 +167,7 @@ def cache_fresh(cache, tools, now, remote):
     return cache.get("tools_set") == tools and isinstance(cache.get("at"), (int, float)) and 0 <= now - cache["at"] < ttl
 
 
-def build_report(conf, versions, login, remote):
+def build_report(conf, versions, login, remote, latest=None):
     tools = chosen_tools(conf)
     report = {
         "tools": {t: versions.get(t) for t in tools},
@@ -176,7 +177,19 @@ def build_report(conf, versions, login, remote):
     if "claude" in tools:
         report["login"] = login
         report["remote"] = remote
+        # Свежая версия — для кнопки «Обновить»: сам Claude там, где его загрузки режут по IPv6, обновиться не может.
+        if latest:
+            report["latest"] = {"claude": latest}
     return report
+
+
+def claude_latest():
+    """Свежая версия Claude Code по IPv4; None — не узнали: кнопки обновления не будет."""
+    try:
+        v = curl4(f"{CLAUDE_DOWNLOADS}/latest", timeout=10, retries=0).decode("utf-8", "replace").strip()
+    except (OSError, RuntimeError):
+        return None
+    return v if VERSION.fullmatch(v) else None
 
 
 def report(conf_path=CONF, cache_path=CACHE, now=None):
@@ -197,10 +210,11 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
             "at": now, "tools_set": tools,
             "versions": {t: tool_version(home, t) for t in tools},
             "login": login_state(home) if "claude" in tools else "no",
+            "latest": claude_latest() if "claude" in tools else None,
         }
         if cache_path:
             save_cache(cache_path, cache)
-    return build_report(conf, cache.get("versions") or {}, cache.get("login", "unknown"), remote)
+    return build_report(conf, cache.get("versions") or {}, cache.get("login", "unknown"), remote, cache.get("latest"))
 
 
 def load_json(path):
@@ -242,10 +256,10 @@ CLAUDE_DOWNLOADS = "https://downloads.claude.ai/claude-code-releases"
 ARCHES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
 
 
-def curl4(url, out=None, timeout=900):
+def curl4(url, out=None, timeout=900, retries=3):
     """Загрузка только по IPv4: downloads.claude.ai у некоторых хостеров отвечает 403 на IPv6 сервера."""
     # --retry повторяет и обрыв по времени: CDN отвечает за доли секунды, но изредка не отвечает вовсе.
-    args = ["curl", "-4", "-fsSL", "--retry", "3", "--retry-delay", "2", "--max-time", str(timeout), url] + (["-o", out] if out else [])
+    args = ["curl", "-4", "-fsSL", "--retry", str(retries), "--retry-delay", "2", "--max-time", str(timeout), url] + (["-o", out] if out else [])
     p = subprocess.run(args, capture_output=True, check=False)
     if p.returncode != 0:
         raise RuntimeError(f"{url}: {p.stderr.decode('utf-8', 'replace').strip() or f'curl вернул {p.returncode}'}")
@@ -259,12 +273,12 @@ def claude_platform(machine, musl):
     return f"linux-{arch}" + ("-musl" if musl else "")
 
 
-def install_claude_ipv4(home, fetch=curl4):
+def install_claude_ipv4(home, fetch=curl4, version=None):
     """Запасная установка Claude Code: та же сборка с downloads.claude.ai и та же проверка по манифесту, что у
     официального установщика, только по IPv4. Сам установщик в конце запускает claude install, а тот качает
     сборку заново через встроенный Bun — ему IPv4 не задать. Раскладка — как у claude install."""
     platform = claude_platform(os.uname().machine, any(os.path.exists(f"/lib/libc.musl-{m}.so.1") for m in ("x86_64", "aarch64")))
-    version = fetch(f"{CLAUDE_DOWNLOADS}/latest", timeout=60).decode("utf-8", "replace").strip()
+    version = version or fetch(f"{CLAUDE_DOWNLOADS}/latest", timeout=60).decode("utf-8", "replace").strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", version):
         raise RuntimeError("downloads.claude.ai не назвал версию Claude Code")
     manifest = json.loads(fetch(f"{CLAUDE_DOWNLOADS}/{version}/manifest.json", timeout=60))
@@ -297,6 +311,30 @@ def install_claude_ipv4(home, fetch=curl4):
     conf_path = os.path.join(home, ".claude.json")
     save_json(conf_path, {**load_json(conf_path), "installMethod": "native", "autoUpdates": False})
     return version
+
+
+def installed_claude(home):
+    """Версия, на которую указывает ~/.local/bin/claude; None — ссылки нет."""
+    try:
+        return os.path.basename(os.readlink(os.path.join(home, ".local", "bin", "claude")))
+    except OSError:
+        return None
+
+
+def update_claude_ipv4(home, fetch=curl4):
+    """Свежий Claude Code тем же путём, что и запасная установка, и без прежних сборок: каждая — около 200 МБ.
+    Возвращает (было, стало); одинаковые — уже стояла последняя."""
+    before = installed_claude(home)
+    latest = fetch(f"{CLAUDE_DOWNLOADS}/latest", timeout=60).decode("utf-8", "replace").strip()
+    if latest == before:
+        return before, before
+    after = install_claude_ipv4(home, fetch, version=latest)
+    versions = os.path.join(home, ".local", "share", "claude", "versions")
+    for name in os.listdir(versions):
+        path = os.path.join(versions, name)
+        if name != after and not name.startswith(".") and os.path.isfile(path) and not os.path.islink(path):
+            os.remove(path)
+    return before, after
 
 
 def tmux(home, *args, stdin=None, timeout=10):
@@ -483,6 +521,13 @@ def main(argv):
             print(f"Claude Code не скачался по IPv4: {e}", file=sys.stderr)
             return 1
         print(f"Claude Code {version} поставлен по IPv4")
+    elif cmd == "update-claude-ipv4":
+        try:
+            before, after = update_claude_ipv4(os.path.expanduser("~"))
+        except (OSError, RuntimeError, ValueError) as e:
+            print(f"Claude Code не обновился по IPv4: {e}", file=sys.stderr)
+            return 1
+        print(f"Claude Code {after} — уже последняя версия" if before == after else f"Claude Code обновлён по IPv4: {before or '?'} → {after}")
     elif cmd in ("login-start", "login-code"):
         # Дашборд ждёт JSON в любом случае: сбой — тоже итог, а не обрыв.
         try:

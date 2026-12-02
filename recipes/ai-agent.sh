@@ -2,7 +2,7 @@
 # Сервер под ИИ-агента: отдельный пользователь ai, Claude Code, Codex или Gemini CLI и служба Remote
 # Control, чтобы управлять Claude с телефона или из браузера, пока ноутбук закрыт.
 #
-#   ai-agent.sh setup [--tools claude,codex,gemini] [--remove …] [--sudo|--no-sudo] [--bypass|--no-bypass]
+#   ai-agent.sh setup [--tools claude,codex,gemini] [--remove …] [--update claude] [--sudo|--no-sudo] [--bypass|--no-bypass]
 #   ai-agent.sh connect — войти в Claude и запустить Remote Control (человек, в терминале)
 #   ai-agent.sh status  — что стоит и работает ли Remote Control
 #   ai-agent.sh unit    — переписать службу по /etc/airlok/ai.env (так делает update.sh)
@@ -126,6 +126,27 @@ install_claude() {
 	fi
 	((rc != 3)) || die "claude.ai не отдаёт установщик этому серверу: так Anthropic отвечает серверам из России. Для ИИ-агента нужен сервер за рубежом"
 	((rc == 0)) || die "Claude Code не установился: $(why_failed "Claude Code")"
+}
+
+# update_claude — свежий Claude Code из дашборда. Сам Claude обновляется через встроенный Bun, а у некоторых хостеров
+# его загрузки по IPv6 отвечают 403: обновляем тем же путём по IPv4, что и запасная установка, а где IPv4 нет —
+# обычным claude update. Новую сборку Remote Control подхватит после перезапуска — идущие сессии прервутся.
+update_claude() {
+	local rc=0 before after
+	before=$(as_ai claude --version 2>/dev/null | head -1)
+	logged "Обновление Claude Code" as_ai python3 "$RECIPES_DIR/aiagent.py" update-claude-ipv4 || rc=$?
+	if ((rc != 0)); then
+		rc=0
+		logged "Обновление Claude Code: claude update" as_ai claude update || rc=$?
+	fi
+	((rc == 0)) || die "Claude Code не обновился: $(why_failed "Claude Code")"
+	after=$(as_ai claude --version 2>/dev/null | head -1)
+	if [[ $after == "$before" ]]; then
+		ok "уже стоит последняя версия: ${after}"
+		return
+	fi
+	systemctl try-restart "${AI_UNIT}.service" || true
+	ok "Claude Code обновлён: ${before:-?} → ${after}"
 }
 
 # missing_tools СПИСОК — есть ли среди инструментов не поставленные: иначе пакеты и Node.js не нужны.
@@ -318,7 +339,7 @@ EOF
 
 setup() {
 	need_root
-	local tools="" remove="" sudo="" bypass="" prev
+	local tools="" remove="" update="" sudo="" bypass="" prev
 	while (($#)); do
 		case $1 in
 		--tools)
@@ -331,6 +352,11 @@ setup() {
 			remove=$2
 			shift
 			;;
+		--update)
+			[[ ${2:-} == claude ]] || die "после --update — claude: обновлять из дашборда умеет только Claude Code"
+			update=$2
+			shift
+			;;
 		--sudo) sudo=1 ;;
 		--no-sudo) sudo=0 ;;
 		--bypass) bypass=1 ;;
@@ -340,7 +366,7 @@ setup() {
 		shift
 	done
 	prev=$(conf_value "$AI_CONF" AI_TOOLS)
-	[[ -n $prev || -n $tools || -n $remove ]] || tools=claude
+	[[ -n $prev || -n $tools || -n $remove || -n $update ]] || tools=claude
 	tools=$(drop_tools "$(merge_tools "$prev" "$tools")" "$remove")
 	sudo=${sudo:-$(conf_value "$AI_CONF" AI_SUDO)}
 	bypass=${bypass:-$(conf_value "$AI_CONF" AI_BYPASS)}
@@ -362,6 +388,9 @@ setup() {
 		install_node
 		step "ИИ-агент: инструменты"
 		install_tools "$tools"
+	elif has_tool "$update" claude && has_tool "$tools" claude; then
+		step "ИИ-агент: обновление Claude Code"
+		update_claude
 	fi
 	write_conf "$tools" "${sudo:-0}" "${bypass:-0}"
 	rm -f "$AI_CACHE"

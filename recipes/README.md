@@ -297,6 +297,7 @@ nginx пишет для каждого сайта отдельный лог `/va
 ```bash
 sudo /opt/airlok/recipes/ai-agent.sh setup --tools claude,codex,gemini   # или install.sh … --ai claude
 sudo /opt/airlok/recipes/ai-agent.sh setup --remove codex                 # убрать инструмент и выйти из его аккаунта
+sudo /opt/airlok/recipes/ai-agent.sh setup --update claude                # обновить Claude Code (по IPv4)
 sudo /opt/airlok/recipes/ai-agent.sh connect                             # войти в Claude, в терминале
 sudo /opt/airlok/recipes/ai-agent.sh status
 ```
@@ -321,7 +322,10 @@ Claude или с claude.ai/code. Нужна подписка Claude Pro или M
 включить host CPU passthrough. Загрузки Claude (downloads.claude.ai) у некоторых хостеров отвечают 403 на IPv6 сервера, а
 официальный установщик в конце запускает `claude install`, который качает сборку через встроенный Bun по IPv6. Тогда
 `aiagent.py install-claude-ipv4` ставит ту же сборку сам: версия и манифест — по IPv4, SHA-256 сверяется с манифестом,
-раскладка — как у `claude install` (`~/.local/share/claude/versions/ВЕРСИЯ` и ссылка `~/.local/bin/claude`).
+раскладка — как у `claude install` (`~/.local/share/claude/versions/ВЕРСИЯ` и ссылка `~/.local/bin/claude`). На таких
+серверах и самообновление Claude упирается в 403, поэтому в отметке агент передаёт свежую версию (`latest`), а
+`--update claude` (кнопка «Обновить до …» в дашборде) ставит её тем же путём по IPv4, убирает прежние сборки и
+перезапускает Remote Control; где IPv4 нет — обычным `claude update`.
 
 Вход из дашборда — команда `ai_login` из двух шагов. `start` запускает `claude auth login` в tmux и отдаёт ссылку
 (`aiagent.py login-start`), `code` вставляет код через буфер tmux со stdin — в аргументах процессов его не видно — и после

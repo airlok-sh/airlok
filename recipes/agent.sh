@@ -202,15 +202,17 @@ if kind == "os_upgrade":
     if not isinstance(u, dict) or u.get("action") not in ("upgrade", "reboot"):
         emit("bad", cid, "в команде нет нужного действия с системой: upgrade или reboot")
     emit("ok", cid, "os_upgrade", u["action"])
-# tools — что поставить, remove — что убрать; оба пустые — только права (sudo и bypass).
+# tools — что поставить, remove — что убрать, update — что обновить (только claude); все пустые — только права.
 if kind == "ai_setup":
     a = cmd.get("ai_setup")
     if not isinstance(a, dict):
         emit("bad", cid, "в команде нет параметров ИИ-агента")
     known = ("claude", "codex", "gemini")
-    tools, remove = a.get("tools", []), a.get("remove", [])
-    if not isinstance(tools, list) or not isinstance(remove, list) or not all(t in known for t in tools + remove):
+    tools, remove, update = a.get("tools", []), a.get("remove", []), a.get("update", [])
+    if not all(isinstance(x, list) for x in (tools, remove, update)) or not all(t in known for t in tools + remove):
         emit("bad", cid, "инструменты ИИ-агента — claude, codex или gemini")
+    if any(t != "claude" for t in update):
+        emit("bad", cid, "обновлять из дашборда умеет только Claude Code")
     if set(tools) & set(remove):
         emit("bad", cid, "один инструмент нельзя и поставить, и убрать")
     sudo, bypass = a.get("sudo", False), a.get("bypass", False)
@@ -218,7 +220,7 @@ if kind == "ai_setup":
     if not isinstance(sudo, bool) or not isinstance(bypass, bool):
         emit("bad", cid, "поля sudo и bypass должны быть true или false")
     emit("ok", cid, "ai_setup", ",".join(t for t in known if t in tools),
-         "1" if sudo else "0", "1" if bypass else "0", ",".join(t for t in known if t in remove))
+         "1" if sudo else "0", "1" if bypass else "0", ",".join(t for t in known if t in remove), "claude" if update else "")
 # Вход в Claude из дашборда: start — показать ссылку, code — передать код со страницы claude.ai.
 # Код в shell не исполняется: он уходит в aiagent.py через stdin, и его формат проверяется и там.
 if kind == "ai_login":
@@ -955,15 +957,16 @@ run_update() {
 	exec "$SELF"
 }
 
-# run_ai_setup ID ИНСТРУМЕНТЫ SUDO BYPASS [УБРАТЬ] — ИИ-агент на сервере (ai-agent.sh): поставить и убрать
-# инструменты. Опции sudo и bypass дашборд присылает всегда: что отмечено в его окне, то и ставится.
+# run_ai_setup ID ИНСТРУМЕНТЫ SUDO BYPASS [УБРАТЬ] [ОБНОВИТЬ] — ИИ-агент на сервере (ai-agent.sh): поставить, убрать
+# и обновить инструменты. Опции sudo и bypass дашборд присылает всегда: что отмечено в его окне, то и ставится.
 run_ai_setup() {
 	local id=$1 tools=$2 log=$CMD_LOG rc message="" args=()
 	[[ -n $2 ]] && args+=(--tools "$2")
 	[[ -n ${5:-} ]] && args+=(--remove "$5")
+	[[ -n ${6:-} ]] && args+=(--update "$6")
 	if [[ $3 == 1 ]]; then args+=(--sudo); else args+=(--no-sudo); fi
 	if [[ $4 == 1 ]]; then args+=(--bypass); else args+=(--no-bypass); fi
-	echo "команда ${id}: ИИ-агент (поставить: ${tools:-нет}, убрать: ${5:-нет})"
+	echo "команда ${id}: ИИ-агент (поставить: ${tools:-нет}, убрать: ${5:-нет}, обновить: ${6:-нет})"
 	install -m 600 /dev/null "$log"
 	timeout --kill-after=30 "$AI_SETUP_TIMEOUT" "$RECIPES_DIR/ai-agent.sh" setup "${args[@]}" </dev/null >"$log" 2>&1
 	rc=$?
@@ -1188,7 +1191,7 @@ handle() {
 	data_move) details="op=${f[3]} app=${f[4]}" ;;
 	ssh_password) details="login=${f[3]} user=${f[4]}" ;;
 	os_upgrade) details="action=${f[3]}" ;;
-	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-}" ;;
+	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-} update=${f[7]:-}" ;;
 	ai_login) details="step=${f[3]}" ;;
 	*) details="" ;;
 	esac
@@ -1235,7 +1238,7 @@ handle() {
 	db_query) run_db_query "${f[1]}" ;;
 	ssh_keys) run_ssh_keys "${f[1]}" ;;
 	ssh_password) run_ssh_password "${f[1]}" "${f[3]}" "${f[4]}" ;;
-	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" ;;
+	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" ;;
 	ai_login) run_ai_login "${f[1]}" "${f[3]}" "${f[4]:-}" ;;
 	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
 	os_upgrade)

@@ -318,8 +318,10 @@ sudo /opt/airlok/recipes/ai-agent.sh status
 Claude или с claude.ai/code. Нужна подписка Claude Pro или Max; серверам из России Anthropic установщик не отдаёт, и
 `setup` скажет об этом прямо. Claude Code собран на Bun, а ему на x86-64 нужны инструкции SSE4.2: на виртуальной машине
 со старой моделью процессора («QEMU Virtual CPU») `setup` с Claude останавливается до всех изменений и просит хостера
-включить host CPU passthrough. Загрузки Claude (downloads.claude.ai) у некоторых хостеров отвечают 403 на IPv6 сервера —
-тогда установка повторяется с curl только по IPv4.
+включить host CPU passthrough. Загрузки Claude (downloads.claude.ai) у некоторых хостеров отвечают 403 на IPv6 сервера, а
+официальный установщик в конце запускает `claude install`, который качает сборку через встроенный Bun по IPv6. Тогда
+`aiagent.py install-claude-ipv4` ставит ту же сборку сам: версия и манифест — по IPv4, SHA-256 сверяется с манифестом,
+раскладка — как у `claude install` (`~/.local/share/claude/versions/ВЕРСИЯ` и ссылка `~/.local/bin/claude`).
 
 Вход из дашборда — команда `ai_login` из двух шагов. `start` запускает `claude auth login` в tmux и отдаёт ссылку
 (`aiagent.py login-start`), `code` вставляет код через буфер tmux со stdin — в аргументах процессов его не видно — и после

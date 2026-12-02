@@ -79,8 +79,10 @@ logged() {
 	# вывод команды — его показывает дашборд, — а последняя строка по делу становится причиной (why_failed).
 	if ((rc != 0)); then
 		tail -n "+$((from + 1))" "$AI_LOG" | tail -20 | cut -c1-300 >&2
-		LAST_ERROR=$(tail -n "+$((from + 1))" "$AI_LOG" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' |
-			grep -v -e '^[[:space:]]*$' -e 'complete log of this run' -e '^npm error *$' | tail -1 | cut -c1-200)
+		# Причина бывает не в последней строке («Try running with --force…» после 403): узнаваемые случаи
+		# why_failed ищет во всём выводе попытки, остальное берёт из последней строки по делу.
+		LAST_OUTPUT=$(tail -n "+$((from + 1))" "$AI_LOG" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tail -60)
+		LAST_ERROR=$(grep -v -e '^[[:space:]]*$' -e 'complete log of this run' -e '^npm error *$' <<<"$LAST_OUTPUT" | tail -1 | cut -c1-200)
 	fi
 	return "$rc"
 }
@@ -88,13 +90,13 @@ logged() {
 # why_failed ЧТО — причина неудачи словами для дашборда: частые случаи — по-человечески, остальное — как написал
 # сам инструмент (LAST_ERROR из logged).
 why_failed() {
-	case ${LAST_ERROR:-} in
-	*"error: 403"* | *" 403 "* | *"E403"*) echo "сервер загрузок ответил 403 — он не отдаёт $1 этому серверу" ;;
+	case ${LAST_OUTPUT:-${LAST_ERROR:-}} in
+	*"error: 403"* | *"status code 403"* | *" 403 "* | *"E403"*) echo "сервер загрузок ответил 403 — он не отдаёт $1 этому серверу" ;;
 	*ETIMEDOUT* | *ECONNRESET* | *ENOTFOUND* | *EAI_AGAIN* | *"Could not resolve host"* | *"timed out"*) echo "нет связи с сервером загрузок, попробуйте ещё раз" ;;
 	*ENOSPC* | *"No space left"*) echo "на диске сервера кончилось место" ;;
 	*"free memory"* | *ENOMEM* | *Killed*) echo "серверу не хватило памяти" ;;
 	"") echo "причина — в выводе установки" ;;
-	*) echo "$LAST_ERROR" ;;
+	*) echo "${LAST_ERROR:-причина — в выводе установки}" ;;
 	esac
 }
 
@@ -112,18 +114,15 @@ CPU_MESSAGE="процессор этого сервера не поддержи�
 claude_cpu_ok() { [[ $1 != x86_64 ]] || grep -qw sse4_2 "$2"; }
 
 # install_claude — официальный установщик от пользователя ai. Загрузки Claude Code (downloads.claude.ai, CDN Google)
-# у некоторых хостеров отвечают 403 на IPv6 сервера, а по IPv4 отдают: тогда установка повторяется с curl только по
-# IPv4 — и для самого установщика, и для его загрузок (CURL_HOME с .curlrc).
+# у некоторых хостеров отвечают 403 на IPv6 сервера, а по IPv4 отдают. Официальный установщик в конце запускает
+# claude install, и тот качает сборку заново через встроенный Bun — ему IPv4 не задать. Тогда та же сборка ставится
+# своим путём, только по IPv4 (aiagent.py install-claude-ipv4).
 install_claude() {
-	local rc=0 curl_home
+	local rc=0
 	logged "Claude Code" as_ai bash -c "$CLAUDE_INSTALL" || rc=$?
 	if ((rc != 0 && rc != 3)); then
-		curl_home=$(mktemp -d)
-		printf 'ipv4\n' >"$curl_home/.curlrc"
-		chmod 755 "$curl_home" && chmod 644 "$curl_home/.curlrc"
 		rc=0
-		logged "Claude Code по IPv4" as_ai env CURL_HOME="$curl_home" bash -c "$CLAUDE_INSTALL" || rc=$?
-		rm -rf "$curl_home"
+		logged "Claude Code по IPv4" as_ai python3 "$RECIPES_DIR/aiagent.py" install-claude-ipv4 || rc=$?
 	fi
 	((rc != 3)) || die "claude.ai не отдаёт установщик этому серверу: так Anthropic отвечает серверам из России. Для ИИ-агента нужен сервер за рубежом"
 	((rc == 0)) || die "Claude Code не установился: $(why_failed "Claude Code")"

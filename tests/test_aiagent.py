@@ -248,6 +248,56 @@ class LoginFlowTest(unittest.TestCase):
         self.assertIn("получите новую ссылку", out["message"])
 
 
+class InstallClaudeIPv4Test(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.binary = b"#!/bin/sh\necho claude\n"
+        self.urls = []
+
+    def fetch(self, checksum=None):
+        import hashlib
+        manifest = {"platforms": {aiagent.claude_platform(os.uname().machine, False): {"checksum": checksum or hashlib.sha256(self.binary).hexdigest()}}}
+
+        def fetch(url, out=None, timeout=900):
+            self.urls.append(url)
+            if url.endswith("/latest"):
+                return b"2.1.334\n"
+            if url.endswith("/manifest.json"):
+                return json.dumps(manifest).encode()
+            with open(out, "wb") as f:
+                f.write(self.binary)
+            return b""
+        return fetch
+
+    def test_same_layout_as_claude_install(self):
+        if os.uname().machine not in aiagent.ARCHES:
+            self.skipTest("архитектура без сборки Claude")
+        self.assertEqual(aiagent.install_claude_ipv4(self.home, fetch=self.fetch()), "2.1.334")
+        link = os.path.join(self.home, ".local", "bin", "claude")
+        self.assertEqual(os.readlink(link), os.path.join(self.home, ".local", "share", "claude", "versions", "2.1.334"))
+        self.assertTrue(os.access(link, os.X_OK))
+        with open(os.path.join(self.home, ".claude.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"installMethod": "native", "autoUpdates": False})
+        self.assertTrue(all(u.startswith("https://downloads.claude.ai/claude-code-releases/") for u in self.urls))
+
+    def test_checksum_mismatch_installs_nothing(self):
+        if os.uname().machine not in aiagent.ARCHES:
+            self.skipTest("архитектура без сборки Claude")
+        with self.assertRaisesRegex(RuntimeError, "контрольная сумма"):
+            aiagent.install_claude_ipv4(self.home, fetch=self.fetch(checksum="0" * 64))
+        versions = os.path.join(self.home, ".local", "share", "claude", "versions")
+        self.assertEqual(os.listdir(versions), [], "недокачанное и чужое не остаётся")
+        self.assertFalse(os.path.lexists(os.path.join(self.home, ".local", "bin", "claude")))
+
+    def test_platform(self):
+        self.assertEqual(aiagent.claude_platform("x86_64", False), "linux-x64")
+        self.assertEqual(aiagent.claude_platform("aarch64", True), "linux-arm64-musl")
+        with self.assertRaises(RuntimeError):
+            aiagent.claude_platform("riscv64", False)
+
+
 class AnswerQuestionsTest(unittest.TestCase):
     def test_answers_remote_control_questions_only(self):
         screens = ["Take this session with you\nEnable Remote Control? (y/n) ", "Trust ~/projects? [y/N] ", "Remote Control connected"]
@@ -308,7 +358,7 @@ class ClaudeInstallTest(unittest.TestCase):
 
     def test_retries_over_ipv4(self):
         out, calls = self.run_install(1, 0)
-        self.assertEqual(calls, ["Claude Code", "Claude Code по IPv4", "ipv4"], "curl и установщика, и его загрузок — только по IPv4")
+        self.assertEqual(calls, ["Claude Code", "Claude Code по IPv4"], "запасной путь — своя установка по IPv4")
         self.assertIn("done", out)
 
     def test_both_attempts_fail(self):
@@ -333,6 +383,10 @@ class ClaudeInstallTest(unittest.TestCase):
         for line, want in cases.items():
             script = recipe_functions("why_failed") + f'\nLAST_ERROR={shlex.quote(line)}; why_failed "Claude Code"'
             self.assertEqual(self.bash(script).stdout.strip(), want, line)
+        # Причина в середине вывода: последней строкой Claude советует --force.
+        output = "Failed to fetch version from https://downloads.claude.ai/claude-code-releases/latest: Request failed with status code 403\nTry running with --force to override checks"
+        script = recipe_functions("why_failed") + f'\nLAST_OUTPUT={shlex.quote(output)}; LAST_ERROR="Try running with --force to override checks"; why_failed "Claude Code"'
+        self.assertEqual(self.bash(script).stdout.strip(), "сервер загрузок ответил 403 — он не отдаёт Claude Code этому серверу")
 
     def test_last_error_skips_npm_noise(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,9 +7,11 @@
     aiagent.py prepare [--bypass] — от пользователя ai: ответы на вопросы первого запуска в настройках Claude
     aiagent.py login-start   — начать вход в Claude: JSON со ссылкой для дашборда
     aiagent.py login-code    — передать Claude код со страницы claude.ai (код — на stdin): JSON с итогом
+    aiagent.py install-claude-ipv4 — от пользователя ai: поставить Claude Code по IPv4 (запасной путь установки)
 
 Ставит агента ai-agent.sh. Содержимое сессий отчёт не читает: только версии, вход и состояние службы.
 """
+import hashlib
 import json
 import os
 import pwd
@@ -236,6 +238,67 @@ def prepare(home, bypass):
         save_json(settings, {**load_json(settings), "skipDangerousModePermissionPrompt": True})
 
 
+CLAUDE_DOWNLOADS = "https://downloads.claude.ai/claude-code-releases"
+ARCHES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
+
+
+def curl4(url, out=None, timeout=900):
+    """Загрузка только по IPv4: downloads.claude.ai у некоторых хостеров отвечает 403 на IPv6 сервера."""
+    # --retry повторяет и обрыв по времени: CDN отвечает за доли секунды, но изредка не отвечает вовсе.
+    args = ["curl", "-4", "-fsSL", "--retry", "3", "--retry-delay", "2", "--max-time", str(timeout), url] + (["-o", out] if out else [])
+    p = subprocess.run(args, capture_output=True, check=False)
+    if p.returncode != 0:
+        raise RuntimeError(f"{url}: {p.stderr.decode('utf-8', 'replace').strip() or f'curl вернул {p.returncode}'}")
+    return p.stdout
+
+
+def claude_platform(machine, musl):
+    arch = ARCHES.get(machine)
+    if not arch:
+        raise RuntimeError(f"Claude Code не собирают под архитектуру {machine}")
+    return f"linux-{arch}" + ("-musl" if musl else "")
+
+
+def install_claude_ipv4(home, fetch=curl4):
+    """Запасная установка Claude Code: та же сборка с downloads.claude.ai и та же проверка по манифесту, что у
+    официального установщика, только по IPv4. Сам установщик в конце запускает claude install, а тот качает
+    сборку заново через встроенный Bun — ему IPv4 не задать. Раскладка — как у claude install."""
+    platform = claude_platform(os.uname().machine, any(os.path.exists(f"/lib/libc.musl-{m}.so.1") for m in ("x86_64", "aarch64")))
+    version = fetch(f"{CLAUDE_DOWNLOADS}/latest", timeout=60).decode("utf-8", "replace").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", version):
+        raise RuntimeError("downloads.claude.ai не назвал версию Claude Code")
+    manifest = json.loads(fetch(f"{CLAUDE_DOWNLOADS}/{version}/manifest.json", timeout=60))
+    checksum = manifest.get("platforms", {}).get(platform, {}).get("checksum", "")
+    if not re.fullmatch(r"[a-f0-9]{64}", checksum):
+        raise RuntimeError(f"в манифесте Claude Code {version} нет сборки {platform}")
+    versions = os.path.join(home, ".local", "share", "claude", "versions")
+    os.makedirs(versions, exist_ok=True)
+    os.makedirs(os.path.join(home, ".local", "bin"), exist_ok=True)
+    tmp = os.path.join(versions, f".{version}.download")
+    try:
+        fetch(f"{CLAUDE_DOWNLOADS}/{version}/{platform}/claude", out=tmp)
+        digest = hashlib.sha256()
+        with open(tmp, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != checksum:
+            raise RuntimeError("контрольная сумма сборки Claude Code не совпала с манифестом")
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, os.path.join(versions, version))
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    link = os.path.join(home, ".local", "bin", "claude")
+    tmp_link = link + ".airlok-tmp"
+    if os.path.lexists(tmp_link):
+        os.remove(tmp_link)
+    os.symlink(os.path.join(versions, version), tmp_link)
+    os.replace(tmp_link, link)
+    conf_path = os.path.join(home, ".claude.json")
+    save_json(conf_path, {**load_json(conf_path), "installMethod": "native", "autoUpdates": False})
+    return version
+
+
 def tmux(home, *args, stdin=None, timeout=10):
     """Команда tmux пользователя ai на сокете агента; True — удалась."""
     if os.geteuid() == 0:
@@ -413,6 +476,13 @@ def main(argv):
     elif cmd == "prepare":
         home = os.path.expanduser("~")
         prepare(home, "--bypass" in argv[2:])
+    elif cmd == "install-claude-ipv4":
+        try:
+            version = install_claude_ipv4(os.path.expanduser("~"))
+        except (OSError, RuntimeError, ValueError) as e:
+            print(f"Claude Code не скачался по IPv4: {e}", file=sys.stderr)
+            return 1
+        print(f"Claude Code {version} поставлен по IPv4")
     elif cmd in ("login-start", "login-code"):
         # Дашборд ждёт JSON в любом случае: сбой — тоже итог, а не обрыв.
         try:

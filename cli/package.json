@@ -1,6 +1,6 @@
 {
   "name": "@airlok/cli",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "Публикация проекта на хостинге Airlok из терминала, подключение своего сервера и ИИ-агентов: npx @airlok/cli setup",
   "license": "Apache-2.0",
   "type": "module",

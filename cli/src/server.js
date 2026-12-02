@@ -48,15 +48,20 @@ export function defaultName(host) {
 // их от тех же кодов из самого установщика.
 const NO_CURL = 96
 const NO_INSTALLER = 97
+const AI_TOOLS = /^(claude|codex|gemini)(,(claude|codex|gemini))*$/
+const AI_CONNECT = 'sudo /opt/airlok/recipes/ai-agent.sh connect'
 
 // installCommand — что выполнить на сервере. Токен в ней не участвует: он придёт через stdin.
 // Скрипт сначала скачивается в переменную: bash -c "$(curl …)" при сбое curl выполнил бы пустую
 // строку и вернул 0, будто установка прошла.
-export function installCommand(origin, { letsencrypt = false, email = '', keysOnly = false, root = true } = {}) {
+export function installCommand(origin, { letsencrypt = false, email = '', keysOnly = false, root = true, ai = '', aiSudo = false, aiBypass = false } = {}) {
   if (!ORIGIN.test(origin)) throw new ServerError(`Странный адрес дашборда: ${origin}`)
   if (email && !EMAIL.test(email)) throw new ServerError(`Это не похоже на email: ${email}`)
+  if (ai && !AI_TOOLS.test(ai)) throw new ServerError(`--ai — список через запятую: claude, codex, gemini. Здесь: ${ai}`)
+  if ((aiSudo || aiBypass) && !ai) throw new ServerError('--ai-sudo и --ai-bypass работают только вместе с --ai')
   let run = `bash -c "$s" install ${origin}`
   if (letsencrypt) run += email ? ` --letsencrypt ${email}` : ' --letsencrypt'
+  if (ai) run += ` --ai ${ai}${aiSudo ? ' --ai-sudo' : ''}${aiBypass ? ' --ai-bypass' : ''}`
   // Вход по ключу CLI подтверждает сам (confirmKeysOnly): установщику не нужно звать человека во второе окно.
   if (keysOnly) run = `env AIRLOK_SSH_CONFIRM=cli ${run} --ssh-keys-only`
   // sudo -n: спросить пароль sudo негде, stdin занят токеном. Скачивание идёт без sudo.
@@ -126,7 +131,11 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
   if (opts.port && !(Number.isInteger(port) && port > 0 && port < 65536)) throw new ServerError(`Не похоже на порт: ${opts.port}`)
   const name = opts.name ?? defaultName(target.host)
   if (!SERVER_NAME.test(name)) throw new ServerError('Имя сервера: буквы, цифры, пробелы, точки и дефисы, до 64 символов.')
-  const remote = installCommand(origin, { letsencrypt: Boolean(opts.letsencrypt || opts.email), email: opts.email ?? '', keysOnly: Boolean(opts['ssh-keys-only']), root: target.user === 'root' })
+  const ai = opts.ai ?? ''
+  const remote = installCommand(origin, {
+    letsencrypt: Boolean(opts.letsencrypt || opts.email), email: opts.email ?? '', keysOnly: Boolean(opts['ssh-keys-only']), root: target.user === 'root',
+    ai, aiSudo: Boolean(opts['ai-sudo']), aiBypass: Boolean(opts['ai-bypass']),
+  })
   const echo = (chunk) => io.err(chunk.toString('utf8').replace(/\n$/, ''))
 
   const key = join(home, '.ssh', KEY_NAME)
@@ -151,13 +160,16 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
   io.err('\nЖду, когда агент выйдет на связь…')
   const online = await waitOnline(api, server.id, sys)
   const login = `ssh${usedKey ? ` -i ${usedKey}` : ''}${port ? ` -p ${port}` : ''} ${target.dest}`
+  // Вход в Claude и вопросы первого запуска — только в терминале человека: ssh -t даёт его на сервере.
+  const aiConnect = ai.split(',').includes('claude') ? `ssh -t${usedKey ? ` -i ${usedKey}` : ''}${port ? ` -p ${port}` : ''} ${target.dest} ${AI_CONNECT}` : ''
   if (online) io.err(`\n✓ Сервер ${server.name} подключён: ${origin}/servers`)
   else io.err(`\nУстановка прошла, но агент пока не на связи. Проверьте на сервере: journalctl -u airlok-agent -n 50`)
   io.err(`Зайти на сервер: ${login}`)
   if (keysOnly) io.err('Вход по паролю закрыт: на сервер пускает только по ключу.')
   if (device) io.err(`Доступ этого компьютера — устройство «${device}»: открыть другим или закрыть можно в ${origin}/devices`)
+  if (aiConnect) io.err(`ИИ-агент готов. Войти в Claude и включить Remote Control (в своём терминале, не через ИИ-агента): ${aiConnect}`)
   const osUpdates = online ? await offerOSUpdates(api, server.id, server.name, opts, io, sys) : null
-  if (opts.json) io.out(JSON.stringify({ status: online ? 'ok' : 'pending', server: server.name, server_id: server.id, host: target.host, ssh: login, password_login_closed: keysOnly, device, os_updates: osUpdates }))
+  if (opts.json) io.out(JSON.stringify({ status: online ? 'ok' : 'pending', server: server.name, server_id: server.id, host: target.host, ssh: login, password_login_closed: keysOnly, device, os_updates: osUpdates, ...(aiConnect ? { ai_connect: aiConnect } : {}) }))
   return online ? 0 : 1
 }
 

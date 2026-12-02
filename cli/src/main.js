@@ -71,6 +71,9 @@ const help = `Airlok — публикация проекта на хостинг
   --letsencrypt     выпускать для сайтов сертификаты Let's Encrypt
   --email <адрес>   email для писем о сертификатах (включает --letsencrypt)
   --ssh-keys-only   закрыть вход по паролю: CLI сам проверит вход по ключу и подтвердит
+  --ai <список>     подготовить сервер под ИИ-агента: claude, codex, gemini через запятую
+  --ai-sudo         дать пользователю ai sudo без пароля
+  --ai-bypass       Remote Control запускает сессии Claude без подтверждений
   --json            итог одной строкой JSON
   Если сервер ещё не пускает по ключу, CLI создаст ~/.ssh/airlok_ed25519 и положит его на сервер:
   пароль от сервера спросит ssh, один раз и только в терминале человека.
@@ -205,6 +208,7 @@ export async function main(argv, io = makeIO(), env = process.env, sys = system)
         app: { type: 'string' }, new: { type: 'string' }, title: { type: 'string' }, agents: { type: 'string' }, yes: { type: 'boolean', short: 'y' },
         from: { type: 'string' }, 'allow-empty': { type: 'boolean' }, name: { type: 'string' }, port: { type: 'string' }, email: { type: 'string' },
         letsencrypt: { type: 'boolean' }, 'ssh-keys-only': { type: 'boolean' }, key: { type: 'string' }, server: { type: 'string' },
+        ai: { type: 'string' }, 'ai-sudo': { type: 'boolean' }, 'ai-bypass': { type: 'boolean' },
         'no-wait': { type: 'boolean' }, 'include-data': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
         'keep-token': { type: 'boolean' }, force: { type: 'boolean' }, temporary: { type: 'boolean' },
       },

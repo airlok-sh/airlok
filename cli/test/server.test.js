@@ -40,6 +40,17 @@ test('installCommand never carries the token and checks what goes into the shell
   assert.throws(() => installCommand('https://x.ru', { email: 'a@b.ru;id' }), /email/)
 })
 
+test('installCommand passes the AI agent options and checks them', () => {
+  assert.equal(
+    installCommand('https://app.airlok.ru', { ai: 'claude,codex', aiSudo: true, aiBypass: true }),
+    `${FETCH}bash -c "$s" install https://app.airlok.ru --ai claude,codex --ai-sudo --ai-bypass`,
+  )
+  assert.match(installCommand('https://app.airlok.ru', { ai: 'gemini' }), / --ai gemini$/)
+  assert.throws(() => installCommand('https://x.ru', { ai: 'claude;id' }), /--ai/)
+  assert.throws(() => installCommand('https://x.ru', { ai: 'cursor' }), /--ai/)
+  assert.throws(() => installCommand('https://x.ru', { aiSudo: true }), /только вместе с --ai/)
+})
+
 test('installFailure tells a missing curl and a failed download from the installer itself', () => {
   assert.match(installFailure(96, 'airlok: на сервере нет curl', '1.2.3.4'), /нет curl.*apt install curl/)
   assert.match(installFailure(97, 'curl: (6) Could not resolve host: airlok.ru\nairlok: не скачался установщик', '1.2.3.4'), /не смог скачать установщик.*DNS/)

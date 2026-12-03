@@ -232,5 +232,44 @@ class PasteTest(unittest.TestCase):
             self.run_send(["> "] * 10)
 
 
+class EffortTest(unittest.TestCase):
+    def run_send(self, effort, current):
+        sent = []
+        with mock.patch.object(aichat, "alive", return_value=True), \
+                mock.patch.object(aichat, "screen", return_value="> "), \
+                mock.patch.object(aichat, "current_model", return_value="claude-opus-5-5"), \
+                mock.patch.object(aichat, "option", return_value=current), \
+                mock.patch.object(aichat, "settle"), mock.patch.object(aichat, "paste"), mock.patch.object(aichat.time, "sleep"), \
+                mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
+            aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет", effort)
+        return [a[-1] for a in sent if a[0] in ("send-keys", "set-option")]
+
+    def test_changed_effort_goes_before_message(self):
+        self.assertEqual(self.run_send("high", ""), ["/effort high", "Enter", "high", "Enter"])
+
+    def test_back_to_default(self):
+        self.assertEqual(self.run_send("", "max"), ["/effort auto", "Enter", "", "Enter"])
+
+    def test_same_or_missing_effort_is_not_retyped(self):
+        self.assertEqual(self.run_send("high", "high"), ["Enter"])
+        self.assertEqual(self.run_send(None, "high"), ["Enter"], "старый дашборд усилия не шлёт — не трогаем")
+
+    def test_start_flag(self):
+        started = []
+        with mock.patch.object(aichat, "transcript_path", return_value=None), mock.patch.object(aichat.os, "access", return_value=True), \
+                mock.patch.object(aichat.aiagent, "skip_onboarding"), mock.patch.object(aichat.aiagent, "sessions", return_value=[]), \
+                mock.patch.object(aichat.aiterm, "project_dir", return_value="/home/ai/projects/shop"), mock.patch.object(aichat, "wait_ready"), \
+                mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: started.append(a) or ""):
+            aichat.start("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "xhigh")
+            aichat.start("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "high; reboot")
+        cmds = [a[-1] for a in started if a[0] == "new-session"]
+        self.assertTrue(cmds[0].endswith("--effort xhigh"), cmds[0])
+        self.assertNotIn("--effort", cmds[1])
+
+    def test_effort_line_in_transcript(self):
+        cmd = "<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args>high</command-args>"
+        self.assertEqual(aichat.items_of(entry("user", cmd))[0]["k"], "effort")
+
+
 if __name__ == "__main__":
     unittest.main()

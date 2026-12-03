@@ -8,7 +8,8 @@
   aichat.py delete ЧАТ               — закрыть Claude этого чата и стереть его переписку
 
 Claude запускается с первым сообщением, а не при открытии: старый чат можно перечитать, не занимая память
-сервера. Модель меняется командой /model прямо перед сообщением и только если её поменяли в чате. Всё, что
+сервера. Модель и усилие меняются командами /model и /effort прямо перед сообщением и только если их поменяли в
+чате. Всё, что
 касается файлов пользователя ai, делается от его имени: root только читает настройки агента и подключается."""
 
 import glob
@@ -29,6 +30,7 @@ import aiterm  # noqa: E402
 
 CHAT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 MODEL = re.compile(r"^claude-[a-z0-9]+(-[a-z0-9]+){1,4}$")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 HISTORY = 400
 BATCH = 100
 MAX_TEXT = 20000
@@ -104,8 +106,8 @@ def user_text_item(key, text, at):
     if command:
         args = COMMAND_ARGS.search(text)
         args = args.group(1).strip() if args else ""
-        if command.group(1) == "/model":
-            return {"k": "model", "key": key, "text": cut(args, 80), "at": at} if args else None
+        if command.group(1) in ("/model", "/effort"):
+            return {"k": command.group(1)[1:], "key": key, "text": cut(args, 80), "at": at} if args else None
         return {"k": "command", "key": key, "text": cut(f"{command.group(1)} {args}".strip(), MAX_DETAIL), "at": at}
     out = STDOUT.search(text)
     if out:
@@ -255,7 +257,7 @@ def screen(name):
     return tmux_out("capture-pane", "-p", "-J", "-t", f"={name}:")
 
 
-def start(home, chat, project, model, mode):
+def start(home, chat, project, model, mode, effort=""):
     """Claude этого чата в tmux: с первого раза — новая сессия с этим id, потом — продолжение её."""
     name = session_name(chat)
     path = aiterm.project_dir(home, project)
@@ -267,12 +269,16 @@ def start(home, chat, project, model, mode):
     resume = "--resume" if transcript_path(home, chat) else "--session-id"
     # Без модели — та, что у Claude по умолчанию: так запускаются автоматизации, где модель не задана.
     cmd = f"claude {resume} {chat}" + (f" --model {shlex.quote(model)}" if model else "")
+    effort = effort if effort in EFFORTS else ""
+    if effort:
+        cmd += f" --effort {effort}"
     if mode != "default":
         cmd += f" --permission-mode {shlex.quote(mode)}"
     # Без оболочки после выхода: иначе следующее сообщение из чата ушло бы в bash командой.
     if tmux_out("new-session", "-d", "-s", name, "-c", path, "-x", "160", "-y", "48", "bash", "-lc", f"exec {cmd}") is None:
         raise RuntimeError("Claude не запустился")
     for opt in (("@airlok_tool", "claude"), ("@airlok_project", project), ("@airlok_chat", chat), ("@airlok_model", model or ""),
+                ("@airlok_effort", effort),
                 ("status", "off"), ("history-limit", "20000")):
         tmux_out("set-option", "-t", f"={name}:", *opt)
     wait_ready(name)
@@ -291,9 +297,13 @@ def wait_ready(name, wait=READY_WAIT, step=0.7):
         last = shot
 
 
-def current_model(name):
-    out = tmux_out("show-options", "-v", "-t", f"={name}:", "@airlok_model")
+def option(name, key):
+    out = tmux_out("show-options", "-v", "-t", f"={name}:", key)
     return (out or "").strip()
+
+
+def current_model(name):
+    return option(name, "@airlok_model")
 
 
 def type_line(name, text):
@@ -302,11 +312,12 @@ def type_line(name, text):
     tmux_out("send-keys", "-t", f"={name}:", "Enter")
 
 
-def send(home, chat, project, model, mode, text):
-    """Сообщение в Claude: запустить, если не запущен, сменить модель, если её поменяли, и вставить текст."""
+def send(home, chat, project, model, mode, text, effort=None):
+    """Сообщение в Claude: запустить, если не запущен, сменить модель и усилие, если их поменяли, и вставить текст.
+    effort None — вкладка его не прислала (старый дашборд, автоматизация): не трогаем."""
     name = session_name(chat)
     if not alive(name):
-        start(home, chat, project, model, mode)
+        start(home, chat, project, model, mode, effort or "")
     # Enter на вопросе Claude выбрал бы первый пункт — «Да» за человека.
     if screen_state(screen(name) or "")["state"] == "ask":
         raise RuntimeError("Claude ждёт ответа на вопрос: выберите вариант, потом отправьте сообщение")
@@ -314,6 +325,11 @@ def send(home, chat, project, model, mode, text):
         type_line(name, f"/model {model}")
         tmux_out("set-option", "-t", f"={name}:", "@airlok_model", model)
         # Пока Claude выполняет команду, вставку он не принимает: ждём, пока экран успокоится.
+        settle(name)
+    if effort is not None and effort != option(name, "@airlok_effort"):
+        # Пустое — вернуть усилие, какое у Claude по умолчанию.
+        type_line(name, f"/effort {effort or 'auto'}")
+        tmux_out("set-option", "-t", f"={name}:", "@airlok_effort", effort)
         settle(name)
     paste(name, text)
     tmux_out("send-keys", "-t", f"={name}:", "Enter")
@@ -404,7 +420,8 @@ def handle(ws, home, chat, project, model, mode, frames):
         try:
             if msg.get("t") == "send" and isinstance(msg.get("text"), str) and msg["text"].strip():
                 chosen = msg.get("model") if isinstance(msg.get("model"), str) and MODEL.match(msg["model"]) else model
-                send(home, chat, project, chosen, mode, msg["text"][:MAX_MESSAGE])
+                effort = msg.get("effort") if msg.get("effort") in EFFORTS + ("",) else None
+                send(home, chat, project, chosen, mode, msg["text"][:MAX_MESSAGE], effort)
             elif msg.get("t") == "key" and isinstance(msg.get("key"), str):
                 press(chat, msg["key"], msg["text"] if isinstance(msg.get("text"), str) else "")
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:

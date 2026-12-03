@@ -49,6 +49,11 @@ OPTION = re.compile(r"^(❯|›|>)?\s*(\d)\.\s+(\S.*?)\s*$")
 RULE = re.compile(r"^[─━═╌┄-]{3,}$")
 FRAME = "│┃╭╮╰╯ \t"
 BUSY = re.compile(r"esc to interrupt", re.I)
+# Строка хода, пока Claude работает: «· Beboppin'… (2s · ↓ 233 tokens · thinking)».
+SPINNER = re.compile(r"^[·✢✳✶✻✽*]\s+\S.*…\s*\((.+)\)\s*$")
+# Шаг Claude на экране: «● Bash(…)», «● Read 3 files (ctrl+o to expand)» — это не текст ответа.
+TOOL_LINE = re.compile(r"^[A-Z][A-Za-z]+(\(|\s+\d+\s)|\(ctrl\+o")
+MAX_PREVIEW = 4000
 # Пункты вопроса Claude (AskUserQuestion): «Type something.» — поле для своего ответа, «Chat about this» — выйти
 # из вопроса в разговор. Цифра в поле печатается, поэтому пункты выбираются стрелками.
 TYPE_SOMETHING = "Type something."
@@ -239,8 +244,40 @@ def screen_state(text):
         text = "\n".join(tail[max(0, enter - 12):enter + 1]).strip()
         return {"state": "ask", "ask": {"text": cut(text, 2000), "options": [{"key": "enter", "label": "Продолжить"}]}}
     if BUSY.search("\n".join(tail)):
-        return {"state": "busy"}
+        return {"state": "busy", **live(lines)}
     return {"state": "idle"}
+
+
+def live(lines):
+    """Что Claude пишет прямо сейчас: последняя фраза ответа и строка хода. Claude 2.1.3xx дописывает текст ответа
+    в журнал только вместе со следующим шагом, и чат иначе молчал бы, пока Claude пишет большой файл."""
+    # Поле ввода внизу — между двумя линиями: всё, что ниже верхней из них, к ответу не относится.
+    rules = [i for i, line in enumerate(lines) if RULE.match(line)]
+    end = rules[-2] if len(rules) >= 2 else len(lines)
+    start = max((i for i in range(end) if lines[i].startswith("❯ ")), default=-1) + 1
+    status, text, block = "", "", None
+    for line in lines[start:end]:
+        spin = SPINNER.match(line)
+        if spin:
+            status, block = spin.group(1), None
+        elif line.startswith(("● ", "⏺ ")):  # ⏺ — у прежних версий Claude
+            first = line[2:]
+            block = None if TOOL_LINE.search(first) else [first]
+            if block:
+                text = ""
+        elif block is not None and not line.startswith("⎿"):
+            # Отступы экран уже срезал (clean_line): продолжение фразы — всё до следующего шага или строки хода.
+            block.append(line)
+        else:
+            block = None
+        if block:
+            text = "\n".join(block).strip()
+    out = {}
+    if text:
+        out["text"] = cut(text, MAX_PREVIEW)
+    if status:
+        out["status"] = cut(status, 120)
+    return {"live": out} if out else {}
 
 
 def tmux_out(*args, stdin=None):
@@ -264,6 +301,7 @@ def start(home, chat, project, model, mode, effort=""):
     if not os.access(os.path.join(home, ".local", "bin", "claude"), os.X_OK):
         raise RuntimeError("Claude Code на сервере не установлен")
     aiagent.skip_onboarding(home, path)
+    aiagent.sync_cli_login(home)
     if len(aiagent.sessions(home)) >= aiagent.MAX_SESSIONS:
         raise RuntimeError("на сервере слишком много сессий: закройте ненужные")
     resume = "--resume" if transcript_path(home, chat) else "--session-id"

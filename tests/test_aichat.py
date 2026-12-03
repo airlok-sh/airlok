@@ -126,10 +126,27 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         self.assertIn("Security notes:", got["ask"]["text"])
 
     def test_busy_and_idle(self):
-        self.assertEqual(aichat.screen_state("⏺ Читаю файлы\n✻ Thinking… (3s · esc to interrupt)\n> "), {"state": "busy"})
+        self.assertEqual(aichat.screen_state("⏺ Читаю файлы\n✻ Thinking… (3s · esc to interrupt)\n> "),
+                         {"state": "busy", "live": {"text": "Читаю файлы", "status": "3s · esc to interrupt"}})
         self.assertEqual(aichat.screen_state("Готово:\n1. Поправил\n2. Проверил\n> "), {"state": "idle"},
                          "нумерованный список в ответе — не вопрос: у него нет стрелки")
         self.assertEqual(aichat.screen_state(""), {"state": "idle"})
+
+    def test_live_answer_before_it_reaches_the_log(self):
+        screen = "\n".join([
+            "● Сделал лендинг.", "", "✻ Sautéed for 37s · done 5:51 PM", "",
+            "❯ в airlok можешь развернуть", "",
+            "● Bash(npx @airlok/cli check --json)", "  ⎿  ok", "     ещё строка вывода", "",
+            "● Read 3 files (ctrl+o to expand)", "",
+            "● Проверка прошла. Теперь опубликую:", "  - папку test;", "  - и пришлю ссылку.", "",
+            "· Beboppin'… (2s · ↓ 233 tokens · thinking)", "  ⎿  Tip: Choose Duplicate", "",
+            "─" * 50, "❯ ", "─" * 50, "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt",
+        ])
+        self.assertEqual(aichat.screen_state(screen), {"state": "busy", "live": {
+            "text": "Проверка прошла. Теперь опубликую:\n- папку test;\n- и пришлю ссылку.", "status": "2s · ↓ 233 tokens · thinking"}},
+            "только фраза после последнего запроса, без шагов, их вывода и подсказок; поле ввода внизу не в счёт")
+        only_tool = "\n".join(["❯ привет", "● Bash(ls)", "· Thinking… (5s · ↑ 10 tokens)", "─" * 9, "❯ ", "─" * 9, " esc to interrupt"])
+        self.assertEqual(aichat.screen_state(only_tool), {"state": "busy", "live": {"status": "5s · ↑ 10 tokens"}})
 
     def test_session_name(self):
         self.assertEqual(aichat.session_name(CHAT), "chat-5f0c2a1e")

@@ -246,13 +246,14 @@ def start(home, chat, project, model, mode):
     if len(aiagent.sessions(home)) >= aiagent.MAX_SESSIONS:
         raise RuntimeError("на сервере слишком много сессий: закройте ненужные")
     resume = "--resume" if transcript_path(home, chat) else "--session-id"
-    cmd = f"claude {resume} {chat} --model {shlex.quote(model)}"
+    # Без модели — та, что у Claude по умолчанию: так запускаются автоматизации, где модель не задана.
+    cmd = f"claude {resume} {chat}" + (f" --model {shlex.quote(model)}" if model else "")
     if mode != "default":
         cmd += f" --permission-mode {shlex.quote(mode)}"
     # Без оболочки после выхода: иначе следующее сообщение из чата ушло бы в bash командой.
     if tmux_out("new-session", "-d", "-s", name, "-c", path, "-x", "160", "-y", "48", "bash", "-lc", f"exec {cmd}") is None:
         raise RuntimeError("Claude не запустился")
-    for opt in (("@airlok_tool", "claude"), ("@airlok_project", project), ("@airlok_chat", chat), ("@airlok_model", model),
+    for opt in (("@airlok_tool", "claude"), ("@airlok_project", project), ("@airlok_chat", chat), ("@airlok_model", model or ""),
                 ("status", "off"), ("history-limit", "20000")):
         tmux_out("set-option", "-t", f"={name}:", *opt)
     wait_ready(name)

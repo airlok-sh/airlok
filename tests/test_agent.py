@@ -105,6 +105,13 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(parse(chat), ["ok", CID, "ai_session", "chat", CHAT, "shop", "", "claude-opus-5-5"])
         delete = {"id": CID, "kind": "ai_session", "ai_session": {"action": "chat-delete", "chat": CHAT}}
         self.assertEqual(parse(delete), ["ok", CID, "ai_session", "chat-delete", CHAT, "", "", ""])
+        auto = {"id": CID, "kind": "ai_session", "ai_session": {"action": "auto-run", "session": "daily-report", "tool": "x; reboot"}}
+        self.assertEqual(parse(auto), ["ok", CID, "ai_session", "auto-run", "daily-report", "", "", "", ""], "лишнее из команды не проходит")
+        log = {"id": CID, "kind": "ai_session", "ai_session": {"action": "auto-log", "session": "daily-report", "run": "20261203T090000Z"}}
+        self.assertEqual(parse(log), ["ok", CID, "ai_session", "auto-log", "daily-report", "", "", "", "20261203T090000Z"])
+        for bad in ({"action": "auto-run", "session": "../x"}, {"action": "auto-stop", "session": "Daily"}, {"action": "auto-delete"},
+                    {"action": "auto-log", "session": "daily", "run": "now"}, {"action": "auto-log", "session": "daily"}):
+            self.assertEqual(parse({"id": CID, "kind": "ai_session", "ai_session": bad})[0], "bad", bad)
         for bad in ({"action": "rm"}, {"action": "start", "tool": "vim"}, {"action": "start", "tool": "claude", "project": "../etc"},
                     {"action": "start", "tool": "claude", "project": "a/b/c"}, {"action": "stop", "session": "x; reboot"},
                     {"action": "attach"}, {"action": "start", "tool": "claude", "project": 5}, None,
@@ -663,7 +670,7 @@ class HeartbeatTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
             code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations"]', code)
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],

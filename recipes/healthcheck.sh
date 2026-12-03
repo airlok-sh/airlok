@@ -162,7 +162,7 @@ print(json.dumps({
     # Что умеет агент. release_links — ссылки за пределы проекта не доходят до сборки: без этого
     # дашборд не даёт участникам проекта публиковать на сервер.
     # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh).
-    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats"],
+    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations"],
     # Подсчёт не удался — поля нет, и дашборд оставит прежнее значение.
     **({"os_updates": os_updates} if os_updates else {}),
     # Пользователь ai и его инструменты: без содержимого сессий, только версии, вход и Remote Control.
@@ -207,6 +207,8 @@ heartbeat() {
 }
 
 install -d -m 755 "$STATE_DIR"
+# Автоматизации ИИ-агента (aiauto.py): каждую минуту — те, чьё время пришло. Запуски — отдельными службами.
+id ai >/dev/null 2>&1 && timeout 60 python3 "$RECIPES_DIR/aiauto.py" tick >/dev/null 2>&1
 [[ -r $DASHBOARD_CONF ]] && heartbeat
 # Служба логов появилась позже агента. update.sh старой версии дорабатывает из памяти и о ней
 # не знает, поэтому после такого обновления её ставит проверка: она уже из новых рецептов.

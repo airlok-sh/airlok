@@ -89,7 +89,7 @@ class ReportTest(unittest.TestCase):
         self.write_conf("# ИИ-агент\nAI_TOOLS=claude,gemini\nAI_SUDO=0\nAI_BYPASS=1\n")
         r = aiagent.report(self.conf, self.cache, now=1000)
         self.assertEqual(r, {"tools": {"claude": "2.1.296", "gemini": None}, "sudo": False, "bypass": True, "mode": "bypassPermissions",
-                             "projects": [{"name": "shop"}], "mcp": [], "sessions": [], "login": "yes", "remote": "running"})
+                             "projects": [{"name": "shop"}], "mcp": [], "sessions": [], "automations": [], "login": "yes", "remote": "running"})
         json.dumps(r)
 
     def test_latest_claude_for_the_update_button(self):
@@ -100,7 +100,7 @@ class ReportTest(unittest.TestCase):
     def test_without_claude_no_login_and_remote(self):
         self.write_conf("AI_TOOLS=codex\nAI_SUDO=1\n")
         r = aiagent.report(self.conf, self.cache, now=1000)
-        self.assertEqual(r, {"tools": {"codex": "0.60.1"}, "sudo": True, "bypass": False, "mode": "default", "projects": [{"name": "shop"}], "mcp": [], "sessions": []})
+        self.assertEqual(r, {"tools": {"codex": "0.60.1"}, "sudo": True, "bypass": False, "mode": "default", "projects": [{"name": "shop"}], "mcp": [], "sessions": [], "automations": []})
         self.assertNotIn("login", self.calls)
 
     def test_slow_checks_are_cached(self):

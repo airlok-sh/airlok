@@ -251,6 +251,18 @@ def sessions(home):
     return out
 
 
+def automations(home):
+    """Автоматизации и их последние запуски (aiauto.py list) — читает пользователь ai: файлы его."""
+    res = run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "aiauto.py"), "list"], home, timeout=30)
+    if not res or res[0] != 0:
+        return []
+    try:
+        data = json.loads(res[1])
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
 def mcp_target(entry):
     """Куда смотрит MCP-сервер, без секретов: у http — адрес без логина и параметров, у stdio — команда и пакет."""
     url = entry.get("url")
@@ -502,7 +514,8 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
             save_cache(cache_path, cache)
     # Хеш правил — каждую минуту: после «Сохранить» в кабинете дашборд должен увидеть, что они на сервере.
     # Сессии — каждую минуту: человек ждёт новую в списке.
-    extra = {"projects": cache.get("projects") or [], "mcp": cache.get("mcp") or [], "sessions": sessions(home)}
+    extra = {"projects": cache.get("projects") or [], "mcp": cache.get("mcp") or [], "sessions": sessions(home),
+             "automations": automations(home)}
     sha = rules_sha(home)
     if sha:
         extra["rules"] = sha

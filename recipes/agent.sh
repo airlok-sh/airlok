@@ -140,6 +140,8 @@ GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 MCP_URL = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$")
 LOGIN_CODE = re.compile(r"^[A-Za-z0-9._~#=+/-]{8,1024}$")
 CLAUDE_MODEL = re.compile(r"^claude-[a-z0-9]+(-[a-z0-9]+){1,4}$")
+AUTOMATION = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+AUTOMATION_RUN = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
 
 
 def emit(*fields):
@@ -280,12 +282,21 @@ if kind == "ai_login":
         emit("bad", cid, "это не похоже на код со страницы claude.ai")
     emit("ok", cid, "ai_login", "code", code)
 # Сессии из дашборда (aiterm.py): начать, закрыть или открыть в браузере — тогда агент сам подключится к дашборду.
-# Чаты (aichat.py): открыть чат — тоже с подключением к дашборду — или стереть его.
+# Чаты (aichat.py): открыть чат — тоже с подключением к дашборду — или стереть его. Автоматизации (aiauto.py):
+# запустить, остановить, включить, выключить, удалить или показать вывод запуска.
+AUTO_ACTIONS = ("auto-run", "auto-stop", "auto-enable", "auto-disable", "auto-delete", "auto-log")
 if kind == "ai_session":
     s = cmd.get("ai_session")
-    if not isinstance(s, dict) or s.get("action") not in ("start", "stop", "attach", "chat", "chat-delete"):
-        emit("bad", cid, "в команде сессии нет действия: start, stop, attach, chat или chat-delete")
+    if not isinstance(s, dict) or s.get("action") not in ("start", "stop", "attach", "chat", "chat-delete", *AUTO_ACTIONS):
+        emit("bad", cid, "в команде сессии нет действия: start, stop, attach, chat, chat-delete или auto-*")
     action, name, project, tool, model = s["action"], s.get("session") or "", s.get("project") or "", s.get("tool") or "", s.get("model") or ""
+    if action in AUTO_ACTIONS:
+        run = s.get("run") or ""
+        if not isinstance(name, str) or not AUTOMATION.match(name):
+            emit("bad", cid, "нет такой автоматизации")
+        if action == "auto-log" and (not isinstance(run, str) or not AUTOMATION_RUN.match(run)):
+            emit("bad", cid, "нет такого запуска")
+        emit("ok", cid, "ai_session", action, name, "", "", "", run if action == "auto-log" else "")
     if action in ("chat", "chat-delete"):
         name = s.get("chat") or ""
     if not all(isinstance(x, str) for x in (name, project, tool, model)) or len(project) > 130 or (project and not all(PROJECT.match(p) for p in project.split("/")[:2]) or project.count("/") > 1):
@@ -1076,9 +1087,9 @@ run_ai_login() {
 	[[ $code == 2?? ]] || echo "итог входа в Claude не принят (код ${code})"
 }
 
-# run_ai_session ID ДЕЙСТВИЕ [ИМЯ] [ПАПКА] [ИНСТРУМЕНТ] [МОДЕЛЬ] — сессия или чат из дашборда (aiterm.py,
-# aichat.py; у чата ИМЯ — его id). attach и chat запускают в фоне проброс: агент сам подключается к дашборду,
-# а очередь команд не ждёт, пока вкладка открыта.
+# run_ai_session ID ДЕЙСТВИЕ [ИМЯ] [ПАПКА] [ИНСТРУМЕНТ] [МОДЕЛЬ] [ЗАПУСК] — сессия, чат или автоматизация из
+# дашборда (aiterm.py, aichat.py, aiauto.py; у чата ИМЯ — его id, у автоматизации — её папка). attach, chat и
+# auto-log запускают в фоне проброс: агент сам подключается к дашборду, а очередь команд не ждёт, пока вкладка открыта.
 run_ai_session() {
 	local id=$1 action=$2 out=$RUN_DIR/ai-session.out code
 	echo "команда ${id}: сессия ИИ-агента (${action} ${3:-${4:-}})"
@@ -1092,8 +1103,17 @@ run_ai_session() {
 		disown
 		return
 	fi
+	if [[ $action == auto-log ]]; then
+		setsid python3 "$RECIPES_DIR/aiauto.py" relay "$id" "$3" "$7" </dev/null >/dev/null 2>&1 &
+		disown
+		return
+	fi
 	if [[ $action == start ]]; then
 		timeout --kill-after=5 30 python3 "$RECIPES_DIR/aiterm.py" start "$4" "$5" </dev/null >"$out" 2>/dev/null
+	elif [[ $action == auto-* ]]; then
+		local sub=${action#auto-}
+		[[ $sub == run ]] && sub=start
+		timeout --kill-after=5 90 python3 "$RECIPES_DIR/aiauto.py" "$sub" "$3" </dev/null >"$out" 2>/dev/null
 	elif [[ $action == chat-delete ]]; then
 		timeout --kill-after=5 30 python3 "$RECIPES_DIR/aichat.py" delete "$3" </dev/null >"$out" 2>/dev/null
 	else
@@ -1300,7 +1320,7 @@ handle() {
 	os_upgrade) details="action=${f[3]}" ;;
 	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-} update=${f[7]:-} mode=${f[8]:-} rules=${f[9]:-} project=${f[10]:-} repo=${f[11]:-} into=${f[12]:-} mcp=${f[13]:-}" ;;
 	ai_login) details="step=${f[3]}" ;;
-	ai_session) details="action=${f[3]} session=${f[4]:-} project=${f[5]:-} tool=${f[6]:-} model=${f[7]:-}" ;;
+	ai_session) details="action=${f[3]} session=${f[4]:-} project=${f[5]:-} tool=${f[6]:-} model=${f[7]:-} run=${f[8]:-}" ;;
 	*) details="" ;;
 	esac
 	# Сбой проверки — тоже отказ: в строгом режиме лучше не выполнить команду, чем выполнить лишнюю. Код
@@ -1348,7 +1368,7 @@ handle() {
 	ssh_password) run_ssh_password "${f[1]}" "${f[3]}" "${f[4]}" ;;
 	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" "${f[9]:-}" "${f[10]:-}" "${f[11]:-}" "${f[12]:-}" "${f[13]:-}"; rm -f "$AI_RULES" "$AI_TOKEN" "$AI_MCP" ;;
 	ai_login) run_ai_login "${f[1]}" "${f[3]}" "${f[4]:-}" ;;
-	ai_session) run_ai_session "${f[1]}" "${f[3]}" "${f[4]:-}" "${f[5]:-}" "${f[6]:-}" "${f[7]:-}" ;;
+	ai_session) run_ai_session "${f[1]}" "${f[3]}" "${f[4]:-}" "${f[5]:-}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" ;;
 	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
 	os_upgrade)
 		if [[ ${f[3]} == reboot ]]; then

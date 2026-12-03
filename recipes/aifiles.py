@@ -3,7 +3,8 @@
 которые Claude Code читает и пишет сам. Дашборд показывает их и даёт править.
 
   aifiles.py relay ID ПРОЕКТ — агент сам подключается к дашборду по WebSocket, шлёт список файлов проекта
-                               и его изменения, отдаёт файл на чтение, сохраняет и удаляет по просьбе вкладки
+                               и его изменения, отдаёт файл на чтение, сохраняет, удаляет и ищет по ним
+                               по просьбе вкладки
 
 Открываются только файлы из перечня ниже: в папке проекта (и в каждом его репозитории, если проект из нескольких)
 и в памяти Claude ~/.claude/projects/<папка>/memory. Ссылки не открываем ни на каком шаге пути: иначе через них
@@ -25,6 +26,9 @@ from aichat import become_ai  # noqa: E402
 
 MAX_FILE = 256 * 1024
 MAX_FILES = 400
+MAX_HITS = 200
+HITS_PER_FILE = 20
+MAX_QUERY = 200
 TICK = 0.5
 LIST_EVERY = 3.0
 SEG = r"\w[\w.-]{0,99}"
@@ -227,6 +231,32 @@ def delete(path, expected):
             pass
 
 
+def search(home, where, query):
+    """Строки файлов Claude, где есть query, без учёта регистра: сначала память — её и ищут чаще всего."""
+    q = " ".join(str(query).split())[:MAX_QUERY].lower()
+    if len(q) < 2:
+        return []
+    files = sorted(listing(home, where), key=lambda f: MEMORY not in f["id"])
+    hits = []
+    for f in files:
+        if f.get("big"):
+            continue
+        try:
+            text, _ = read(resolve(home, where, f["id"]))
+        except (OSError, RuntimeError):
+            continue
+        found = 0
+        for n, line in enumerate((text or "").splitlines(), 1):
+            if q in line.lower():
+                hits.append({"id": f["id"], "line": n, "text": line.strip()[:300]})
+                found += 1
+                if found >= HITS_PER_FILE or len(hits) >= MAX_HITS:
+                    break
+        if len(hits) >= MAX_HITS:
+            break
+    return hits
+
+
 class Changed(Exception):
     """Файл поменялся на сервере (обычно его переписал Claude), пока человек его правил."""
 
@@ -241,6 +271,9 @@ def handle(ws, home, where, frames):
         except (ValueError, UnicodeDecodeError):
             continue
         if not isinstance(msg, dict):
+            continue
+        if msg.get("t") == "search" and isinstance(msg.get("q"), str):
+            put(ws, {"t": "found", "q": msg["q"], "hits": search(home, where, msg["q"])})
             continue
         file_id = msg.get("id")
         try:

@@ -110,6 +110,18 @@ class FilesTest(unittest.TestCase):
         aifiles.delete(skill, sha)
         self.assertFalse(os.path.exists(os.path.dirname(skill)))
 
+    def test_search_memory_first(self):
+        put(os.path.join(self.root, "CLAUDE.md"), "# market\nОплата — через Т-Банк\n")
+        put(os.path.join(self.mem(self.root), "project_payments.md"), "---\nname: payments\n---\nОПЛАТА через Т-Банк, вебхук /api/v1/pay\n")
+        put(os.path.join(self.mem(os.path.join(self.root, "api")), "MEMORY.md"), "- [Тесты](t.md) — только с Docker\n")
+        put(os.path.join(self.root, "README.md"), "оплата тут не ищется")
+        hits = aifiles.search(self.home, self.where, "  оплата  ")
+        self.assertEqual([(h["id"], h["line"]) for h in hits], [(":memory/project_payments.md", 4), ("CLAUDE.md", 2)],
+                         "без учёта регистра, память — первой, файлы вне перечня не ищем")
+        self.assertEqual(hits[0]["text"], "ОПЛАТА через Т-Банк, вебхук /api/v1/pay")
+        self.assertEqual(aifiles.search(self.home, self.where, "docker")[0]["id"], "api/:memory/MEMORY.md")
+        self.assertEqual(aifiles.search(self.home, self.where, "о"), [], "одна буква — не поиск")
+
     def test_big_and_binary_files(self):
         path = os.path.join(self.root, "CLAUDE.md")
         with open(path, "wb") as f:

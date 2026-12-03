@@ -539,15 +539,28 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+# Экраны, которые интерактивный Claude показывает при запуске, — уже пройдены. Remote Control их не показывает,
+# а чат из дашборда и задание по расписанию упёрлись бы в них: первое — экран первого запуска (тема, «Security
+# notes… Press Enter»), второе — предложение нового вида, которое Claude перестаёт показывать после трёх раз.
+SEEN_SCREENS = {"hasCompletedOnboarding": True, "fullscreenUpsellSeenCount": 3}
+
+
 def skip_onboarding(home):
-    """Экран первого запуска интерактивного Claude (тема, «Security notes… Press Enter») — пройден: Remote Control
-    его не показывает, а чат из дашборда иначе вставил бы сообщение в этот экран. Файл пишется, только если флага
-    ещё нет и сам файл читается: его же пишет работающий Claude, а нечитаемый перезаписывать нельзя."""
+    """Отмечает экраны SEEN_SCREENS пройденными. Файл пишется, только если отметок ещё нет и сам файл читается:
+    его же пишет работающий Claude, а нечитаемый перезаписывать нельзя."""
     path = os.path.join(home, ".claude.json")
     conf = load_json(path)
-    if conf.get("hasCompletedOnboarding") is True or (os.path.exists(path) and not conf):
+    if os.path.exists(path) and not conf:
         return
-    save_json(path, {**conf, "hasCompletedOnboarding": True})
+    todo = {k: v for k, v in SEEN_SCREENS.items() if not seen(conf.get(k), v)}
+    if todo:
+        save_json(path, {**conf, **todo})
+
+
+def seen(have, want):
+    if isinstance(want, bool):
+        return have is want
+    return isinstance(have, int) and not isinstance(have, bool) and have >= want
 
 
 def prepare(home, mode="default"):

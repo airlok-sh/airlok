@@ -118,15 +118,20 @@ class OnboardingTest(unittest.TestCase):
             path = os.path.join(home, ".claude.json")
             aichat.aiagent.skip_onboarding(home)
             with open(path, encoding="utf-8") as f:
-                self.assertEqual(json.load(f), {"hasCompletedOnboarding": True})
+                self.assertEqual(json.load(f), {"hasCompletedOnboarding": True, "fullscreenUpsellSeenCount": 3})
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"oauthAccount": {"x": 1}, "projects": {}}, f)
+                json.dump({"oauthAccount": {"x": 1}, "projects": {}, "fullscreenUpsellSeenCount": 1}, f)
             aichat.aiagent.skip_onboarding(home)
             with open(path, encoding="utf-8") as f:
-                self.assertEqual(json.load(f), {"oauthAccount": {"x": 1}, "projects": {}, "hasCompletedOnboarding": True})
+                self.assertEqual(json.load(f), {"oauthAccount": {"x": 1}, "projects": {}, "fullscreenUpsellSeenCount": 3, "hasCompletedOnboarding": True})
             mtime = os.stat(path).st_mtime_ns
             aichat.aiagent.skip_onboarding(home)
-            self.assertEqual(os.stat(path).st_mtime_ns, mtime, "флаг уже стоит — файл, который пишет и Claude, не трогаем")
+            self.assertEqual(os.stat(path).st_mtime_ns, mtime, "отметки уже стоят — файл, который пишет и Claude, не трогаем")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"hasCompletedOnboarding": True, "fullscreenUpsellSeenCount": 7}, f)
+            mtime = os.stat(path).st_mtime_ns
+            aichat.aiagent.skip_onboarding(home)
+            self.assertEqual(os.stat(path).st_mtime_ns, mtime, "счётчик больше нужного — не уменьшаем")
 
     def test_unreadable_file_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as home:

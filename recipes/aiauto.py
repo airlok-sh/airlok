@@ -59,7 +59,7 @@ README = """# Автоматизации
 Автоматизация — папка `~/automations/<имя>` (латиница, цифры, дефис, до 48 знаков) с файлом `automation.json`:
 
 ```json
-{
+{{
   "title": "Сводка ошибок сайта",
   "description": "Каждое утро смотрит логи и пишет, что сломалось",
   "schedule": "0 9 * * *",
@@ -68,7 +68,7 @@ README = """# Автоматизации
   "run": "./check.sh",
   "timeout_minutes": 30,
   "enabled": true
-}
+}}
 ```
 
 - `schedule` — cron из пяти полей: минута, час, день месяца, месяц, день недели (0 или 7 — воскресенье);
@@ -84,6 +84,9 @@ README = """# Автоматизации
     (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`), без неё — модель Claude по умолчанию.
 - `timeout_minutes` — сколько ждать (по умолчанию 30 для `run`, 60 для `prompt`, не больше 720).
 - `enabled: false` — расписание выключено, кнопкой запустить можно.
+
+Проверить `automation.json` после правки: `python3 {aiauto} check <имя>` — ответит, что не так, или вид
+и время ожидания, если всё верно. Запустить, как по расписанию, человек может кнопкой «Запустить сейчас».
 
 Перед тем как ставить расписание, запусти скрипт сам и проверь, что он работает. Скрипт пишет в вывод коротко
 и по делу: последняя строка вывода видна в списке запусков. Секреты — в `.env` папки автоматизации, не в
@@ -251,15 +254,16 @@ def ensure_dir(home):
     path = root_dir(home)
     os.makedirs(path, mode=0o755, exist_ok=True)
     readme = os.path.join(path, "README.md")
+    text = README.format(aiauto=SELF)
     try:
         with open(readme, encoding="utf-8") as f:
-            if f.read() == README:
+            if f.read() == text:
                 return
     except OSError:
         pass
     tmp = readme + ".airlok-tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        f.write(README)
+        f.write(text)
     os.replace(tmp, readme)
 
 
@@ -559,7 +563,10 @@ def start(home, name, trigger="manual"):
     env = aiterm.env_for(home)
     cmd = ["systemd-run", "--quiet", "--collect", f"--unit={unit_name(name)}", f"--uid={aiagent.USER}", f"--gid={pwd.getpwnam(aiagent.USER).pw_gid}",
            f"--working-directory={home}", f"--property=RuntimeMaxSec={(timeout + 5) * 60}", f"--property=KillMode={kill_mode}",
-           "--property=Nice=5", *[f"--setenv={k}={v}" for k, v in {**env, "AIRLOK_TRIGGER": trigger}.items()],
+           "--property=Nice=5",
+           # Отметка сразу после запуска («+» — от root): итог виден в кабинете, а не через минуту.
+           "--property=ExecStopPost=+/bin/systemctl start --no-block airlok-healthcheck.service",
+           *[f"--setenv={k}={v}" for k, v in {**env, "AIRLOK_TRIGGER": trigger}.items()],
            "--", sys.executable, SELF, "run", name, run_id, mode]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
     if p.returncode != 0:

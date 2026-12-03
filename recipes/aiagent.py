@@ -30,6 +30,9 @@ USER = "ai"
 CONF = "/etc/airlok/ai.env"
 UNIT = "airlok-ai-remote.service"
 TMUX_SOCKET = "airlok-ai"
+# Сессии, которые человек открывает из дашборда (aiterm.py): свой сокет, чтобы не путать их с Remote Control.
+TERM_SOCKET = "airlok-term"
+MAX_SESSIONS = 20
 TMUX_SESSION = "remote"
 CACHE = "/var/lib/airlok/health/ai-cache.json"
 TOOLS = ("claude", "codex", "gemini")
@@ -226,6 +229,25 @@ def make_repo(path, name, repo, token, into):
     about = f"Новый репозиторий проекта {into}." if into else "Новый проект."
     with open(os.path.join(path, "CLAUDE.md"), "w", encoding="utf-8") as f:
         f.write(f"# {name}\n\n{about} Опиши здесь, что это, как его запускать и что важно знать, когда разберёшься.\n")
+
+
+def sessions(home):
+    """Сессии из дашборда — сеансы tmux пользователя ai на сокете TERM_SOCKET: имя, инструмент, папка, с какого
+    времени и открыта ли сейчас. Что на экране, дашборд так не узнаёт."""
+    fmt = "#{session_name}\t#{session_created}\t#{session_attached}\t#{@airlok_tool}\t#{@airlok_project}"
+    res = run(["tmux", "-L", TERM_SOCKET, "list-sessions", "-F", fmt], home, timeout=10)
+    if not res or res[0] != 0:
+        return []
+    out = []
+    for line in res[1].splitlines()[:MAX_SESSIONS]:
+        parts = line.split("\t")
+        if len(parts) != 5 or not parts[1].isdigit():
+            continue
+        name, created, attached, tool, project = parts
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(created)))
+        item = {"name": name[:64], "tool": tool[:16], "project": project[:200], "started_at": started, "attached": attached not in ("", "0")}
+        out.append({k: v for k, v in item.items() if v != ""})
+    return out
 
 
 def mcp_target(entry):
@@ -478,7 +500,8 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
         if cache_path:
             save_cache(cache_path, cache)
     # Хеш правил — каждую минуту: после «Сохранить» в кабинете дашборд должен увидеть, что они на сервере.
-    extra = {"projects": cache.get("projects") or [], "mcp": cache.get("mcp") or []}
+    # Сессии — каждую минуту: человек ждёт новую в списке.
+    extra = {"projects": cache.get("projects") or [], "mcp": cache.get("mcp") or [], "sessions": sessions(home)}
     sha = rules_sha(home)
     if sha:
         extra["rules"] = sha

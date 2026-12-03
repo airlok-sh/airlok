@@ -95,6 +95,16 @@ class ParseTest(unittest.TestCase):
                     {"mcp": {}}, {"mcp": {"add": {"name": "a", "url": "https://x.ru/mcp", "token": "x"}, "remove": {"name": "a", "scope": "user"}}}, None, "claude"):
             self.assertEqual(parse({"id": CID, "kind": "ai_setup", "ai_setup": bad})[0], "bad", bad)
 
+    def test_ai_session_is_checked(self):
+        start = {"id": CID, "kind": "ai_session", "ai_session": {"action": "start", "project": "market/api", "tool": "claude"}}
+        self.assertEqual(parse(start), ["ok", CID, "ai_session", "start", "", "market/api", "claude"])
+        attach = {"id": CID, "kind": "ai_session", "ai_session": {"action": "attach", "session": "shop-2"}}
+        self.assertEqual(parse(attach), ["ok", CID, "ai_session", "attach", "shop-2", "", ""])
+        for bad in ({"action": "rm"}, {"action": "start", "tool": "vim"}, {"action": "start", "tool": "claude", "project": "../etc"},
+                    {"action": "start", "tool": "claude", "project": "a/b/c"}, {"action": "stop", "session": "x; reboot"},
+                    {"action": "attach"}, {"action": "start", "tool": "claude", "project": 5}, None):
+            self.assertEqual(parse({"id": CID, "kind": "ai_session", "ai_session": bad})[0], "bad", bad)
+
     def test_ai_login_is_checked(self):
         self.assertEqual(parse({"id": CID, "kind": "ai_login", "ai_login": {"step": "start"}}), ["ok", CID, "ai_login", "start"])
         code = "AbC-123_x.y~z#St4te-9"
@@ -645,7 +655,7 @@ class HeartbeatTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
             code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions"]', code)
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],

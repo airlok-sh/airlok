@@ -67,7 +67,7 @@ LONG_ENV_JSON=$RUN_DIR/long-env.json
 LONG_PANEL_ENV=$RUN_DIR/long-panel.env
 LONG_ENV_ERR=$RUN_DIR/long-env.err
 SIDE_LOG=$STATE_DIR/side-command.log
-QUICK_KINDS=db_query,ssh_keys,ssh_password,restart,remove,ai_login
+QUICK_KINDS=db_query,ssh_keys,ssh_password,restart,remove,ai_login,ai_session
 # Опрос посреди долгой команды короче: её конец агент замечает только между опросами.
 SIDE_WAIT=10
 # Как часто снова пробовать опрос со списком видов, если дашборд его не знал: его могли обновить.
@@ -278,6 +278,19 @@ if kind == "ai_login":
     if not isinstance(code, str) or not LOGIN_CODE.match(code):
         emit("bad", cid, "это не похоже на код со страницы claude.ai")
     emit("ok", cid, "ai_login", "code", code)
+# Сессии из дашборда (aiterm.py): начать, закрыть или открыть в браузере — тогда агент сам подключится к дашборду.
+if kind == "ai_session":
+    s = cmd.get("ai_session")
+    if not isinstance(s, dict) or s.get("action") not in ("start", "stop", "attach"):
+        emit("bad", cid, "в команде сессии нет действия: start, stop или attach")
+    action, name, project, tool = s["action"], s.get("session") or "", s.get("project") or "", s.get("tool") or ""
+    if not all(isinstance(x, str) for x in (name, project, tool)) or len(project) > 130 or (project and not all(PROJECT.match(p) for p in project.split("/")[:2]) or project.count("/") > 1):
+        emit("bad", cid, "папка сессии — проект в ~/projects")
+    if action == "start" and tool not in ("claude", "codex", "gemini", "shell"):
+        emit("bad", cid, "инструмент сессии — claude, codex, gemini или shell")
+    if action != "start" and not PROJECT.match(name):
+        emit("bad", cid, "нет такой сессии")
+    emit("ok", cid, "ai_session", action, name, project, tool)
 if kind == "data_move":
     m = cmd.get("data_move")
     if not isinstance(m, dict) or m.get("op") not in ("export", "import", "resume", "backup", "restore"):
@@ -1054,6 +1067,28 @@ run_ai_login() {
 	[[ $code == 2?? ]] || echo "итог входа в Claude не принят (код ${code})"
 }
 
+# run_ai_session ID ДЕЙСТВИЕ [ИМЯ] [ПАПКА] [ИНСТРУМЕНТ] — сессия из дашборда (aiterm.py). attach запускает в фоне
+# проброс экрана: агент сам подключается к дашборду, а очередь команд не ждёт, пока вкладка открыта.
+run_ai_session() {
+	local id=$1 action=$2 out=$RUN_DIR/ai-session.out code
+	echo "команда ${id}: сессия ИИ-агента (${action} ${3:-${4:-}})"
+	if [[ $action == attach ]]; then
+		setsid python3 "$RECIPES_DIR/aiterm.py" relay "$id" "$3" </dev/null >/dev/null 2>&1 &
+		disown
+		return
+	fi
+	if [[ $action == start ]]; then
+		timeout --kill-after=5 30 python3 "$RECIPES_DIR/aiterm.py" start "$4" "$5" </dev/null >"$out" 2>/dev/null
+	else
+		timeout --kill-after=5 30 python3 "$RECIPES_DIR/aiterm.py" stop "$3" </dev/null >"$out" 2>/dev/null
+	fi
+	[[ -s $out ]] || printf '{"status": "failed", "message": "сессия на сервере не ответила"}' >"$out"
+	heartbeat_now
+	code=$(dashboard_fetch POST "/agent/v1/ai-sessions/${id}/result" /dev/null "@${out}" 30) || code=000
+	rm -f "$out"
+	[[ $code == 2?? ]] || echo "итог сессии не принят (код ${code})"
+}
+
 # audit РЕШЕНИЕ ID ВИД [ПОДРОБНОСТИ] — строка в журнал команд, без токенов и ссылок на хранилище.
 audit() {
 	local size
@@ -1073,9 +1108,9 @@ refuse() {
 		rm -f "$out"
 		return
 	fi
-	if [[ $kind == ai_login ]]; then
+	if [[ $kind == ai_login || $kind == ai_session ]]; then
 		python3 -c 'import json, sys; json.dump({"status": "failed", "message": sys.argv[1]}, sys.stdout)' "$why" >"$out"
-		dashboard_fetch POST "/agent/v1/ai-logins/${id}/result" /dev/null "@${out}" >/dev/null
+		dashboard_fetch POST "/agent/v1/${kind//_/-}s/${id}/result" /dev/null "@${out}" >/dev/null
 		rm -f "$out"
 		return
 	fi
@@ -1248,6 +1283,7 @@ handle() {
 	os_upgrade) details="action=${f[3]}" ;;
 	ai_setup) details="tools=${f[3]} sudo=${f[4]} bypass=${f[5]} remove=${f[6]:-} update=${f[7]:-} mode=${f[8]:-} rules=${f[9]:-} project=${f[10]:-} repo=${f[11]:-} into=${f[12]:-} mcp=${f[13]:-}" ;;
 	ai_login) details="step=${f[3]}" ;;
+	ai_session) details="action=${f[3]} session=${f[4]:-} project=${f[5]:-} tool=${f[6]:-}" ;;
 	*) details="" ;;
 	esac
 	# Сбой проверки — тоже отказ: в строгом режиме лучше не выполнить команду, чем выполнить лишнюю. Код
@@ -1295,6 +1331,7 @@ handle() {
 	ssh_password) run_ssh_password "${f[1]}" "${f[3]}" "${f[4]}" ;;
 	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" "${f[9]:-}" "${f[10]:-}" "${f[11]:-}" "${f[12]:-}" "${f[13]:-}"; rm -f "$AI_RULES" "$AI_TOKEN" "$AI_MCP" ;;
 	ai_login) run_ai_login "${f[1]}" "${f[3]}" "${f[4]:-}" ;;
+	ai_session) run_ai_session "${f[1]}" "${f[3]}" "${f[4]:-}" "${f[5]:-}" "${f[6]:-}" ;;
 	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
 	os_upgrade)
 		if [[ ${f[3]} == reboot ]]; then

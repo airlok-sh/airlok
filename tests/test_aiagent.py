@@ -540,6 +540,40 @@ class MCPTest(unittest.TestCase):
             aiagent.mcp_apply(self.home, {"add": {"name": "x", "url": "http://plain", "token": "t"}})
 
 
+    def cli(self):
+        path = os.path.join(self.home, ".config", "airlok", "config.json")
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), os.stat(path).st_mode & 0o777
+
+    def test_airlok_key_is_also_cli_login(self):
+        add = lambda token: aiagent.mcp_apply(self.home, {"add": {"name": "airlok", "url": "https://app.airlok.ru/mcp", "token": token}})
+        self.assertIn("CLI Airlok вошёл", add("airlok_pat_1"))
+        self.assertEqual(self.cli(), ({"url": "https://app.airlok.ru", "token": "airlok_pat_1"}, 0o600), "файл — как у npx @airlok/cli login")
+        add("airlok_pat_2")
+        self.assertEqual(self.cli()[0]["token"], "airlok_pat_2", "новый ключ MCP заменяет прежний и в CLI")
+        aiagent.mcp_apply(self.home, {"remove": {"name": "airlok", "scope": "user"}})
+        self.assertIsNone(self.cli(), "убрали MCP Airlok — уходит и вход CLI с тем же ключом")
+
+    def test_own_cli_login_is_kept(self):
+        own = {"url": "https://app.airlok.ru", "token": "airlok_cli_own", "login": "dmitry"}
+        os.makedirs(os.path.join(self.home, ".config", "airlok"))
+        self.write(os.path.join(self.home, ".config", "airlok", "config.json"), own)
+        self.assertNotIn("CLI", aiagent.mcp_apply(self.home, {"add": {"name": "airlok", "url": "https://app.airlok.ru/mcp", "token": "airlok_pat_1"}}))
+        aiagent.mcp_apply(self.home, {"remove": {"name": "airlok", "scope": "user"}})
+        self.assertEqual(self.cli()[0], own, "свой вход человека не трогаем ни при подключении, ни при отключении")
+
+    def test_sync_for_servers_connected_before(self):
+        self.write(os.path.join(self.home, ".claude.json"), {"mcpServers": {"airlok": {"type": "http", "url": "https://app.airlok.ru/mcp", "headers": {"Authorization": "Bearer airlok_pat_x"}}}})
+        aiagent.sync_cli_login(self.home)
+        self.assertEqual(self.cli()[0], {"url": "https://app.airlok.ru", "token": "airlok_pat_x"})
+        os.remove(os.path.join(self.home, ".config", "airlok", "config.json"))
+        self.write(os.path.join(self.home, ".claude.json"), {"mcpServers": {"pg": {"command": "npx"}}})
+        aiagent.sync_cli_login(self.home)
+        self.assertIsNone(self.cli(), "без MCP Airlok входа нет")
+
+
 class AnswerQuestionsTest(unittest.TestCase):
     def test_answers_remote_control_questions_only(self):
         screens = ["Take this session with you\nEnable Remote Control? (y/n) ", "Trust ~/projects? [y/N] ", "Remote Control connected"]

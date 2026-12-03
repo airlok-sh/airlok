@@ -311,6 +311,50 @@ def mcp_servers(home):
     return out[:MAX_MCP]
 
 
+# Вход CLI Airlok пользователя ai: тот же файл, что пишет npx @airlok/cli login.
+CLI_CONF = os.path.join(".config", "airlok", "config.json")
+AIRLOK_MCP = "airlok"
+
+
+def bearer(server):
+    """Ключ из записи MCP-сервера в ~/.claude.json."""
+    auth = ((server or {}).get("headers") or {}).get("Authorization", "") if isinstance(server, dict) else ""
+    return auth[len("Bearer "):] if isinstance(auth, str) and auth.startswith("Bearer ") else ""
+
+
+def cli_login(home, url, token, old=""):
+    """Ключ MCP Airlok — ещё и вход CLI Airlok: с ним Claude публикует папку командой npx @airlok/cli deploy без
+    npx @airlok/cli login, который на сервере без браузера не пройти. Ключ может публиковать, но не подключать
+    серверы и не класть SSH-ключи. Свой вход человека не трогаем: пишем, только если входа нет или в нём прежний
+    ключ MCP Airlok (old)."""
+    path = os.path.join(home, CLI_CONF)
+    saved = load_json(path)
+    if os.path.exists(path) and not saved:
+        return False  # файл не читается — не наш, не перезаписываем
+    current = saved.get("token", "")
+    if current and current != old:
+        return False
+    p = urllib.parse.urlsplit(url)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    save_json(path, {"url": f"{p.scheme}://{p.netloc}", "token": token})
+    return True
+
+
+def cli_logout(home, token):
+    """Убрали MCP Airlok — уходит и вход CLI с тем же ключом. Другой вход остаётся."""
+    path = os.path.join(home, CLI_CONF)
+    if token and load_json(path).get("token") == token:
+        os.remove(path)
+
+
+def sync_cli_login(home):
+    """Вход CLI для серверов, где MCP Airlok подключили раньше, чем агент научился его ставить."""
+    server = (load_json(os.path.join(home, ".claude.json")).get("mcpServers") or {}).get(AIRLOK_MCP)
+    token = bearer(server)
+    if token and str(server.get("url", "")).startswith("https://"):
+        cli_login(home, server["url"], token)
+
+
 def mcp_apply(home, change):
     """Подключает или убирает MCP-сервер в ~/.claude.json, как claude mcp add/remove. Ключ доступа — в
     заголовке, как его хранит сам Claude; в аргументы процессов он не попадает. Из .mcp.json проекта сервер
@@ -322,8 +366,11 @@ def mcp_apply(home, change):
         if not MCP_NAME.match(a.get("name", "")) or not str(a.get("url", "")).startswith("https://") or not a.get("token"):
             raise RuntimeError("для MCP-сервера нужны имя, адрес https:// и ключ")
         servers = conf.get("mcpServers") if isinstance(conf.get("mcpServers"), dict) else {}
+        old = bearer(servers.get(a["name"]))
         servers[a["name"]] = {"type": "http", "url": a["url"], "headers": {"Authorization": f"Bearer {a['token']}"}}
         save_json(path, {**conf, "mcpServers": servers})
+        if a["name"] == AIRLOK_MCP and cli_login(home, a["url"], a["token"], old):
+            return "MCP Airlok подключён, CLI Airlok вошёл с тем же ключом: Claude увидит их в новых сессиях"
         return f"MCP-сервер {a['name']} подключён: Claude увидит его в новых сессиях"
     r = change.get("remove") or {}
     name, scope = r.get("name"), r.get("scope")
@@ -338,8 +385,10 @@ def mcp_apply(home, change):
         raise RuntimeError("этот MCP-сервер записан в .mcp.json проекта: уберите его из файла в репозитории")
     if not isinstance(servers, dict) or name not in servers:
         return f"MCP-сервера {name} уже нет"
+    token = bearer(servers[name]) if scope == "user" and name == AIRLOK_MCP else ""
     del servers[name]
     save_json(path, conf if scope == "local" else {**conf, "mcpServers": servers})
+    cli_logout(home, token)
     return f"MCP-сервер {name} убран"
 
 

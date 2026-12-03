@@ -265,16 +265,25 @@ class PasteTest(unittest.TestCase):
 
 
 class EffortTest(unittest.TestCase):
-    def run_send(self, effort, current):
+    def run_send(self, effort, current, ultracode=None, ultracode_now="off"):
         sent = []
         with mock.patch.object(aichat, "alive", return_value=True), \
                 mock.patch.object(aichat, "screen", return_value="> "), \
                 mock.patch.object(aichat, "current_model", return_value="claude-opus-5-5"), \
-                mock.patch.object(aichat, "option", return_value=current), \
+                mock.patch.object(aichat, "option", side_effect=lambda name, key: ultracode_now if key == "@airlok_ultracode" else current), \
                 mock.patch.object(aichat, "settle"), mock.patch.object(aichat, "paste"), mock.patch.object(aichat.time, "sleep"), \
                 mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
-            aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет", effort)
+            aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет", effort, ultracode)
         return [a[-1] for a in sent if a[0] in ("send-keys", "set-option")]
+
+    def test_auto_in_a_new_chat_resets_saved_effort(self):
+        self.assertEqual(self.run_send("", aichat.SAVED_EFFORT), ["/effort auto", "Enter", "", "Enter"],
+                         "Claude без --effort берёт прежний выбор из настроек, а «Авто» — это рекомендованное")
+
+    def test_ultracode(self):
+        self.assertEqual(self.run_send(None, "", True), ["/effort ultracode on", "Enter", "on", "Enter"])
+        self.assertEqual(self.run_send(None, "", False, "on"), ["/effort ultracode off", "Enter", "off", "Enter"])
+        self.assertEqual(self.run_send(None, "", False), ["Enter"], "уже выключен — не трогаем")
 
     def test_changed_effort_goes_before_message(self):
         self.assertEqual(self.run_send("high", ""), ["/effort high", "Enter", "high", "Enter"])

@@ -31,6 +31,9 @@ import aiterm  # noqa: E402
 CHAT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 MODEL = re.compile(r"^claude-[a-z0-9]+(-[a-z0-9]+){1,4}$")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Усилие, с которым Claude запустился без --effort: его прежний выбор из настроек, а не рекомендованное.
+# «Рекомендованное» из вкладки (пустое усилие) поэтому всё равно отправит /effort auto перед первым сообщением.
+SAVED_EFFORT = "saved"
 HISTORY = 400
 BATCH = 100
 MAX_TEXT = 20000
@@ -316,7 +319,7 @@ def start(home, chat, project, model, mode, effort=""):
     if tmux_out("new-session", "-d", "-s", name, "-c", path, "-x", "160", "-y", "48", "bash", "-lc", f"exec {cmd}") is None:
         raise RuntimeError("Claude не запустился")
     for opt in (("@airlok_tool", "claude"), ("@airlok_project", project), ("@airlok_chat", chat), ("@airlok_model", model or ""),
-                ("@airlok_effort", effort),
+                ("@airlok_effort", effort or SAVED_EFFORT), ("@airlok_ultracode", "off"),
                 ("status", "off"), ("history-limit", "20000")):
         tmux_out("set-option", "-t", f"={name}:", *opt)
     wait_ready(name)
@@ -350,9 +353,9 @@ def type_line(name, text):
     tmux_out("send-keys", "-t", f"={name}:", "Enter")
 
 
-def send(home, chat, project, model, mode, text, effort=None):
-    """Сообщение в Claude: запустить, если не запущен, сменить модель и усилие, если их поменяли, и вставить текст.
-    effort None — вкладка его не прислала (старый дашборд, автоматизация): не трогаем."""
+def send(home, chat, project, model, mode, text, effort=None, ultracode=None):
+    """Сообщение в Claude: запустить, если не запущен, сменить модель, усилие и Ultracode, если их поменяли, и
+    вставить текст. effort и ultracode None — вкладка их не прислала (старый дашборд, автоматизация): не трогаем."""
     name = session_name(chat)
     if not alive(name):
         start(home, chat, project, model, mode, effort or "")
@@ -368,6 +371,11 @@ def send(home, chat, project, model, mode, text, effort=None):
         # Пустое — вернуть усилие, какое у Claude по умолчанию.
         type_line(name, f"/effort {effort or 'auto'}")
         tmux_out("set-option", "-t", f"={name}:", "@airlok_effort", effort)
+        settle(name)
+    # Ultracode — Claude поручает каждую большую задачу нескольким агентам; включается тем же /effort.
+    if ultracode is not None and ("on" if ultracode else "off") != option(name, "@airlok_ultracode"):
+        type_line(name, f"/effort ultracode {'on' if ultracode else 'off'}")
+        tmux_out("set-option", "-t", f"={name}:", "@airlok_ultracode", "on" if ultracode else "off")
         settle(name)
     paste(name, text)
     tmux_out("send-keys", "-t", f"={name}:", "Enter")
@@ -459,7 +467,8 @@ def handle(ws, home, chat, project, model, mode, frames):
             if msg.get("t") == "send" and isinstance(msg.get("text"), str) and msg["text"].strip():
                 chosen = msg.get("model") if isinstance(msg.get("model"), str) and MODEL.match(msg["model"]) else model
                 effort = msg.get("effort") if msg.get("effort") in EFFORTS + ("",) else None
-                send(home, chat, project, chosen, mode, msg["text"][:MAX_MESSAGE], effort)
+                ultracode = msg["ultracode"] if isinstance(msg.get("ultracode"), bool) else None
+                send(home, chat, project, chosen, mode, msg["text"][:MAX_MESSAGE], effort, ultracode)
             elif msg.get("t") == "key" and isinstance(msg.get("key"), str):
                 press(chat, msg["key"], msg["text"] if isinstance(msg.get("text"), str) else "")
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:

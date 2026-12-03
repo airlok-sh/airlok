@@ -15,6 +15,7 @@ Claude запускается с первым сообщением, а не пр
 import base64
 import glob
 import json
+import mimetypes
 import os
 import pwd
 import re
@@ -51,6 +52,10 @@ MAX_CHAT_UPLOADS = 200 << 20
 MAX_ATTACHMENTS = 10
 UPLOAD_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 ATTACHMENTS = "[Вложения: {} — открой их инструментом Read]"
+# Файлы, которые Claude упомянул в ответе (скриншот, отчёт), вкладка просит показать. Читаются от пользователя ai —
+# то же, что владелец сервера и так видит в терминале сессии.
+MAX_FETCH = 20 << 20
+FETCH_CHUNK = 384 << 10
 TICK = 0.5
 SCREEN_EVERY = 1.0
 READY_WAIT = 25
@@ -562,6 +567,30 @@ class Uploads:
         return out
 
 
+def fetch(ws, cwd, msg):
+    """Файл с сервера во вкладку кусками: {"t": "fetched", id, seq, data, last, name, mime, size}."""
+    fid, path = msg.get("id"), msg.get("path")
+    if not isinstance(fid, str) or not UPLOAD_ID.match(fid) or not isinstance(path, str) or not path or len(path) > 1000 or "\0" in path:
+        raise RuntimeError("непонятный путь к файлу")
+    full = os.path.expanduser(path)
+    full = os.path.realpath(full if os.path.isabs(full) else os.path.join(cwd, full))
+    if not os.path.isfile(full):
+        raise RuntimeError("такого файла на сервере нет — возможно, его уже удалили")
+    size = os.path.getsize(full)
+    if size > MAX_FETCH:
+        raise RuntimeError(f"файл больше {MAX_FETCH >> 20} МБ — скачайте его в терминале")
+    head = {"t": "fetched", "id": fid, "name": os.path.basename(full), "size": size,
+            "mime": mimetypes.guess_type(full)[0] or "application/octet-stream"}
+    with open(full, "rb") as f:
+        chunk, seq = f.read(FETCH_CHUNK), 0
+        while True:
+            after = f.read(FETCH_CHUNK)
+            put(ws, {**head, "seq": seq, "data": base64.b64encode(chunk).decode(), "last": not after})
+            if not after:
+                return
+            chunk, seq = after, seq + 1
+
+
 def with_attachments(text, paths):
     return f"{text}\n\n{ATTACHMENTS.format('; '.join(paths))}" if paths else text
 
@@ -576,6 +605,12 @@ def handle(ws, home, chat, project, model, mode, frames, uploads=None):
         except (ValueError, UnicodeDecodeError):
             continue
         if not isinstance(msg, dict):
+            continue
+        if msg.get("t") == "fetch":
+            try:
+                fetch(ws, aiterm.project_dir(home, project), msg)
+            except (OSError, RuntimeError) as e:
+                put(ws, {"t": "error", "fetch": str(msg.get("id"))[:64], "message": str(e)})
             continue
         if msg.get("t") == "upload" and uploads:
             try:

@@ -367,6 +367,29 @@ class UploadsTest(unittest.TestCase):
         self.assertEqual(aichat.with_attachments("глянь", [path]), f"глянь\n\n[Вложения: {path} — открой их инструментом Read]")
         self.assertEqual(aichat.with_attachments("глянь", []), "глянь")
 
+    def test_fetch_sends_file_in_pieces(self):
+        sent = []
+        ws = mock.Mock(send=lambda data: sent.append(json.loads(data)))
+        shots = os.path.join(self.home, "shots")
+        os.makedirs(shots)
+        data = os.urandom(aichat.FETCH_CHUNK + 10)
+        with open(os.path.join(shots, "скрин.png"), "wb") as f:
+            f.write(data)
+        cwd = os.path.join(self.home, "projects", "shop")
+        aichat.fetch(ws, cwd, {"id": "f1", "path": os.path.join(shots, "скрин.png")})
+        self.assertEqual([(m["seq"], m["last"]) for m in sent], [(0, False), (1, True)])
+        self.assertEqual(b"".join(base64.b64decode(m["data"]) for m in sent), data)
+        self.assertEqual((sent[0]["name"], sent[0]["mime"], sent[0]["size"]), ("скрин.png", "image/png", len(data)))
+        sent.clear()
+        open(os.path.join(cwd, "report.md"), "w").close()
+        aichat.fetch(ws, cwd, {"id": "f2", "path": "report.md"})
+        self.assertEqual((sent[0]["name"], sent[0]["last"], sent[0]["data"]), ("report.md", True, ""), "путь от папки чата, пустой файл — одним куском")
+        for bad in ({"id": "f3", "path": "/nope.png"}, {"id": "../x", "path": "a"}, {"id": "f4", "path": ""}, {"id": "f5", "path": shots}):
+            with self.assertRaises(RuntimeError, msg=bad):
+                aichat.fetch(ws, cwd, bad)
+        with mock.patch.object(aichat, "MAX_FETCH", 10), self.assertRaisesRegex(RuntimeError, "больше"):
+            aichat.fetch(ws, cwd, {"id": "f6", "path": os.path.join(shots, "скрин.png")})
+
     def test_delete_removes_attachments(self):
         os.makedirs(os.path.join(self.home, "projects", "market", "Projects", "api"))
         deep = aichat.Uploads(self.home, CHAT, "market/Projects/api")

@@ -38,6 +38,7 @@ MAX_MESSAGE = 100_000
 TICK = 0.5
 SCREEN_EVERY = 1.0
 READY_WAIT = 25
+PASTE_WAIT = 0.5
 KEYS = {**{str(i): str(i) for i in range(1, 10)}, "esc": "Escape", "enter": "Enter"}
 
 # Вопрос Claude на экране — пункты «1. Да», «2. …», у выбранного стрелка ❯.
@@ -292,13 +293,37 @@ def send(home, chat, project, model, mode, text):
     if MODEL.match(model) and model != current_model(name):
         type_line(name, f"/model {model}")
         tmux_out("set-option", "-t", f"={name}:", "@airlok_model", model)
-        time.sleep(1.0)
-    buf = f"airlok-{name}"
-    # Вставка, а не набор: многострочный текст Claude получает целиком, а не отправляет по первой строке.
-    if tmux_out("load-buffer", "-b", buf, "-", stdin=text) is None or tmux_out("paste-buffer", "-p", "-d", "-b", buf, "-t", f"={name}:") is None:
-        raise RuntimeError("сообщение не дошло до Claude")
-    time.sleep(0.4)
+        # Пока Claude выполняет команду, вставку он не принимает: ждём, пока экран успокоится.
+        settle(name)
+    paste(name, text)
     tmux_out("send-keys", "-t", f"={name}:", "Enter")
+
+
+def settle(name, wait=8.0, step=0.4):
+    last, end = None, time.monotonic() + wait
+    time.sleep(step)
+    while time.monotonic() < end:
+        shot = screen(name)
+        if shot == last:
+            return
+        last = shot
+        time.sleep(step)
+
+
+def paste(name, text, tries=2):
+    """Вставка, а не набор: многострочный текст Claude получает целиком, а не отправляет по первой строке.
+    Вставку проверяем по экрану: занятый Claude её молча теряет, и Enter тогда ушёл бы в пустое поле."""
+    buf = f"airlok-{name}"
+    for attempt in range(tries):
+        before = screen(name)
+        if tmux_out("load-buffer", "-b", buf, "-", stdin=text) is None or tmux_out("paste-buffer", "-p", "-d", "-b", buf, "-t", f"={name}:") is None:
+            raise RuntimeError("сообщение не дошло до Claude")
+        time.sleep(PASTE_WAIT)
+        if screen(name) != before:
+            return
+        if attempt + 1 < tries:
+            time.sleep(1.0)
+    raise RuntimeError("Claude не принял сообщение: отправьте ещё раз или откройте чат в терминале")
 
 
 def press(chat, key):

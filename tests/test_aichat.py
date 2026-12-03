@@ -161,5 +161,30 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(sent[-1][-1], "Escape")
 
 
+class PasteTest(unittest.TestCase):
+    def run_send(self, screens):
+        sent, shots = [], iter(screens)
+        with mock.patch.object(aichat, "alive", return_value=True), \
+                mock.patch.object(aichat, "screen", side_effect=lambda name: next(shots)), \
+                mock.patch.object(aichat, "current_model", return_value="claude-opus-5-5"), \
+                mock.patch.object(aichat, "PASTE_WAIT", 0), mock.patch.object(aichat.time, "sleep"), \
+                mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
+            aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет\nвторая строка")
+        return sent
+
+    def test_enter_after_text_appears(self):
+        sent = self.run_send(["> ", "> ", "> привет"])
+        self.assertEqual([a[0] for a in sent], ["load-buffer", "paste-buffer", "send-keys"])
+        self.assertEqual(sent[-1][-1], "Enter")
+
+    def test_lost_paste_is_retried(self):
+        sent = self.run_send(["> ", "> ", "> ", "> ", "> привет"])
+        self.assertEqual([a[0] for a in sent], ["load-buffer", "paste-buffer", "load-buffer", "paste-buffer", "send-keys"])
+
+    def test_no_enter_into_empty_input(self):
+        with self.assertRaises(RuntimeError):
+            self.run_send(["> "] * 10)
+
+
 if __name__ == "__main__":
     unittest.main()

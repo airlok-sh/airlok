@@ -263,7 +263,7 @@ def start(home, chat, project, model, mode, effort=""):
     path = aiterm.project_dir(home, project)
     if not os.access(os.path.join(home, ".local", "bin", "claude"), os.X_OK):
         raise RuntimeError("Claude Code на сервере не установлен")
-    aiagent.skip_onboarding(home)
+    aiagent.skip_onboarding(home, path)
     if len(aiagent.sessions(home)) >= aiagent.MAX_SESSIONS:
         raise RuntimeError("на сервере слишком много сессий: закройте ненужные")
     resume = "--resume" if transcript_path(home, chat) else "--session-id"

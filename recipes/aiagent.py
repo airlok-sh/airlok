@@ -545,14 +545,23 @@ def save_json(path, data):
 SEEN_SCREENS = {"hasCompletedOnboarding": True, "fullscreenUpsellSeenCount": 3}
 
 
-def skip_onboarding(home):
-    """Отмечает экраны SEEN_SCREENS пройденными. Файл пишется, только если отметок ещё нет и сам файл читается:
-    его же пишет работающий Claude, а нечитаемый перезаписывать нельзя."""
+def skip_onboarding(home, folder=""):
+    """Отмечает экраны SEEN_SCREENS пройденными, а с folder — ещё и доверие к этой папке: в каждой новой папке
+    интерактивный Claude спрашивает «Do you trust the files in this folder?», и чат упирался в этот вопрос. Папка —
+    проект человека в ~/projects, который он сам открыл в дашборде. Файл пишется, только если отметок ещё нет и сам
+    файл читается: его же пишет работающий Claude, а нечитаемый перезаписывать нельзя."""
     path = os.path.join(home, ".claude.json")
     conf = load_json(path)
     if os.path.exists(path) and not conf:
         return
     todo = {k: v for k, v in SEEN_SCREENS.items() if not seen(conf.get(k), v)}
+    projects = conf.get("projects") if isinstance(conf.get("projects"), dict) else {}
+    # Claude ищет папку по пути, каким его видит процесс, — без ссылок; на всякий случай отмечаем оба пути.
+    for key in {folder, os.path.realpath(folder)} if folder else ():
+        entry = projects.get(key) if isinstance(projects.get(key), dict) else {}
+        if entry.get("hasTrustDialogAccepted") is not True:
+            projects[key] = {**entry, "hasTrustDialogAccepted": True}
+            todo["projects"] = projects
     if todo:
         save_json(path, {**conf, **todo})
 

@@ -157,6 +157,21 @@ class OnboardingTest(unittest.TestCase):
             aichat.aiagent.skip_onboarding(home)
             self.assertEqual(os.stat(path).st_mtime_ns, mtime, "счётчик больше нужного — не уменьшаем")
 
+    def test_trusts_chat_folder_once(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = os.path.join(home, ".claude.json")
+            folder = os.path.realpath(os.path.join(home, "projects", "test"))
+            os.makedirs(folder)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"hasCompletedOnboarding": True, "fullscreenUpsellSeenCount": 3, "projects": {folder: {"allowedTools": ["Bash(ls)"]}}}, f)
+            aichat.aiagent.skip_onboarding(home, folder)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["projects"], {folder: {"allowedTools": ["Bash(ls)"], "hasTrustDialogAccepted": True}},
+                                 "в новой папке Claude не спросит «доверяете ли вы этой папке» и не задержит сообщение")
+            mtime = os.stat(path).st_mtime_ns
+            aichat.aiagent.skip_onboarding(home, folder)
+            self.assertEqual(os.stat(path).st_mtime_ns, mtime, "доверие уже отмечено — файл не трогаем")
+
     def test_unreadable_file_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as home:
             path = os.path.join(home, ".claude.json")

@@ -99,6 +99,8 @@ class ParseTest(unittest.TestCase):
     def test_ai_session_is_checked(self):
         start = {"id": CID, "kind": "ai_session", "ai_session": {"action": "start", "project": "market/api", "tool": "claude"}}
         self.assertEqual(parse(start), ["ok", CID, "ai_session", "start", "", "market/api", "claude", ""])
+        deep = {"id": CID, "kind": "ai_session", "ai_session": {"action": "start", "project": "ponches/Projects/API-Microservices/admin-panel", "tool": "claude"}}
+        self.assertEqual(parse(deep)[5], "ponches/Projects/API-Microservices/admin-panel", "репозиторий в папке-группе проекта")
         attach = {"id": CID, "kind": "ai_session", "ai_session": {"action": "attach", "session": "shop-2"}}
         self.assertEqual(parse(attach), ["ok", CID, "ai_session", "attach", "shop-2", "", "", ""])
         chat = {"id": CID, "kind": "ai_session", "ai_session": {"action": "chat", "chat": CHAT, "project": "shop", "model": "claude-opus-5-5"}}
@@ -119,7 +121,8 @@ class ParseTest(unittest.TestCase):
                     {"action": "auto-log", "session": "daily", "run": "now"}, {"action": "auto-log", "session": "daily"}):
             self.assertEqual(parse({"id": CID, "kind": "ai_session", "ai_session": bad})[0], "bad", bad)
         for bad in ({"action": "rm"}, {"action": "start", "tool": "vim"}, {"action": "start", "tool": "claude", "project": "../etc"},
-                    {"action": "start", "tool": "claude", "project": "a/b/c"}, {"action": "stop", "session": "x; reboot"},
+                    {"action": "start", "tool": "claude", "project": "a/b/c/d/e"}, {"action": "stop", "session": "x; reboot"},
+                    {"action": "start", "tool": "claude", "project": "ponches/../etc"},
                     {"action": "attach"}, {"action": "start", "tool": "claude", "project": 5}, None,
                     {"action": "chat", "chat": CHAT}, {"action": "chat", "chat": CHAT, "model": "opus; reboot"},
                     {"action": "chat", "chat": "../x", "model": "claude-opus-5-5"}, {"action": "chat-delete", "session": "shop"},

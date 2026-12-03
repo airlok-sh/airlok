@@ -146,7 +146,7 @@ class SessionsTest(unittest.TestCase):
             self.assertEqual(aiterm.start(self.home, "market/api", "shell"), "api")
             self.assertEqual(aiterm.start(self.home, "", "shell"), "projects")
             for project, tool, why in (("../etc", "shell", "папка"), ("shop", "codex", "не установлен"), ("nope", "shell", "нет папки"),
-                                       ("shop", "vim", "инструмент"), ("a/b/c", "shell", "папка")):
+                                       ("shop", "vim", "инструмент"), ("a/b/c/d/e", "shell", "папка")):
                 with self.assertRaisesRegex(RuntimeError, why):
                     aiterm.start(self.home, project, tool)
 

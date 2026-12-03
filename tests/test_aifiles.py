@@ -32,6 +32,15 @@ class FilesTest(unittest.TestCase):
     def test_places_are_project_and_its_repos(self):
         self.assertEqual(sorted(self.where), ["", "api", "web"])
 
+    def test_repo_in_group_folder(self):
+        os.makedirs(os.path.join(self.root, "Projects", "API", "admin", ".git"))
+        where = aifiles.places(self.root, "market")
+        self.assertIn("Projects/API/admin", where)
+        self.assertEqual(aifiles.resolve(self.home, where, "Projects/API/admin/CLAUDE.md"), os.path.join(self.root, "Projects", "API", "admin", "CLAUDE.md"))
+        self.assertEqual(aifiles.split_id("Projects/API/admin/:memory/MEMORY.md", where), ("Projects/API/admin", ":memory/MEMORY.md"))
+        with self.assertRaises(RuntimeError):
+            aifiles.resolve(self.home, where, "Projects/API/CLAUDE.md")
+
     def test_listing_shows_only_claude_files(self):
         put(os.path.join(self.root, "CLAUDE.md"), "общие")
         put(os.path.join(self.root, "README.md"))

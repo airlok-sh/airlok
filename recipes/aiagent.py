@@ -66,8 +66,11 @@ RULES_END = "<!-- airlok:конец -->"
 PROJECT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 MAX_PROJECTS = 50
-# Репозиториев внутри одного проекта из нескольких: микросервисы, фронт и бэкенд.
-MAX_REPOS = 20
+# Репозиториев внутри одного проекта из нескольких: микросервисы, фронт и бэкенд. Ищем их не только прямо в папке
+# проекта, но и в папках-группах внутри неё (Projects/API-Microservices/…) — до REPO_DEPTH уровней.
+MAX_REPOS = 60
+REPO_DEPTH = 3
+NOT_PROJECT_DIRS = {"node_modules", "vendor", "venv", "__pycache__", "dist", "build"}
 MAX_MCP = 50
 MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # Пакет MCP-сервера в аргументах stdio-команды — его показываем; остальные аргументы могут быть ключами и строками
@@ -156,6 +159,25 @@ def repo_info(home, path):
     return {k: v for k, v in info.items() if v != ""}
 
 
+def inner_repos(path):
+    """Репозитории внутри проекта без своего git: пути от папки проекта, в репозиторий не заходим."""
+    out = []
+
+    def walk(rel, depth):
+        for name in subdirs(os.path.join(path, rel) if rel else path):
+            sub = f"{rel}/{name}" if rel else name
+            full = os.path.join(path, sub)
+            if len(out) >= MAX_REPOS or name in NOT_PROJECT_DIRS or os.path.islink(full) or not all(PROJECT_NAME.match(p) for p in sub.split("/")):
+                continue
+            if is_repo(full):
+                out.append(sub)
+            elif depth > 1:
+                walk(sub, depth - 1)
+
+    walk("", REPO_DEPTH)
+    return out
+
+
 def projects(home):
     """Проекты — папки в ~/projects: имя и, если это git, ветка, репозиторий, последний коммит и есть ли
     несохранённые правки. Папка без своего git с репозиториями внутри — проект из нескольких: о каждом из них
@@ -168,9 +190,9 @@ def projects(home):
         if is_repo(path):
             item.update(repo_info(home, path))
         else:
-            inner = [n for n in subdirs(path) if is_repo(os.path.join(path, n))][:MAX_REPOS]
+            inner = inner_repos(path)
             if inner:
-                item["repos"] = [{"name": n[:64], **repo_info(home, os.path.join(path, n))} for n in inner]
+                item["repos"] = [{"name": n, **repo_info(home, os.path.join(path, n))} for n in inner]
         out.append(item)
     return out
 
@@ -305,7 +327,7 @@ def mcp_servers(home):
     root = os.path.join(home, WORKDIR)
     for name in subdirs(root)[:MAX_PROJECTS]:
         path = os.path.join(root, name)
-        inner = [os.path.join(name, n) for n in subdirs(path) if is_repo(os.path.join(path, n))][:MAX_REPOS] if not is_repo(path) else []
+        inner = [f"{name}/{n}" for n in inner_repos(path)] if not is_repo(path) else []
         for rel in [name, *inner]:
             add(load_json(os.path.join(root, rel, ".mcp.json")).get("mcpServers"), "project", f"~/{WORKDIR}/{rel}")
     return out[:MAX_MCP]

@@ -455,6 +455,17 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(got[0]["repos"][0]["branch"], "main")
         with self.assertRaisesRegex(RuntimeError, "уже есть"):
             aiagent.create_project(self.home, "api", into="shop")
+
+    def test_repos_in_group_folders(self):
+        root = os.path.join(self.root, "ponches")
+        for rel in ("ponches-dashboard", "Projects/API-Microservices/admin-panel", "Projects/API-Microservices/go-api-queue-service",
+                    "Neyropoisk/neyropoisk-search", "Projects/go-main-api", "Projects/go-main-api/inner", "a/b/c/too-deep",
+                    "web/node_modules/pkg", "Projects/Новая папка/repo"):
+            os.makedirs(os.path.join(root, rel, ".git"))
+        self.assertEqual(aiagent.inner_repos(root), [
+            "Neyropoisk/neyropoisk-search", "Projects/API-Microservices/admin-panel", "Projects/API-Microservices/go-api-queue-service",
+            "Projects/go-main-api", "ponches-dashboard"],
+            "в репозиторий не заходим, глубже трёх уровней и в node_modules не ищем, имена — как у папок проектов")
         aiagent.create_project(self.home, "solo")
         with self.assertRaisesRegex(RuntimeError, "сам — git-репозиторий"):
             aiagent.create_project(self.home, "api", into="solo")

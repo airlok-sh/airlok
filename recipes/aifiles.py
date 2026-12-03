@@ -54,10 +54,8 @@ def places(root, project):
     """Где лежат файлы Claude: сам проект и, если проект из нескольких репозиториев, каждый из них."""
     out = {"": root}
     if project and not aiagent.is_repo(root):
-        for name in aiagent.subdirs(root)[:aiagent.MAX_REPOS]:
-            path = os.path.join(root, name)
-            if aiagent.is_repo(path) and not os.path.islink(path):
-                out[name] = path
+        for rel in aiagent.inner_repos(root):
+            out[rel] = os.path.join(root, *rel.split("/"))
     return out
 
 
@@ -66,11 +64,10 @@ def memory_dir(home, place_path):
 
 
 def split_id(file_id, where):
-    """«api/CLAUDE.md» → репозиторий api и путь в нём; путь без репозитория — в самом проекте."""
-    head, _, rest = file_id.partition("/")
-    if head in where and head and rest:
-        return head, rest
-    return "", file_id
+    """«api/CLAUDE.md» → репозиторий api и путь в нём; путь без репозитория — в самом проекте. Репозиторий может
+    лежать глубже («Projects/api/CLAUDE.md») — берём самый длинный подходящий."""
+    place = max((p for p in where if p and file_id.startswith(p + "/")), key=len, default="")
+    return (place, file_id[len(place) + 1:]) if place else ("", file_id)
 
 
 def no_links(base, path):

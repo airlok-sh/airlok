@@ -56,7 +56,8 @@ def project_dir(home, project):
     """Папка сессии: ~/projects или проект в нём (в том числе репозиторий проекта из нескольких)."""
     root = os.path.join(home, aiagent.WORKDIR)
     parts = project.split("/") if project else []
-    if len(parts) > 2 or not all(aiagent.PROJECT_NAME.match(p) for p in parts):
+    # Проект и путь до репозитория в нём: репозитории бывают и в папках-группах (Projects/API-Microservices/…).
+    if len(parts) > 1 + aiagent.REPO_DEPTH or not all(aiagent.PROJECT_NAME.match(p) for p in parts):
         raise RuntimeError("папка сессии — проект в ~/projects или репозиторий в нём")
     path = os.path.join(root, *parts)
     if not os.path.isdir(path) or not os.path.realpath(path).startswith(os.path.realpath(root)):

@@ -12,6 +12,7 @@ Claude запускается с первым сообщением, а не пр
 чате. Всё, что
 касается файлов пользователя ai, делается от его имени: root только читает настройки агента и подключается."""
 
+import base64
 import glob
 import json
 import os
@@ -22,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,6 +43,14 @@ MAX_RESULT = 2000
 MAX_DETAIL = 300
 MAX_MESSAGE = 100_000
 MAX_ANSWER = 2000
+# Вложения из вкладки: в папке проекта, чтобы Claude читал их без лишних вопросов о доступе, и в скрытой папке со
+# своим .gitignore, чтобы они не попали в коммиты.
+UPLOADS = ".airlok-uploads"
+MAX_UPLOAD = 20 << 20
+MAX_CHAT_UPLOADS = 200 << 20
+MAX_ATTACHMENTS = 10
+UPLOAD_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+ATTACHMENTS = "[Вложения: {} — открой их инструментом Read]"
 TICK = 0.5
 SCREEN_EVERY = 1.0
 READY_WAIT = 25
@@ -452,7 +462,111 @@ def state_of(chat):
     return {**screen_state(shot), "model": current_model(name)}
 
 
-def handle(ws, home, chat, project, model, mode, frames):
+def safe_name(name):
+    """Имя вложения для файла на сервере: без папок, управляющих знаков и «;» — им разделены пути в сообщении."""
+    base = re.sub(r"[^\w .()\-]", "_", str(name).replace("\\", "/").rsplit("/", 1)[-1]).strip(" .")
+    return base[:100] or "file"
+
+
+class Uploads:
+    """Вложения, которые вкладка присылает кусками по WebSocket: файл собирается во временном и появляется под
+    своим именем, только когда пришёл целиком."""
+
+    def __init__(self, home, chat, project):
+        self.home, self.chat, self.project = home, chat, project
+        self.parts = {}
+
+    def folder(self):
+        base = os.path.join(aiterm.project_dir(self.home, self.project), UPLOADS)
+        path = os.path.join(base, self.chat)
+        if os.path.islink(base) or os.path.islink(path):
+            raise RuntimeError("папка вложений — ссылка: файлы туда не кладём")
+        os.makedirs(path, exist_ok=True)
+        ignore = os.path.join(base, ".gitignore")
+        if not os.path.exists(ignore):
+            with open(ignore, "w", encoding="utf-8") as f:
+                f.write("# Вложения из чатов Airlok — не для git\n*\n")
+        return path
+
+    def chunk(self, msg):
+        """Кусок файла; на последнем — {"t": "uploaded", …}, до него — None."""
+        uid, seq, data = msg.get("id"), msg.get("seq"), msg.get("data")
+        if not isinstance(uid, str) or not UPLOAD_ID.match(uid) or not isinstance(seq, int) or not isinstance(data, str):
+            raise RuntimeError("непонятный кусок файла")
+        if seq == 0:
+            self.abort(uid)
+            size = msg.get("size")
+            if not isinstance(size, int) or size < 0 or size > MAX_UPLOAD:
+                raise RuntimeError(f"файл больше {MAX_UPLOAD >> 20} МБ")
+            folder = self.folder()
+            used = sum(e.stat().st_size for e in os.scandir(folder) if e.is_file(follow_symlinks=False))
+            if used + size > MAX_CHAT_UPLOADS:
+                raise RuntimeError(f"во вложениях этого чата больше {MAX_CHAT_UPLOADS >> 20} МБ: удалите чат или начните новый")
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".part-")
+            self.parts[uid] = {"f": os.fdopen(fd, "wb"), "tmp": tmp, "size": size, "got": 0, "seq": 0, "folder": folder,
+                               "name": safe_name(msg.get("name") or "file")}
+        else:
+            part = self.parts.get(uid)
+            if not part or seq != part["seq"] + 1:
+                self.abort(uid)
+                raise RuntimeError("куски файла пришли не по порядку: прикрепите его ещё раз")
+            part["seq"] = seq
+        part = self.parts[uid]
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError as e:
+            self.abort(uid)
+            raise RuntimeError("файл пришёл испорченным: прикрепите его ещё раз") from e
+        part["got"] += len(raw)
+        if part["got"] > part["size"]:
+            self.abort(uid)
+            raise RuntimeError("файл больше, чем заявлено")
+        part["f"].write(raw)
+        if not msg.get("last"):
+            return None
+        part["f"].close()
+        if part["got"] != part["size"]:
+            self.abort(uid)
+            raise RuntimeError("файл пришёл не целиком: прикрепите его ещё раз")
+        stem, ext = os.path.splitext(part["name"])
+        final, n = os.path.join(part["folder"], part["name"]), 2
+        while os.path.exists(final):
+            final, n = os.path.join(part["folder"], f"{stem}-{n}{ext}"), n + 1
+        os.replace(part["tmp"], final)
+        os.chmod(final, 0o644)
+        del self.parts[uid]
+        return {"t": "uploaded", "id": uid, "path": final, "name": os.path.basename(final)}
+
+    def abort(self, uid):
+        part = self.parts.pop(uid, None)
+        if part:
+            part["f"].close()
+            if os.path.exists(part["tmp"]):
+                os.remove(part["tmp"])
+
+    def close(self):
+        for uid in list(self.parts):
+            self.abort(uid)
+
+    def attached(self, paths):
+        """Пути вложений из сообщения — только файлы из папки вложений этого чата."""
+        if not isinstance(paths, list) or len(paths) > MAX_ATTACHMENTS:
+            raise RuntimeError(f"к сообщению — не больше {MAX_ATTACHMENTS} файлов")
+        folder = os.path.realpath(self.folder())
+        out = []
+        for p in paths:
+            real = os.path.realpath(p) if isinstance(p, str) else ""
+            if os.path.dirname(real) != folder or not os.path.isfile(real):
+                raise RuntimeError("вложение не найдено на сервере: прикрепите его ещё раз")
+            out.append(real)
+        return out
+
+
+def with_attachments(text, paths):
+    return f"{text}\n\n{ATTACHMENTS.format('; '.join(paths))}" if paths else text
+
+
+def handle(ws, home, chat, project, model, mode, frames, uploads=None):
     """Сообщения из вкладки. False — вкладка закрылась."""
     for opcode, data in frames:
         if opcode == 8:
@@ -463,12 +577,21 @@ def handle(ws, home, chat, project, model, mode, frames):
             continue
         if not isinstance(msg, dict):
             continue
+        if msg.get("t") == "upload" and uploads:
+            try:
+                done = uploads.chunk(msg)
+                if done:
+                    put(ws, done)
+            except (OSError, RuntimeError) as e:
+                put(ws, {"t": "error", "upload": str(msg.get("id"))[:64], "message": str(e)})
+            continue
         try:
             if msg.get("t") == "send" and isinstance(msg.get("text"), str) and msg["text"].strip():
                 chosen = msg.get("model") if isinstance(msg.get("model"), str) and MODEL.match(msg["model"]) else model
                 effort = msg.get("effort") if msg.get("effort") in EFFORTS + ("",) else None
                 ultracode = msg["ultracode"] if isinstance(msg.get("ultracode"), bool) else None
-                send(home, chat, project, chosen, mode, msg["text"][:MAX_MESSAGE], effort, ultracode)
+                files = uploads.attached(msg["files"]) if uploads and msg.get("files") else []
+                send(home, chat, project, chosen, mode, with_attachments(msg["text"][:MAX_MESSAGE], files), effort, ultracode)
             elif msg.get("t") == "key" and isinstance(msg.get("key"), str):
                 press(chat, msg["key"], msg["text"] if isinstance(msg.get("text"), str) else "")
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
@@ -490,28 +613,33 @@ def pump(ws, home, chat, project, model, mode, deadline):
     log = Transcript(home, chat, cwd)
     put_items(ws, log.read()[-HISTORY:], reset=True)
     last_state, next_screen, last_sent = None, 0.0, time.monotonic()
-    if not handle(ws, home, chat, project, model, mode, ws.frames()):
-        return
-    while time.monotonic() < deadline:
-        ready = select.select([ws], [], [], 0 if ws.tls_pending() else TICK)[0]
-        if ready or ws.tls_pending():
-            frames = ws.read()
-            if frames is None or not handle(ws, home, chat, project, model, mode, frames):
-                return
-        new = log.read()
-        if new:
-            put_items(ws, new)
-            last_sent = time.monotonic()
-        now = time.monotonic()
-        if now >= next_screen:
-            state = state_of(chat)
-            if state != last_state:
-                put(ws, {"t": "state", **state})
-                last_state, last_sent = state, now
-            next_screen = now + SCREEN_EVERY
-        if time.monotonic() - last_sent >= aiterm.KEEPALIVE:
-            ws.send(b"")
-            last_sent = time.monotonic()
+    uploads = Uploads(home, chat, project)
+    try:
+        if not handle(ws, home, chat, project, model, mode, ws.frames(), uploads):
+            return
+        while time.monotonic() < deadline:
+            ready = select.select([ws], [], [], 0 if ws.tls_pending() else TICK)[0]
+            if ready or ws.tls_pending():
+                frames = ws.read()
+                if frames is None or not handle(ws, home, chat, project, model, mode, frames, uploads):
+                    return
+            new = log.read()
+            if new:
+                put_items(ws, new)
+                last_sent = time.monotonic()
+            now = time.monotonic()
+            if now >= next_screen:
+                state = state_of(chat)
+                if state != last_state:
+                    put(ws, {"t": "state", **state})
+                    last_state, last_sent = state, now
+                next_screen = now + SCREEN_EVERY
+            if time.monotonic() - last_sent >= aiterm.KEEPALIVE:
+                ws.send(b"")
+                last_sent = time.monotonic()
+    finally:
+        # Вкладку закрыли посреди загрузки — недокачанные куски не оставляем.
+        uploads.close()
 
 
 def become_ai(home):
@@ -562,6 +690,11 @@ def delete(home, chat):
     for path in glob.glob(os.path.join(home, ".claude", "projects", "*", chat)):
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
+    # Вложения чата — в папке проекта, в котором он был: проект бывает и в глубине ~/projects.
+    for depth in range(aiagent.REPO_DEPTH + 2):
+        for path in glob.glob(os.path.join(home, aiagent.WORKDIR, *["*"] * depth, UPLOADS, chat)):
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
     return name
 
 

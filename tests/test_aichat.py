@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -310,6 +311,71 @@ class EffortTest(unittest.TestCase):
     def test_effort_line_in_transcript(self):
         cmd = "<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args>high</command-args>"
         self.assertEqual(aichat.items_of(entry("user", cmd))[0]["k"], "effort")
+
+
+
+class UploadsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        os.makedirs(os.path.join(self.home, "projects", "shop"))
+        self.up = aichat.Uploads(self.home, CHAT, "shop")
+
+    def send(self, uid, data, name="скрин 1.png", size=None, step=4):
+        out = None
+        for i in range(0, max(len(data), 1), step):
+            piece = data[i:i + step]
+            out = self.up.chunk({"t": "upload", "id": uid, "seq": i // step, "name": name, "size": len(data) if size is None else size,
+                                 "data": base64.b64encode(piece).decode(), "last": i + step >= len(data)})
+        return out
+
+    def test_file_is_assembled_and_ignored_by_git(self):
+        got = self.send("a1", b"\x89PNG...data")
+        folder = os.path.join(self.home, "projects", "shop", ".airlok-uploads")
+        self.assertEqual(got, {"t": "uploaded", "id": "a1", "path": os.path.join(folder, CHAT, "скрин 1.png"), "name": "скрин 1.png"})
+        with open(got["path"], "rb") as f:
+            self.assertEqual(f.read(), b"\x89PNG...data")
+        with open(os.path.join(folder, ".gitignore"), encoding="utf-8") as f:
+            self.assertIn("*", f.read().split())
+        self.assertEqual(self.send("a2", b"x")["name"], "скрин 1-2.png", "одинаковое имя не затирает прежний файл")
+        self.assertEqual([n for n in os.listdir(os.path.join(folder, CHAT)) if n.startswith(".part-")], [], "временных кусков не осталось")
+
+    def test_names_and_limits(self):
+        self.assertEqual(aichat.safe_name("../../etc/passwd"), "passwd")
+        self.assertEqual(aichat.safe_name("C:\\Users\\a;b.txt"), "a_b.txt", "«;» разделяет пути в сообщении")
+        self.assertEqual(aichat.safe_name(".."), "file")
+        with self.assertRaisesRegex(RuntimeError, "больше"):
+            self.send("big", b"x", size=aichat.MAX_UPLOAD + 1)
+        with self.assertRaisesRegex(RuntimeError, "больше, чем заявлено"):
+            self.send("liar", b"0123456789", size=3)
+        with self.assertRaisesRegex(RuntimeError, "не по порядку"):
+            self.up.chunk({"t": "upload", "id": "x", "seq": 3, "data": ""})
+        with mock.patch.object(aichat, "MAX_CHAT_UPLOADS", 10):
+            self.send("ok", b"12345678")
+            with self.assertRaisesRegex(RuntimeError, "вложениях этого чата"):
+                self.send("over", b"12345")
+
+    def test_only_this_chats_files_go_into_message(self):
+        path = self.send("a1", b"data")["path"]
+        self.assertEqual(self.up.attached([path]), [os.path.realpath(path)])
+        outside = os.path.join(self.home, "secret.txt")
+        open(outside, "w").close()
+        for bad in ([outside], [path + "x"], "path", [path] * 11):
+            with self.assertRaises(RuntimeError, msg=bad):
+                self.up.attached(bad)
+        self.assertEqual(aichat.with_attachments("глянь", [path]), f"глянь\n\n[Вложения: {path} — открой их инструментом Read]")
+        self.assertEqual(aichat.with_attachments("глянь", []), "глянь")
+
+    def test_delete_removes_attachments(self):
+        os.makedirs(os.path.join(self.home, "projects", "market", "Projects", "api"))
+        deep = aichat.Uploads(self.home, CHAT, "market/Projects/api")
+        deep.chunk({"t": "upload", "id": "d", "seq": 0, "name": "a.txt", "size": 1, "data": base64.b64encode(b"x").decode(), "last": True})
+        self.send("a1", b"data")
+        with mock.patch.object(aichat, "become_ai"), mock.patch.object(aichat, "alive", return_value=False):
+            aichat.delete(self.home, CHAT)
+        for project in ("shop", "market/Projects/api"):
+            self.assertFalse(os.path.exists(os.path.join(self.home, "projects", project, ".airlok-uploads", CHAT)), project)
 
 
 if __name__ == "__main__":

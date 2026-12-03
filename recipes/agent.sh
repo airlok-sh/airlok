@@ -283,12 +283,13 @@ if kind == "ai_login":
     emit("ok", cid, "ai_login", "code", code)
 # Сессии из дашборда (aiterm.py): начать, закрыть или открыть в браузере — тогда агент сам подключится к дашборду.
 # Чаты (aichat.py): открыть чат — тоже с подключением к дашборду — или стереть его. Автоматизации (aiauto.py):
-# запустить, остановить, включить, выключить, удалить или показать вывод запуска.
+# запустить, остановить, включить, выключить, удалить или показать вывод запуска. Файлы Claude у проекта
+# (aifiles.py): открыть их во вкладке — агент подключается к дашборду.
 AUTO_ACTIONS = ("auto-run", "auto-stop", "auto-enable", "auto-disable", "auto-delete", "auto-log")
 if kind == "ai_session":
     s = cmd.get("ai_session")
-    if not isinstance(s, dict) or s.get("action") not in ("start", "stop", "attach", "chat", "chat-delete", *AUTO_ACTIONS):
-        emit("bad", cid, "в команде сессии нет действия: start, stop, attach, chat, chat-delete или auto-*")
+    if not isinstance(s, dict) or s.get("action") not in ("start", "stop", "attach", "chat", "chat-delete", "files", *AUTO_ACTIONS):
+        emit("bad", cid, "в команде сессии нет действия: start, stop, attach, chat, chat-delete, files или auto-*")
     action, name, project, tool, model = s["action"], s.get("session") or "", s.get("project") or "", s.get("tool") or "", s.get("model") or ""
     if action in AUTO_ACTIONS:
         run = s.get("run") or ""
@@ -297,6 +298,11 @@ if kind == "ai_session":
         if action == "auto-log" and (not isinstance(run, str) or not AUTOMATION_RUN.match(run)):
             emit("bad", cid, "нет такого запуска")
         emit("ok", cid, "ai_session", action, name, "", "", "", run if action == "auto-log" else "")
+    if action == "files":
+        project = s.get("project") or ""
+        if not isinstance(project, str) or project and not PROJECT.match(project):
+            emit("bad", cid, "настройки Claude — у проекта в ~/projects")
+        emit("ok", cid, "ai_session", "files", "", project, "", "")
     if action in ("chat", "chat-delete"):
         name = s.get("chat") or ""
     if not all(isinstance(x, str) for x in (name, project, tool, model)) or len(project) > 130 or (project and not all(PROJECT.match(p) for p in project.split("/")[:2]) or project.count("/") > 1):
@@ -1087,9 +1093,10 @@ run_ai_login() {
 	[[ $code == 2?? ]] || echo "итог входа в Claude не принят (код ${code})"
 }
 
-# run_ai_session ID ДЕЙСТВИЕ [ИМЯ] [ПАПКА] [ИНСТРУМЕНТ] [МОДЕЛЬ] [ЗАПУСК] — сессия, чат или автоматизация из
-# дашборда (aiterm.py, aichat.py, aiauto.py; у чата ИМЯ — его id, у автоматизации — её папка). attach, chat и
-# auto-log запускают в фоне проброс: агент сам подключается к дашборду, а очередь команд не ждёт, пока вкладка открыта.
+# run_ai_session ID ДЕЙСТВИЕ [ИМЯ] [ПАПКА] [ИНСТРУМЕНТ] [МОДЕЛЬ] [ЗАПУСК] — сессия, чат, автоматизация или файлы
+# Claude у проекта из дашборда (aiterm.py, aichat.py, aiauto.py, aifiles.py; у чата ИМЯ — его id, у автоматизации —
+# её папка). attach, chat, auto-log и files запускают в фоне проброс: агент сам подключается к дашборду, а очередь
+# команд не ждёт, пока вкладка открыта.
 run_ai_session() {
 	local id=$1 action=$2 out=$RUN_DIR/ai-session.out code
 	echo "команда ${id}: сессия ИИ-агента (${action} ${3:-${4:-}})"
@@ -1100,6 +1107,11 @@ run_ai_session() {
 	fi
 	if [[ $action == chat ]]; then
 		setsid python3 "$RECIPES_DIR/aichat.py" relay "$id" "$3" "$4" "$6" </dev/null >/dev/null 2>&1 &
+		disown
+		return
+	fi
+	if [[ $action == files ]]; then
+		setsid python3 "$RECIPES_DIR/aifiles.py" relay "$id" "$4" </dev/null >/dev/null 2>&1 &
 		disown
 		return
 	fi

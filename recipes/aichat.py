@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Чаты с Claude из дашборда: настоящий Claude Code в tmux пользователя ai, а дашборд показывает его переписку
+как чат.
+
+  aichat.py relay ID ЧАТ ПАПКА МОДЕЛЬ — открыть чат во вкладке: агент сам подключается к дашборду по WebSocket,
+                                       шлёт переписку из журнала сессии Claude и что Claude спрашивает на экране,
+                                       а сообщения из вкладки вставляет в Claude
+  aichat.py delete ЧАТ               — закрыть Claude этого чата и стереть его переписку
+
+Claude запускается с первым сообщением, а не при открытии: старый чат можно перечитать, не занимая память
+сервера. Модель меняется командой /model прямо перед сообщением и только если её поменяли в чате. Всё, что
+касается файлов пользователя ai, делается от его имени: root только читает настройки агента и подключается."""
+
+import glob
+import json
+import os
+import pwd
+import re
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aiagent  # noqa: E402
+import aiterm  # noqa: E402
+
+CHAT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+MODEL = re.compile(r"^claude-[a-z0-9]+(-[a-z0-9]+){1,4}$")
+HISTORY = 400
+BATCH = 100
+MAX_TEXT = 20000
+MAX_RESULT = 2000
+MAX_DETAIL = 300
+MAX_MESSAGE = 100_000
+TICK = 0.5
+SCREEN_EVERY = 1.0
+READY_WAIT = 25
+KEYS = {**{str(i): str(i) for i in range(1, 10)}, "esc": "Escape"}
+
+# Вопрос Claude на экране — пункты «1. Да», «2. …», у выбранного стрелка ❯.
+OPTION = re.compile(r"^(❯|›|>)?\s*(\d)\.\s+(\S.*?)\s*$")
+RULE = re.compile(r"^[─━═╌┄-]{3,}$")
+FRAME = "│┃╭╮╰╯ \t"
+BUSY = re.compile(r"esc to interrupt", re.I)
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+COMMAND = re.compile(r"<command-name>\s*(/\S+)\s*</command-name>")
+COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+STDOUT = re.compile(r"<local-command-(?:stdout|stderr)>(.*?)</local-command-(?:stdout|stderr)>", re.S)
+INTERRUPTED = "[Request interrupted by user"
+# Что показать у вызова инструмента: первое из этих полей.
+DETAIL_FIELDS = ("file_path", "notebook_path", "path", "command", "pattern", "url", "query", "description", "prompt", "skill")
+
+
+def session_name(chat):
+    return "chat-" + chat.replace("-", "")[:8]
+
+
+def transcript_path(home, chat):
+    """Журнал сессии Claude: ~/.claude/projects/<папка>/<id>.jsonl. Папку Claude называет по рабочей, её не угадываем."""
+    found = glob.glob(os.path.join(home, ".claude", "projects", "*", f"{chat}.jsonl"))
+    return found[0] if found else None
+
+
+def cut(text, n):
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def flat_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def tool_detail(name, data, cwd):
+    if not isinstance(data, dict):
+        return ""
+    if name == "TodoWrite" and isinstance(data.get("todos"), list):
+        return f"{len(data['todos'])} пунктов"
+    for field in DETAIL_FIELDS:
+        value = data.get(field)
+        if isinstance(value, str) and value.strip():
+            if cwd and value.startswith(cwd + "/"):
+                value = value[len(cwd) + 1:]
+            return cut(" ".join(value.split()) if field in ("prompt", "description") else value.strip(), MAX_DETAIL)
+    return ""
+
+
+def user_text_item(key, text, at):
+    """Строка человека: обычное сообщение, команда вроде /model, её вывод или отметка, что Claude остановили."""
+    command = COMMAND.search(text)
+    if command:
+        args = COMMAND_ARGS.search(text)
+        args = args.group(1).strip() if args else ""
+        if command.group(1) == "/model":
+            return {"k": "model", "key": key, "text": cut(args, 80), "at": at} if args else None
+        return {"k": "command", "key": key, "text": cut(f"{command.group(1)} {args}".strip(), MAX_DETAIL), "at": at}
+    out = STDOUT.search(text)
+    if out:
+        note = ANSI.sub("", out.group(1)).strip()
+        return {"k": "note", "key": key, "text": cut(note, MAX_DETAIL), "at": at} if note else None
+    if text.startswith(INTERRUPTED):
+        return {"k": "note", "key": key, "text": "Остановлено", "at": at}
+    if text.lstrip().startswith(("<local-command-caveat>", "<system-reminder>", "Caveat:")) or not text.strip():
+        return None
+    return {"k": "user", "key": key, "text": cut(text, MAX_TEXT), "at": at}
+
+
+def items_of(entry, cwd=""):
+    """Запись журнала Claude в пункты чата. Помощники Claude (sidechain) и служебные строки не показываем."""
+    if not isinstance(entry, dict) or entry.get("type") not in ("user", "assistant") or entry.get("isSidechain") or entry.get("isMeta"):
+        return []
+    message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+    content = message.get("content")
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content if isinstance(content, list) else []
+    uid, at = str(entry.get("uuid", ""))[:64], str(entry.get("timestamp", ""))[:40]
+    out = []
+    for i, b in enumerate(blocks):
+        if not isinstance(b, dict):
+            continue
+        key, kind = f"{uid}:{i}", b.get("type")
+        if entry["type"] == "user":
+            if kind == "text" and isinstance(b.get("text"), str):
+                item = user_text_item(key, b["text"], at)
+            elif kind == "image":
+                item = {"k": "user", "key": key, "text": "[картинка]", "at": at}
+            elif kind == "tool_result":
+                item = {"k": "result", "key": key, "tool_id": str(b.get("tool_use_id", ""))[:64],
+                        "text": cut(ANSI.sub("", flat_text(b.get("content"))), MAX_RESULT), "error": bool(b.get("is_error"))}
+            else:
+                item = None
+        elif kind == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+            item = {"k": "text", "key": key, "text": cut(b["text"], MAX_TEXT), "model": str(message.get("model", ""))[:60], "at": at}
+        elif kind == "tool_use":
+            name = str(b.get("name", ""))[:64]
+            item = {"k": "tool", "key": key, "tool_id": str(b.get("id", ""))[:64], "name": name,
+                    "detail": tool_detail(name, b.get("input"), cwd), "at": at}
+        else:
+            item = None
+        if item:
+            out.append(item)
+    return out
+
+
+class Transcript:
+    """Журнал сессии Claude, дочитываемый по мере записи. Файла нет, пока в чате не было ни одного сообщения."""
+
+    def __init__(self, home, chat, cwd):
+        self.home, self.chat, self.cwd = home, chat, cwd
+        self.path, self.pos, self.rest = None, 0, b""
+
+    def read(self):
+        if not self.path:
+            self.path = transcript_path(self.home, self.chat)
+            if not self.path:
+                return []
+        items = []
+        while True:
+            try:
+                with open(self.path, "rb") as f:
+                    f.seek(self.pos)
+                    data = f.read(1 << 20)
+            except OSError:
+                return items
+            if not data:
+                return items
+            self.pos += len(data)
+            lines = (self.rest + data).split(b"\n")
+            self.rest = lines.pop()
+            for line in lines:
+                try:
+                    items += items_of(json.loads(line), self.cwd)
+                except ValueError:
+                    continue
+
+
+def clean_line(line):
+    return line.strip(FRAME).rstrip()
+
+
+def screen_state(text):
+    """Что сейчас у Claude на экране: ask — вопрос с пунктами (и сами вопрос и пункты), busy — работает, idle — ждёт
+    сообщения."""
+    lines = [clean_line(x) for x in (text or "").splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    tail = lines[-30:]
+    found, gap, marked = [], 0, False
+    for i in range(len(tail) - 1, -1, -1):
+        m = OPTION.match(tail[i])
+        if m:
+            found.append((i, m.group(2), m.group(3)))
+            marked = marked or bool(m.group(1))
+            gap = 0
+        elif found:
+            gap += 1
+            if gap > 2:
+                break
+    found.reverse()
+    numbers = [n for _, n, _ in found]
+    if marked and len(found) >= 2 and numbers == [str(i) for i in range(1, len(found) + 1)]:
+        question = []
+        for line in reversed(tail[:found[0][0]]):
+            if RULE.match(line) or len(question) >= 12 or (not line and question and not question[-1]):
+                break
+            question.append(line)
+        text = "\n".join(reversed(question)).strip()
+        return {"state": "ask", "ask": {"text": cut(text, 2000), "options": [{"key": n, "label": cut(label, 200)} for _, n, label in found]}}
+    if BUSY.search("\n".join(tail)):
+        return {"state": "busy"}
+    return {"state": "idle"}
+
+
+def tmux_out(*args, stdin=None):
+    """tmux на сокете сессий; вывод или None — команда не удалась (например, сессии нет)."""
+    p = subprocess.run(["tmux", "-L", aiagent.TERM_SOCKET, *args], input=stdin, capture_output=True, text=True, timeout=15, check=False)
+    return p.stdout if p.returncode == 0 else None
+
+
+def alive(name):
+    return tmux_out("has-session", "-t", f"={name}") is not None
+
+
+def screen(name):
+    return tmux_out("capture-pane", "-p", "-J", "-t", f"={name}:")
+
+
+def start(home, chat, project, model, mode):
+    """Claude этого чата в tmux: с первого раза — новая сессия с этим id, потом — продолжение её."""
+    name = session_name(chat)
+    path = aiterm.project_dir(home, project)
+    if not os.access(os.path.join(home, ".local", "bin", "claude"), os.X_OK):
+        raise RuntimeError("Claude Code на сервере не установлен")
+    if len(aiagent.sessions(home)) >= aiagent.MAX_SESSIONS:
+        raise RuntimeError("на сервере слишком много сессий: закройте ненужные")
+    resume = "--resume" if transcript_path(home, chat) else "--session-id"
+    cmd = f"claude {resume} {chat} --model {shlex.quote(model)}"
+    if mode != "default":
+        cmd += f" --permission-mode {shlex.quote(mode)}"
+    # Без оболочки после выхода: иначе следующее сообщение из чата ушло бы в bash командой.
+    if tmux_out("new-session", "-d", "-s", name, "-c", path, "-x", "160", "-y", "48", "bash", "-lc", f"exec {cmd}") is None:
+        raise RuntimeError("Claude не запустился")
+    for opt in (("@airlok_tool", "claude"), ("@airlok_project", project), ("@airlok_chat", chat), ("@airlok_model", model),
+                ("status", "off"), ("history-limit", "20000")):
+        tmux_out("set-option", "-t", f"={name}:", *opt)
+    wait_ready(name)
+
+
+def wait_ready(name, wait=READY_WAIT, step=0.7):
+    """Ждём, пока Claude нарисует экран и он перестанет меняться, — до этого вставка потерялась бы."""
+    last, end = None, time.monotonic() + wait
+    while time.monotonic() < end:
+        time.sleep(step)
+        shot = screen(name)
+        if shot is None:
+            raise RuntimeError("Claude закрылся сразу после запуска: откройте чат в терминале, чтобы увидеть почему")
+        if shot.strip() and (shot == last or screen_state(shot)["state"] == "ask"):
+            return
+        last = shot
+
+
+def current_model(name):
+    out = tmux_out("show-options", "-v", "-t", f"={name}:", "@airlok_model")
+    return (out or "").strip()
+
+
+def type_line(name, text):
+    tmux_out("send-keys", "-t", f"={name}:", "-l", text)
+    time.sleep(0.3)
+    tmux_out("send-keys", "-t", f"={name}:", "Enter")
+
+
+def send(home, chat, project, model, mode, text):
+    """Сообщение в Claude: запустить, если не запущен, сменить модель, если её поменяли, и вставить текст."""
+    name = session_name(chat)
+    if not alive(name):
+        start(home, chat, project, model, mode)
+    # Enter на вопросе Claude выбрал бы первый пункт — «Да» за человека.
+    if screen_state(screen(name) or "")["state"] == "ask":
+        raise RuntimeError("Claude ждёт ответа на вопрос: выберите вариант, потом отправьте сообщение")
+    if MODEL.match(model) and model != current_model(name):
+        type_line(name, f"/model {model}")
+        tmux_out("set-option", "-t", f"={name}:", "@airlok_model", model)
+        time.sleep(1.0)
+    buf = f"airlok-{name}"
+    # Вставка, а не набор: многострочный текст Claude получает целиком, а не отправляет по первой строке.
+    if tmux_out("load-buffer", "-b", buf, "-", stdin=text) is None or tmux_out("paste-buffer", "-p", "-d", "-b", buf, "-t", f"={name}:") is None:
+        raise RuntimeError("сообщение не дошло до Claude")
+    time.sleep(0.4)
+    tmux_out("send-keys", "-t", f"={name}:", "Enter")
+
+
+def press(chat, key):
+    """Ответ на вопрос Claude цифрой или Esc. Цифра без вопроса на экране ушла бы в поле ввода — её не шлём."""
+    name = session_name(chat)
+    if key not in KEYS or not alive(name):
+        return
+    if key != "esc" and screen_state(screen(name) or "")["state"] != "ask":
+        return
+    tmux_out("send-keys", "-t", f"={name}:", KEYS[key])
+
+
+def state_of(chat):
+    name = session_name(chat)
+    if not alive(name):
+        return {"state": "stopped"}
+    shot = screen(name)
+    if shot is None:
+        return {"state": "stopped"}
+    return {**screen_state(shot), "model": current_model(name)}
+
+
+def handle(ws, home, chat, project, model, mode, frames):
+    """Сообщения из вкладки. False — вкладка закрылась."""
+    for opcode, data in frames:
+        if opcode == 8:
+            return False
+        try:
+            msg = json.loads(data.decode("utf-8")) if data else None
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(msg, dict):
+            continue
+        try:
+            if msg.get("t") == "send" and isinstance(msg.get("text"), str) and msg["text"].strip():
+                chosen = msg.get("model") if isinstance(msg.get("model"), str) and MODEL.match(msg["model"]) else model
+                send(home, chat, project, chosen, mode, msg["text"][:MAX_MESSAGE])
+            elif msg.get("t") == "key" and isinstance(msg.get("key"), str):
+                press(chat, msg["key"])
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            put(ws, {"t": "error", "message": str(e)})
+    return True
+
+
+def put(ws, msg):
+    ws.send(json.dumps(msg, ensure_ascii=False).encode("utf-8"))
+
+
+def put_items(ws, items, reset=False):
+    for i in range(0, max(len(items), 1 if reset else 0), BATCH):
+        put(ws, {"t": "items", "reset": reset and i == 0, "items": items[i:i + BATCH]})
+
+
+def pump(ws, home, chat, project, model, mode, deadline):
+    cwd = os.path.join(home, aiagent.WORKDIR, *project.split("/")) if project else os.path.join(home, aiagent.WORKDIR)
+    log = Transcript(home, chat, cwd)
+    put_items(ws, log.read()[-HISTORY:], reset=True)
+    last_state, next_screen, last_sent = None, 0.0, time.monotonic()
+    if not handle(ws, home, chat, project, model, mode, ws.frames()):
+        return
+    while time.monotonic() < deadline:
+        ready = select.select([ws], [], [], 0 if ws.tls_pending() else TICK)[0]
+        if ready or ws.tls_pending():
+            frames = ws.read()
+            if frames is None or not handle(ws, home, chat, project, model, mode, frames):
+                return
+        new = log.read()
+        if new:
+            put_items(ws, new)
+            last_sent = time.monotonic()
+        now = time.monotonic()
+        if now >= next_screen:
+            state = state_of(chat)
+            if state != last_state:
+                put(ws, {"t": "state", **state})
+                last_state, last_sent = state, now
+            next_screen = now + SCREEN_EVERY
+        if time.monotonic() - last_sent >= aiterm.KEEPALIVE:
+            ws.send(b"")
+            last_sent = time.monotonic()
+
+
+def become_ai(home):
+    """Дальше — от пользователя ai: его файлы и tmux читаются его правами, и ссылка в его папке не откроет root'у
+    чужой файл."""
+    if os.geteuid() != 0:
+        return
+    pw = pwd.getpwnam(aiagent.USER)
+    os.initgroups(pw.pw_name, pw.pw_gid)
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    os.environ.clear()
+    os.environ.update(aiterm.env_for(home))
+    os.chdir(home)
+
+
+def relay(home, terminal_id, chat, project, model):
+    if not aiterm.TERMINAL_ID.match(terminal_id) or not CHAT.match(chat) or not MODEL.match(model):
+        raise RuntimeError("неверный чат")
+    mode = aiagent.conf_mode(aiagent.read_conf())
+    conf = aiagent.read_conf(aiterm.DASHBOARD_CONF)
+    base, token = conf.get("AIRLOK_API_URL", "").rstrip("/"), conf.get("AIRLOK_AGENT_TOKEN", "")
+    if not base or not token:
+        raise RuntimeError("агент не подключён к дашборду")
+    ws = aiterm.WebSocket(re.sub(r"^http", "ws", base) + f"/agent/v1/ai-terminals/{terminal_id}", {"Authorization": f"Bearer {token}"})
+    try:
+        become_ai(home)
+        # Причину отказа вкладка показывает словами: агент к этому времени уже на связи с ней.
+        try:
+            aiterm.project_dir(home, project)
+        except RuntimeError as e:
+            put(ws, {"error": f"Папки чата нет на сервере: {e}"})
+            return
+        pump(ws, home, chat, project, model, mode, time.monotonic() + aiterm.MAX_LIFETIME)
+    finally:
+        ws.close()
+
+
+def delete(home, chat):
+    if not CHAT.match(chat):
+        raise RuntimeError("нет такого чата")
+    become_ai(home)
+    name = session_name(chat)
+    if alive(name):
+        tmux_out("kill-session", "-t", f"={name}")
+    for path in glob.glob(os.path.join(home, ".claude", "projects", "*", f"{chat}.jsonl")):
+        os.remove(path)
+    for path in glob.glob(os.path.join(home, ".claude", "projects", "*", chat)):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+    return name
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    home = aiagent.home_dir()
+    if not home:
+        print(json.dumps({"status": "failed", "message": "на сервере нет пользователя ai: сначала поставьте ИИ-агента"}, ensure_ascii=False))
+        return 1
+    try:
+        if cmd == "relay" and len(argv) == 6:
+            relay(home, argv[2], argv[3], argv[4], argv[5])
+        elif cmd == "delete" and len(argv) == 3:
+            name = delete(home, argv[2])
+            print(json.dumps({"status": "success", "message": "чат удалён", "name": name}, ensure_ascii=False))
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (OSError, RuntimeError, ValueError, ConnectionError, subprocess.SubprocessError) as e:
+        print(json.dumps({"status": "failed", "message": str(e)}, ensure_ascii=False))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

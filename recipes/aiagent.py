@@ -233,19 +233,20 @@ def make_repo(path, name, repo, token, into):
 
 def sessions(home):
     """Сессии из дашборда — сеансы tmux пользователя ai на сокете TERM_SOCKET: имя, инструмент, папка, с какого
-    времени и открыта ли сейчас. Что на экране, дашборд так не узнаёт."""
-    fmt = "#{session_name}\t#{session_created}\t#{session_attached}\t#{@airlok_tool}\t#{@airlok_project}"
+    времени, открыта ли сейчас и чей это чат, если сессию запустил чат. Что на экране, дашборд так не узнаёт."""
+    fmt = "#{session_name}\t#{session_created}\t#{session_attached}\t#{@airlok_tool}\t#{@airlok_project}\t#{@airlok_chat}"
     res = run(["tmux", "-L", TERM_SOCKET, "list-sessions", "-F", fmt], home, timeout=10)
     if not res or res[0] != 0:
         return []
     out = []
     for line in res[1].splitlines()[:MAX_SESSIONS]:
         parts = line.split("\t")
-        if len(parts) != 5 or not parts[1].isdigit():
+        if len(parts) != 6 or not parts[1].isdigit():
             continue
-        name, created, attached, tool, project = parts
+        name, created, attached, tool, project, chat = parts
         started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(created)))
-        item = {"name": name[:64], "tool": tool[:16], "project": project[:200], "started_at": started, "attached": attached not in ("", "0")}
+        item = {"name": name[:64], "tool": tool[:16], "project": project[:200], "started_at": started, "attached": attached not in ("", "0"),
+                "chat": chat[:36]}
         out.append({k: v for k, v in item.items() if v != ""})
     return out
 

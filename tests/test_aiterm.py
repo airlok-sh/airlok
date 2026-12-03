@@ -118,12 +118,15 @@ class SessionsTest(unittest.TestCase):
         os.chmod(claude, 0o755)
 
     def test_list(self):
-        out = "shop\t1764700000\t1\tclaude\tshop\nprojects\t1764700100\t0\tshell\t\nbad line\n"
+        out = ("shop\t1764700000\t1\tclaude\tshop\t\nprojects\t1764700100\t0\tshell\t\t\nbad line\n"
+               "chat-5f0c2a1e\t1764700200\t0\tclaude\tshop\t5f0c2a1e-8d3b-4c7a-9e21-0b6d4f3a2c19\n")
         with mock.patch.object(aiagent, "run", return_value=(0, out)):
             got = aiagent.sessions(self.home)
         self.assertEqual(got, [
             {"name": "shop", "tool": "claude", "project": "shop", "started_at": "2025-12-02T18:26:40Z", "attached": True},
             {"name": "projects", "tool": "shell", "started_at": "2025-12-02T18:28:20Z", "attached": False},
+            {"name": "chat-5f0c2a1e", "tool": "claude", "project": "shop", "started_at": "2025-12-02T18:30:00Z", "attached": False,
+             "chat": "5f0c2a1e-8d3b-4c7a-9e21-0b6d4f3a2c19"},
         ])
         with mock.patch.object(aiagent, "run", return_value=(1, "")):
             self.assertEqual(aiagent.sessions(self.home), [], "tmux ещё не запущен — сессий нет")

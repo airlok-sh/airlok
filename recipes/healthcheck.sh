@@ -162,7 +162,7 @@ print(json.dumps({
     # Что умеет агент. release_links — ссылки за пределы проекта не доходят до сборки: без этого
     # дашборд не даёт участникам проекта публиковать на сервер.
     # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh).
-    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions"],
+    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats"],
     # Подсчёт не удался — поля нет, и дашборд оставит прежнее значение.
     **({"os_updates": os_updates} if os_updates else {}),
     # Пользователь ai и его инструменты: без содержимого сессий, только версии, вход и Remote Control.

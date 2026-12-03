@@ -1,0 +1,133 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "recipes"))
+import aichat  # noqa: E402
+
+CHAT = "5f0c2a1e-8d3b-4c7a-9e21-0b6d4f3a2c19"
+CWD = "/home/ai/projects/shop"
+
+
+def entry(kind, content, **extra):
+    return {"type": kind, "uuid": "u1", "timestamp": "2026-12-03T10:00:00Z", "message": {"role": kind, "content": content, **extra.pop("message", {})}, **extra}
+
+
+class ItemsTest(unittest.TestCase):
+    def test_user_and_assistant(self):
+        self.assertEqual(aichat.items_of(entry("user", "Почини оплату")),
+                         [{"k": "user", "key": "u1:0", "text": "Почини оплату", "at": "2026-12-03T10:00:00Z"}])
+        got = aichat.items_of(entry("assistant", [
+            {"type": "thinking", "thinking": "..."},
+            {"type": "text", "text": "Смотрю обработчик."},
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": CWD + "/src/pay.ts"}},
+        ], message={"model": "claude-opus-5-5"}), CWD)
+        self.assertEqual([i["k"] for i in got], ["text", "tool"], "размышления не показываем")
+        self.assertEqual(got[0]["model"], "claude-opus-5-5")
+        self.assertEqual(got[1]["detail"], "src/pay.ts", "путь — от папки проекта")
+        self.assertEqual(got[1]["tool_id"], "t1")
+
+    def test_tool_result(self):
+        got = aichat.items_of(entry("user", [{"type": "tool_result", "tool_use_id": "t1", "is_error": True,
+                                              "content": [{"type": "text", "text": "\x1b[31mFAIL\x1b[0m " + "x" * 5000}]}]))
+        self.assertEqual(got[0]["k"], "result")
+        self.assertTrue(got[0]["error"])
+        self.assertTrue(got[0]["text"].startswith("FAIL"), "цвета терминала убраны")
+        self.assertLessEqual(len(got[0]["text"]), aichat.MAX_RESULT)
+
+    def test_commands_and_service_lines(self):
+        model = "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>claude-sonnet-5-5</command-args>"
+        self.assertEqual(aichat.items_of(entry("user", model))[0], {"k": "model", "key": "u1:0", "text": "claude-sonnet-5-5", "at": "2026-12-03T10:00:00Z"})
+        out = aichat.items_of(entry("user", "<local-command-stdout>Set model to \x1b[1mSonnet 5.5\x1b[22m</local-command-stdout>"))
+        self.assertEqual(out[0]["k"], "note")
+        self.assertEqual(out[0]["text"], "Set model to Sonnet 5.5")
+        self.assertEqual(aichat.items_of(entry("user", "[Request interrupted by user]"))[0]["text"], "Остановлено")
+        self.assertEqual(aichat.items_of(entry("user", "<local-command-caveat>Caveat: …</local-command-caveat>")), [])
+        self.assertEqual(aichat.items_of(entry("user", "скрытое", isMeta=True)), [])
+        self.assertEqual(aichat.items_of(entry("assistant", [{"type": "text", "text": "помощник"}], isSidechain=True)), [])
+        self.assertEqual(aichat.items_of({"type": "summary"}), [])
+
+    def test_tool_detail(self):
+        self.assertEqual(aichat.tool_detail("Bash", {"command": "npm test", "description": "Run tests"}, CWD), "npm test")
+        self.assertEqual(aichat.tool_detail("TodoWrite", {"todos": [{}, {}]}, CWD), "2 пунктов")
+        self.assertEqual(aichat.tool_detail("Task", {"prompt": "найди\n  всё"}, CWD), "найди всё")
+        self.assertEqual(aichat.tool_detail("X", None, CWD), "")
+
+
+class TranscriptTest(unittest.TestCase):
+    def test_reads_as_it_grows(self):
+        with tempfile.TemporaryDirectory() as home:
+            log = aichat.Transcript(home, CHAT, CWD)
+            self.assertEqual(log.read(), [], "журнала нет, пока не было сообщений")
+            folder = os.path.join(home, ".claude", "projects", "-home-ai-projects-shop")
+            os.makedirs(folder)
+            path = os.path.join(folder, CHAT + ".jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(entry("user", "раз")) + "\n" + json.dumps(entry("user", "два"))[:20])
+            self.assertEqual([i["text"] for i in log.read()], ["раз"], "недописанная строка ждёт конца")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry("user", "два"))[20:] + "\nне json\n")
+            self.assertEqual([i["text"] for i in log.read()], ["два"])
+            self.assertEqual(aichat.transcript_path(home, CHAT), path)
+
+
+class ScreenTest(unittest.TestCase):
+    ASK = """
+╭──────────────────────────────────────────────╮
+│ Edit file                                     │
+│ src/app.ts                                    │
+│                                               │
+│ Do you want to make this edit to app.ts?      │
+│ ❯ 1. Yes                                      │
+│   2. Yes, allow all edits during this session │
+│   3. No, and tell Claude what to do (esc)     │
+╰──────────────────────────────────────────────╯
+"""
+
+    def test_question(self):
+        got = aichat.screen_state(self.ASK)
+        self.assertEqual(got["state"], "ask")
+        self.assertEqual([o["key"] for o in got["ask"]["options"]], ["1", "2", "3"])
+        self.assertEqual(got["ask"]["options"][1]["label"], "Yes, allow all edits during this session")
+        self.assertIn("Do you want to make this edit to app.ts?", got["ask"]["text"])
+        self.assertIn("src/app.ts", got["ask"]["text"])
+
+    def test_busy_and_idle(self):
+        self.assertEqual(aichat.screen_state("⏺ Читаю файлы\n✻ Thinking… (3s · esc to interrupt)\n> "), {"state": "busy"})
+        self.assertEqual(aichat.screen_state("Готово:\n1. Поправил\n2. Проверил\n> "), {"state": "idle"},
+                         "нумерованный список в ответе — не вопрос: у него нет стрелки")
+        self.assertEqual(aichat.screen_state(""), {"state": "idle"})
+
+    def test_session_name(self):
+        self.assertEqual(aichat.session_name(CHAT), "chat-5f0c2a1e")
+        self.assertRegex(aichat.session_name(CHAT), r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class GuardTest(unittest.TestCase):
+    def test_no_paste_into_question(self):
+        sent = []
+        with mock.patch.object(aichat, "alive", return_value=True), \
+                mock.patch.object(aichat, "screen", return_value=ScreenTest.ASK), \
+                mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
+            with self.assertRaises(RuntimeError):
+                aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет")
+            self.assertEqual(sent, [], "на вопросе Claude Enter выбрал бы «Да» за человека")
+            aichat.press(CHAT, "2")
+            self.assertEqual(sent[-1][-1], "2")
+
+    def test_digit_without_question_is_dropped(self):
+        sent = []
+        with mock.patch.object(aichat, "alive", return_value=True), \
+                mock.patch.object(aichat, "screen", return_value="> "), \
+                mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
+            aichat.press(CHAT, "1")
+            self.assertEqual(sent, [])
+            aichat.press(CHAT, "esc")
+            self.assertEqual(sent[-1][-1], "Escape")
+
+
+if __name__ == "__main__":
+    unittest.main()

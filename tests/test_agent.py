@@ -22,6 +22,7 @@ with open(AGENT, encoding="utf-8") as f:
 PARSE_PY = re.search(r"PARSE_PY='\n(.*?)\n'\n", SOURCE, re.S).group(1)
 PAYLOAD_PY = re.search(r"PAYLOAD_PY='\n(.*?)\n'\n", SOURCE, re.S).group(1)
 CID = "0192e000-0000-7000-8000-000000000001"
+CHAT = "5f0c2a1e-8d3b-4c7a-9e21-0b6d4f3a2c19"
 
 
 def parse(cmd, env_path=os.devnull, query_path=os.devnull, keys_path=os.devnull):
@@ -97,12 +98,19 @@ class ParseTest(unittest.TestCase):
 
     def test_ai_session_is_checked(self):
         start = {"id": CID, "kind": "ai_session", "ai_session": {"action": "start", "project": "market/api", "tool": "claude"}}
-        self.assertEqual(parse(start), ["ok", CID, "ai_session", "start", "", "market/api", "claude"])
+        self.assertEqual(parse(start), ["ok", CID, "ai_session", "start", "", "market/api", "claude", ""])
         attach = {"id": CID, "kind": "ai_session", "ai_session": {"action": "attach", "session": "shop-2"}}
-        self.assertEqual(parse(attach), ["ok", CID, "ai_session", "attach", "shop-2", "", ""])
+        self.assertEqual(parse(attach), ["ok", CID, "ai_session", "attach", "shop-2", "", "", ""])
+        chat = {"id": CID, "kind": "ai_session", "ai_session": {"action": "chat", "chat": CHAT, "project": "shop", "model": "claude-opus-5-5"}}
+        self.assertEqual(parse(chat), ["ok", CID, "ai_session", "chat", CHAT, "shop", "", "claude-opus-5-5"])
+        delete = {"id": CID, "kind": "ai_session", "ai_session": {"action": "chat-delete", "chat": CHAT}}
+        self.assertEqual(parse(delete), ["ok", CID, "ai_session", "chat-delete", CHAT, "", "", ""])
         for bad in ({"action": "rm"}, {"action": "start", "tool": "vim"}, {"action": "start", "tool": "claude", "project": "../etc"},
                     {"action": "start", "tool": "claude", "project": "a/b/c"}, {"action": "stop", "session": "x; reboot"},
-                    {"action": "attach"}, {"action": "start", "tool": "claude", "project": 5}, None):
+                    {"action": "attach"}, {"action": "start", "tool": "claude", "project": 5}, None,
+                    {"action": "chat", "chat": CHAT}, {"action": "chat", "chat": CHAT, "model": "opus; reboot"},
+                    {"action": "chat", "chat": "../x", "model": "claude-opus-5-5"}, {"action": "chat-delete", "session": "shop"},
+                    {"action": "chat", "chat": CHAT, "model": "claude-opus-5-5", "project": "../etc"}):
             self.assertEqual(parse({"id": CID, "kind": "ai_session", "ai_session": bad})[0], "bad", bad)
 
     def test_ai_login_is_checked(self):
@@ -655,7 +663,7 @@ class HeartbeatTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
             code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats"]', code)
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],

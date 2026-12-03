@@ -305,7 +305,7 @@ if kind == "ai_session":
         emit("ok", cid, "ai_session", "files", "", project, "", "")
     if action in ("chat", "chat-delete"):
         name = s.get("chat") or ""
-    if not all(isinstance(x, str) for x in (name, project, tool, model)) or len(project) > 130 or (project and not all(PROJECT.match(p) for p in project.split("/")) or project.count("/") > 3):
+    if not all(isinstance(x, str) for x in (name, project, tool, model)) or len(project) > 400 or (project and not all(PROJECT.match(p) for p in project.split("/")) or project.count("/") > 6):
         emit("bad", cid, "папка сессии — проект в ~/projects")
     if action == "start" and tool not in ("claude", "codex", "gemini", "shell"):
         emit("bad", cid, "инструмент сессии — claude, codex, gemini или shell")

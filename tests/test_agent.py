@@ -121,7 +121,7 @@ class ParseTest(unittest.TestCase):
                     {"action": "auto-log", "session": "daily", "run": "now"}, {"action": "auto-log", "session": "daily"}):
             self.assertEqual(parse({"id": CID, "kind": "ai_session", "ai_session": bad})[0], "bad", bad)
         for bad in ({"action": "rm"}, {"action": "start", "tool": "vim"}, {"action": "start", "tool": "claude", "project": "../etc"},
-                    {"action": "start", "tool": "claude", "project": "a/b/c/d/e"}, {"action": "stop", "session": "x; reboot"},
+                    {"action": "start", "tool": "claude", "project": "a/b/c/d/e/f/g/h"}, {"action": "stop", "session": "x; reboot"},
                     {"action": "start", "tool": "claude", "project": "ponches/../etc"},
                     {"action": "attach"}, {"action": "start", "tool": "claude", "project": 5}, None,
                     {"action": "chat", "chat": CHAT}, {"action": "chat", "chat": CHAT, "model": "opus; reboot"},

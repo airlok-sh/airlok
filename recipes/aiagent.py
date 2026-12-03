@@ -68,8 +68,8 @@ GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 MAX_PROJECTS = 50
 # Репозиториев внутри одного проекта из нескольких: микросервисы, фронт и бэкенд. Ищем их не только прямо в папке
 # проекта, но и в папках-группах внутри неё (Projects/API-Microservices/…) — до REPO_DEPTH уровней.
-MAX_REPOS = 60
-REPO_DEPTH = 3
+MAX_REPOS = 200
+REPO_DEPTH = 6
 NOT_PROJECT_DIRS = {"node_modules", "vendor", "venv", "__pycache__", "dist", "build"}
 MAX_MCP = 50
 MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")

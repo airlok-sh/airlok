@@ -95,6 +95,12 @@ class ScreenTest(unittest.TestCase):
         self.assertIn("Do you want to make this edit to app.ts?", got["ask"]["text"])
         self.assertIn("src/app.ts", got["ask"]["text"])
 
+    def test_press_enter_screen(self):
+        got = aichat.screen_state("Security notes:\n\n1. Claude can make mistakes.\n2. Due to prompt injection risks\n\nPress Enter to continue\n")
+        self.assertEqual(got["state"], "ask", "экран первого запуска — вопрос с кнопкой, а не поле ввода")
+        self.assertEqual(got["ask"]["options"], [{"key": "enter", "label": "Продолжить"}])
+        self.assertIn("Security notes:", got["ask"]["text"])
+
     def test_busy_and_idle(self):
         self.assertEqual(aichat.screen_state("⏺ Читаю файлы\n✻ Thinking… (3s · esc to interrupt)\n> "), {"state": "busy"})
         self.assertEqual(aichat.screen_state("Готово:\n1. Поправил\n2. Проверил\n> "), {"state": "idle"},
@@ -104,6 +110,32 @@ class ScreenTest(unittest.TestCase):
     def test_session_name(self):
         self.assertEqual(aichat.session_name(CHAT), "chat-5f0c2a1e")
         self.assertRegex(aichat.session_name(CHAT), r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class OnboardingTest(unittest.TestCase):
+    def test_marks_onboarding_once_and_keeps_other_keys(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = os.path.join(home, ".claude.json")
+            aichat.aiagent.skip_onboarding(home)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"hasCompletedOnboarding": True})
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"oauthAccount": {"x": 1}, "projects": {}}, f)
+            aichat.aiagent.skip_onboarding(home)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"oauthAccount": {"x": 1}, "projects": {}, "hasCompletedOnboarding": True})
+            mtime = os.stat(path).st_mtime_ns
+            aichat.aiagent.skip_onboarding(home)
+            self.assertEqual(os.stat(path).st_mtime_ns, mtime, "флаг уже стоит — файл, который пишет и Claude, не трогаем")
+
+    def test_unreadable_file_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = os.path.join(home, ".claude.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{не json")
+            aichat.aiagent.skip_onboarding(home)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{не json")
 
 
 class GuardTest(unittest.TestCase):

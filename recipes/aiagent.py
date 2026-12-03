@@ -526,6 +526,17 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+def skip_onboarding(home):
+    """Экран первого запуска интерактивного Claude (тема, «Security notes… Press Enter») — пройден: Remote Control
+    его не показывает, а чат из дашборда иначе вставил бы сообщение в этот экран. Файл пишется, только если флага
+    ещё нет и сам файл читается: его же пишет работающий Claude, а нечитаемый перезаписывать нельзя."""
+    path = os.path.join(home, ".claude.json")
+    conf = load_json(path)
+    if conf.get("hasCompletedOnboarding") is True or (os.path.exists(path) and not conf):
+        return
+    save_json(path, {**conf, "hasCompletedOnboarding": True})
+
+
 def prepare(home, mode="default"):
     """Ответы на вопросы первого запуска — заранее, в настройках Claude, как подсказывает он сам: доверие
     к ~/projects, согласие на Remote Control и, если человек выбрал, на работу без подтверждений или в
@@ -536,7 +547,7 @@ def prepare(home, mode="default"):
     workdir = os.path.join(home, WORKDIR)
     project = projects.get(workdir) if isinstance(projects.get(workdir), dict) else {}
     projects[workdir] = {**project, "hasTrustDialogAccepted": True}
-    save_json(path, {**conf, "projects": projects, "remoteDialogSeen": True})
+    save_json(path, {**conf, "projects": projects, "remoteDialogSeen": True, "hasCompletedOnboarding": True})
     consent = {"bypassPermissions": "skipDangerousModePermissionPrompt", "auto": "skipAutoPermissionPrompt"}.get(mode)
     if consent:
         settings_dir = os.path.join(home, ".claude")

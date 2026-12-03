@@ -38,13 +38,15 @@ MAX_MESSAGE = 100_000
 TICK = 0.5
 SCREEN_EVERY = 1.0
 READY_WAIT = 25
-KEYS = {**{str(i): str(i) for i in range(1, 10)}, "esc": "Escape"}
+KEYS = {**{str(i): str(i) for i in range(1, 10)}, "esc": "Escape", "enter": "Enter"}
 
 # Вопрос Claude на экране — пункты «1. Да», «2. …», у выбранного стрелка ❯.
 OPTION = re.compile(r"^(❯|›|>)?\s*(\d)\.\s+(\S.*?)\s*$")
 RULE = re.compile(r"^[─━═╌┄-]{3,}$")
 FRAME = "│┃╭╮╰╯ \t"
 BUSY = re.compile(r"esc to interrupt", re.I)
+# Экран, который ждёт только Enter: первый запуск, новости версии. Не наш ли он — решает человек кнопкой.
+PRESS_ENTER = re.compile(r"press enter to continue", re.I)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 COMMAND = re.compile(r"<command-name>\s*(/\S+)\s*</command-name>")
 COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
@@ -210,6 +212,10 @@ def screen_state(text):
             question.append(line)
         text = "\n".join(reversed(question)).strip()
         return {"state": "ask", "ask": {"text": cut(text, 2000), "options": [{"key": n, "label": cut(label, 200)} for _, n, label in found]}}
+    enter = next((i for i in range(len(tail) - 1, -1, -1) if PRESS_ENTER.search(tail[i])), None)
+    if enter is not None:
+        text = "\n".join(tail[max(0, enter - 12):enter + 1]).strip()
+        return {"state": "ask", "ask": {"text": cut(text, 2000), "options": [{"key": "enter", "label": "Продолжить"}]}}
     if BUSY.search("\n".join(tail)):
         return {"state": "busy"}
     return {"state": "idle"}
@@ -235,6 +241,7 @@ def start(home, chat, project, model, mode):
     path = aiterm.project_dir(home, project)
     if not os.access(os.path.join(home, ".local", "bin", "claude"), os.X_OK):
         raise RuntimeError("Claude Code на сервере не установлен")
+    aiagent.skip_onboarding(home)
     if len(aiagent.sessions(home)) >= aiagent.MAX_SESSIONS:
         raise RuntimeError("на сервере слишком много сессий: закройте ненужные")
     resume = "--resume" if transcript_path(home, chat) else "--session-id"
@@ -295,7 +302,8 @@ def send(home, chat, project, model, mode, text):
 
 
 def press(chat, key):
-    """Ответ на вопрос Claude цифрой или Esc. Цифра без вопроса на экране ушла бы в поле ввода — её не шлём."""
+    """Ответ на вопрос Claude цифрой, Enter или Esc. Цифра или Enter без вопроса на экране ушли бы в поле ввода —
+    их не шлём."""
     name = session_name(chat)
     if key not in KEYS or not alive(name):
         return

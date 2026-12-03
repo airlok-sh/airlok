@@ -35,6 +35,7 @@ MAX_TEXT = 20000
 MAX_RESULT = 2000
 MAX_DETAIL = 300
 MAX_MESSAGE = 100_000
+MAX_ANSWER = 2000
 TICK = 0.5
 SCREEN_EVERY = 1.0
 READY_WAIT = 25
@@ -46,6 +47,10 @@ OPTION = re.compile(r"^(❯|›|>)?\s*(\d)\.\s+(\S.*?)\s*$")
 RULE = re.compile(r"^[─━═╌┄-]{3,}$")
 FRAME = "│┃╭╮╰╯ \t"
 BUSY = re.compile(r"esc to interrupt", re.I)
+# Пункты вопроса Claude (AskUserQuestion): «Type something.» — поле для своего ответа, «Chat about this» — выйти
+# из вопроса в разговор. Цифра в поле печатается, поэтому пункты выбираются стрелками.
+TYPE_SOMETHING = "Type something."
+CHAT_ABOUT = "Chat about this"
 # Экран, который ждёт только Enter: первый запуск, новости версии. Не наш ли он — решает человек кнопкой.
 PRESS_ENTER = re.compile(r"press enter to continue", re.I)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -206,13 +211,27 @@ def screen_state(text):
     found.reverse()
     numbers = [n for _, n, _ in found]
     if marked and len(found) >= 2 and numbers == [str(i) for i in range(1, len(found) + 1)]:
+        at = next(k for k, (i, _, _) in enumerate(found) if OPTION.match(tail[i]).group(1))
         question = []
         for line in reversed(tail[:found[0][0]]):
             if RULE.match(line) or len(question) >= 12 or (not line and question and not question[-1]):
                 break
             question.append(line)
         text = "\n".join(reversed(question)).strip()
-        return {"state": "ask", "ask": {"text": cut(text, 2000), "options": [{"key": n, "label": cut(label, 200)} for _, n, label in found]}}
+        options = []
+        for k, (i, n, label) in enumerate(found):
+            end = found[k + 1][0] if k + 1 < len(found) else i + 1
+            hint = " ".join(x for x in tail[i + 1:end] if x and not RULE.match(x))
+            options.append({"key": n, "label": cut(label, 200), **({"hint": cut(hint, 300)} if hint else {})})
+        # Поле своего ответа — перед «Chat about this»; с набранным текстом его подпись — этот текст.
+        if options[-1]["label"] == CHAT_ABOUT:
+            options[-1]["kind"] = "chat"
+            if len(options) >= 3:
+                options[-2]["kind"] = "text"
+        for o in options:
+            if o["label"] == TYPE_SOMETHING:
+                o["kind"] = "text"
+        return {"state": "ask", "ask": {"text": cut(text, 2000), "options": options, "at": at}}
     enter = next((i for i in range(len(tail) - 1, -1, -1) if PRESS_ENTER.search(tail[i])), None)
     if enter is not None:
         text = "\n".join(tail[max(0, enter - 12):enter + 1]).strip()
@@ -327,15 +346,38 @@ def paste(name, text, tries=2):
     raise RuntimeError("Claude не принял сообщение: отправьте ещё раз или откройте чат в терминале")
 
 
-def press(chat, key):
-    """Ответ на вопрос Claude цифрой, Enter или Esc. Цифра или Enter без вопроса на экране ушли бы в поле ввода —
-    их не шлём."""
+def press(chat, key, text=""):
+    """Ответ на вопрос Claude: пункт, Enter или Esc. Пункт выбирается стрелками от того, где стоит курсор, и Enter:
+    цифру перехватило бы поле своего ответа. В это поле — text: старый текст стирается, новый впечатывается. Без
+    вопроса на экране клавиши ушли бы в поле ввода — их не шлём."""
     name = session_name(chat)
     if key not in KEYS or not alive(name):
         return
-    if key != "esc" and screen_state(screen(name) or "")["state"] != "ask":
+    target = f"={name}:"
+    if key == "esc":
+        tmux_out("send-keys", "-t", target, "Escape")
         return
-    tmux_out("send-keys", "-t", f"={name}:", KEYS[key])
+    state = screen_state(screen(name) or "")
+    if state["state"] != "ask":
+        return
+    ask = state["ask"]
+    pick = next((i for i, o in enumerate(ask["options"]) if o["key"] == key), None)
+    if key == "enter":
+        tmux_out("send-keys", "-t", target, "Enter")
+        return
+    if pick is None:
+        return
+    option = ask["options"][pick]
+    text = " ".join(text.split())[:MAX_ANSWER]
+    if option.get("kind") == "text" and not text:
+        return
+    move = pick - ask["at"]
+    if move:
+        tmux_out("send-keys", "-t", target, *(["Down"] * move if move > 0 else ["Up"] * -move))
+    if option.get("kind") == "text":
+        tmux_out("send-keys", "-t", target, "C-u")
+        tmux_out("send-keys", "-t", target, "-l", text)
+    tmux_out("send-keys", "-t", target, "Enter")
 
 
 def state_of(chat):
@@ -364,7 +406,7 @@ def handle(ws, home, chat, project, model, mode, frames):
                 chosen = msg.get("model") if isinstance(msg.get("model"), str) and MODEL.match(msg["model"]) else model
                 send(home, chat, project, chosen, mode, msg["text"][:MAX_MESSAGE])
             elif msg.get("t") == "key" and isinstance(msg.get("key"), str):
-                press(chat, msg["key"])
+                press(chat, msg["key"], msg["text"] if isinstance(msg.get("text"), str) else "")
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             put(ws, {"t": "error", "message": str(e)})
     return True

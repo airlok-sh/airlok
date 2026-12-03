@@ -95,6 +95,30 @@ class ScreenTest(unittest.TestCase):
         self.assertIn("Do you want to make this edit to app.ts?", got["ask"]["text"])
         self.assertIn("src/app.ts", got["ask"]["text"])
 
+    CHOICE = """ ☐ Любимый цвет
+Какой твой любимый цвет?
+  1. Красный
+     Красный цвет
+❯ 2. Синий
+     Синий цвет
+  3. Type something.
+────────────────────────────────────────
+  4. Chat about this
+Enter to select · ↑/↓ to navigate · Esc to cancel
+"""
+
+    def test_choice_question(self):
+        got = aichat.screen_state(self.CHOICE)["ask"]
+        self.assertEqual(got["at"], 1)
+        self.assertEqual(got["options"], [
+            {"key": "1", "label": "Красный", "hint": "Красный цвет"},
+            {"key": "2", "label": "Синий", "hint": "Синий цвет"},
+            {"key": "3", "label": "Type something.", "kind": "text"},
+            {"key": "4", "label": "Chat about this", "kind": "chat"},
+        ])
+        typed = aichat.screen_state(self.CHOICE.replace("  3. Type something.", "  3. 444"))["ask"]["options"][2]
+        self.assertEqual(typed["kind"], "text", "с набранным текстом поле узнаётся по месту перед «Chat about this»")
+
     def test_press_enter_screen(self):
         got = aichat.screen_state("Security notes:\n\n1. Claude can make mistakes.\n2. Due to prompt injection risks\n\nPress Enter to continue\n")
         self.assertEqual(got["state"], "ask", "экран первого запуска — вопрос с кнопкой, а не поле ввода")
@@ -153,7 +177,24 @@ class GuardTest(unittest.TestCase):
                 aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет")
             self.assertEqual(sent, [], "на вопросе Claude Enter выбрал бы «Да» за человека")
             aichat.press(CHAT, "2")
-            self.assertEqual(sent[-1][-1], "2")
+            self.assertEqual([a[3:] for a in sent], [("Down",), ("Enter",)], "пункт — стрелками от курсора и Enter")
+
+    def test_pick_and_own_answer(self):
+        sent = []
+        with mock.patch.object(aichat, "alive", return_value=True), \
+                mock.patch.object(aichat, "screen", return_value=ScreenTest.CHOICE.replace("  3. Type something.", "  3. 444").replace("  1. Красный", "❯ 1. Красный")
+                                  .replace("❯ 2.", "  2.")), \
+                mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a[3:]) or ""):
+            aichat.press(CHAT, "4")
+            self.assertEqual(sent, [("Down", "Down", "Down"), ("Enter",)], "«Chat about this» — стрелками: цифру съело бы поле")
+            sent.clear()
+            aichat.press(CHAT, "3")
+            self.assertEqual(sent, [], "свой ответ без текста не отправляем")
+            aichat.press(CHAT, "3", "  Зелёный\n цвет ")
+            self.assertEqual(sent, [("Down", "Down"), ("C-u",), ("-l", "Зелёный цвет"), ("Enter",)], "старый текст стирается")
+            sent.clear()
+            aichat.press(CHAT, "9")
+            self.assertEqual(sent, [], "пункта нет — ничего не жмём")
 
     def test_digit_without_question_is_dropped(self):
         sent = []

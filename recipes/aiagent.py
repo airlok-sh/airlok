@@ -178,6 +178,17 @@ def inner_repos(path):
     return out
 
 
+def project_layout(home):
+    """Состав ~/projects без подробностей git: проекты и репозитории в них. Обойти папки дёшево, поэтому это
+    проверяется каждую минуту — новый проект виден в кабинете сразу, а не когда истечёт кэш."""
+    root = os.path.join(home, WORKDIR)
+    out = []
+    for name in subdirs(root)[:MAX_PROJECTS]:
+        path = os.path.join(root, name)
+        out.append([name, True] if is_repo(path) else [name, *inner_repos(path)])
+    return out
+
+
 def projects(home):
     """Проекты — папки в ~/projects: имя и, если это git, ветка, репозиторий, последний коммит и есть ли
     несохранённые правки. Папка без своего git с репозиториями внутри — проект из нескольких: о каждом из них
@@ -572,6 +583,7 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
         active = service_active()
         remote = remote_state(active, screen_text(home) if active == "active" else "")
     cache = load_cache(cache_path) if cache_path else {}
+    layout = project_layout(home)
     if not cache_fresh(cache, tools, now, remote):
         cache = {
             "at": now, "tools_set": tools,
@@ -580,7 +592,13 @@ def report(conf_path=CONF, cache_path=CACHE, now=None):
             "latest": claude_latest() if "claude" in tools else None,
             "projects": projects(home),
             "mcp": mcp_servers(home),
+            "layout": layout,
         }
+        if cache_path:
+            save_cache(cache_path, cache)
+    elif cache.get("layout") != layout:
+        # Появился или пропал проект или репозиторий — пересчитываем только проекты, версии и вход ждут своего срока.
+        cache = {**cache, "projects": projects(home), "mcp": mcp_servers(home), "layout": layout}
         if cache_path:
             save_cache(cache_path, cache)
     # Хеш правил — каждую минуту: после «Сохранить» в кабинете дашборд должен увидеть, что они на сервере.

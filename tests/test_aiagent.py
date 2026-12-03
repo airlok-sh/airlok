@@ -111,6 +111,21 @@ class ReportTest(unittest.TestCase):
         aiagent.report(self.conf, self.cache, now=1000 + aiagent.CACHE_TTL)
         self.assertEqual(self.calls.count("login"), 2)
 
+    def test_new_project_is_seen_without_waiting_for_cache(self):
+        self.write_conf("AI_TOOLS=claude\n")
+        home = aiagent.home_dir()
+        with mock.patch.object(aiagent, "projects", side_effect=lambda h: self.calls.append("projects") or []):
+            aiagent.report(self.conf, self.cache, now=1000)
+            aiagent.report(self.conf, self.cache, now=1060)
+            self.assertEqual(self.calls.count("projects"), 1, "состав не менялся — проекты из кэша")
+            os.makedirs(os.path.join(home, "projects", "blog", ".git"))
+            aiagent.report(self.conf, self.cache, now=1120)
+            self.assertEqual(self.calls.count("projects"), 2, "новый проект — сразу, а не через CACHE_TTL")
+            os.makedirs(os.path.join(home, "projects", "market", "Projects", "api", ".git"))
+            aiagent.report(self.conf, self.cache, now=1180)
+            self.assertEqual(self.calls.count("projects"), 3, "новый репозиторий внутри проекта — тоже")
+        self.assertEqual(self.calls.count("login"), 1, "вход и версии при этом ждут своего срока")
+
     def test_cache_is_shorter_while_remote_control_is_down(self):
         self.write_conf("AI_TOOLS=claude\n")
         with mock.patch.object(aiagent, "service_active", return_value="inactive"):

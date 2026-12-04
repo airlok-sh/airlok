@@ -491,9 +491,22 @@ class ProjectsTest(unittest.TestCase):
         def fake(args, env=None, **kw):
             return subprocess.CompletedProcess(args, 128, "", "fatal: repository not found")
         with mock.patch.object(aiagent.subprocess, "run", side_effect=fake):
-            with self.assertRaisesRegex(RuntimeError, "repository not found"):
+            with self.assertRaisesRegex(RuntimeError, "нет доступа к репозиторию acme/api"):
                 aiagent.create_project(self.home, "api", "acme/api", "", into="shop")
         self.assertFalse(os.path.exists(os.path.join(self.root, "shop")), "пустой проект без репозитория не остаётся")
+
+    def test_clone_error_in_words(self):
+        no_user = "Cloning into 'app'...\nfatal: could not read Username for 'https://github.com': terminal prompts disabled\n"
+        msg = aiagent.clone_error("org/app", False, no_user, 128)
+        self.assertIn("нет доступа к репозиторию org/app", msg)
+        self.assertIn("Настройках → GitHub", msg)
+        self.assertNotIn("fatal", msg)
+        self.assertIn("токен Airlok его не открывает",
+                      aiagent.clone_error("org/app", True, "remote: Repository not found.\nfatal: repository 'x' not found", 128))
+        self.assertEqual(aiagent.clone_error("org/app", False, "fatal: unable to access: Could not resolve host: github.com", 128),
+                         "нет связи с GitHub, попробуйте ещё раз")
+        self.assertEqual(aiagent.clone_error("org/app", False, "fatal: something odd\n", 128), "git не склонировал репозиторий: fatal: something odd")
+        self.assertEqual(aiagent.clone_error("org/app", False, "", 9), "git не склонировал репозиторий: код 9")
 
     def test_cli_into(self):
         with mock.patch.object(aiagent, "create_project") as create, mock.patch.object(sys, "stdin", io.StringIO("")), \

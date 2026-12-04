@@ -243,6 +243,28 @@ def create_project(home, name, repo="", token="", into=""):
         raise
 
 
+# Так git пишет, когда GitHub не отдаёт репозиторий: закрытый без доступа и несуществующий GitHub не различает.
+CLONE_NO_ACCESS = ("could not read username", "authentication failed", "repository not found", "error: 403", "error: 404",
+                   "the requested url returned error: 403", "the requested url returned error: 404")
+
+
+def clone_error(repo, with_token, stderr, code):
+    """Причина неудачного клона словами: частый случай — у GitHub-приложения Airlok нет доступа к репозиторию."""
+    low = stderr.lower()
+    if any(s in low for s in CLONE_NO_ACCESS):
+        if with_token:
+            return (f"нет доступа к репозиторию {repo} на GitHub: токен Airlok его не открывает — выдайте GitHub-приложению "
+                    "Airlok доступ к нему в Настройках → GitHub")
+        return (f"нет доступа к репозиторию {repo} на GitHub: он закрытый или его нет. Если он закрытый — выдайте к нему доступ "
+                "GitHub-приложению Airlok в Настройках → GitHub")
+    if "could not resolve host" in low or "timed out" in low or "connection reset" in low:
+        return "нет связи с GitHub, попробуйте ещё раз"
+    if "no space left" in low:
+        return "на диске сервера кончилось место"
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return "git не склонировал репозиторий: " + (lines[-1] if lines else f"код {code}")
+
+
 def make_repo(path, name, repo, token, into):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     if repo:
@@ -254,8 +276,7 @@ def make_repo(path, name, repo, token, into):
                            capture_output=True, text=True, timeout=900, check=False)
         if p.returncode != 0:
             shutil.rmtree(path, ignore_errors=True)
-            lines = [line for line in p.stderr.splitlines() if line.strip()]
-            raise RuntimeError("git не склонировал репозиторий: " + (lines[-1] if lines else f"код {p.returncode}"))
+            raise RuntimeError(clone_error(repo, bool(token), p.stderr, p.returncode))
         return
     os.makedirs(path)
     subprocess.run(["git", "init", "-q", "-b", "main", path], env=env, capture_output=True, timeout=30, check=True)

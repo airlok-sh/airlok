@@ -83,6 +83,14 @@ COMMAND = re.compile(r"<command-name>\s*(/\S+)\s*</command-name>")
 COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 STDOUT = re.compile(r"<local-command-(?:stdout|stderr)>(.*?)</local-command-(?:stdout|stderr)>", re.S)
 INTERRUPTED = "[Request interrupted by user"
+# Строка состояния Claude получает JSON с контекстом и лимитами подписки — команда чата сохраняет его сюда.
+# Лимиты общие на вход Claude, и последние известные лежат отдельно: новый чат покажет их до первого ответа.
+STATUS_DIR = os.path.join(".cache", "airlok-chats")
+LIMITS_FILE = "limits.json"
+LIMIT_WINDOWS = ("five_hour", "seven_day")
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+# Пример, который Claude показывает в пустом поле нового разговора, — не подсказка по разговору.
+EXAMPLE_HINT = re.compile(r'^Try ".*"$')
 # Что показать у вызова инструмента: первое из этих полей.
 DETAIL_FIELDS = ("file_path", "notebook_path", "path", "command", "pattern", "url", "query", "description", "prompt", "skill")
 
@@ -298,6 +306,163 @@ def live(lines):
     return {"live": out} if out else {}
 
 
+def sgr_flags(params, dim, rev):
+    """Бледность и инверсия после SGR-последовательности; аргументы цвета (38;5;N, 48;2;R;G;B) — не атрибуты."""
+    codes = re.split("[;:]", params)
+    i = 0
+    while i < len(codes):
+        c = codes[i]
+        if c in ("", "0"):
+            dim = rev = False
+        elif c == "2":
+            dim = True
+        elif c == "22":
+            dim = False
+        elif c == "7":
+            rev = True
+        elif c == "27":
+            rev = False
+        elif c in ("38", "48", "58") and i + 1 < len(codes):
+            i += 2 if codes[i + 1] == "5" else 4 if codes[i + 1] == "2" else 0
+        i += 1
+    return dim, rev
+
+
+def ghost_text(line):
+    """Бледный текст после «❯» в строке поля ввода (с SGR из capture-pane -e). Курсор Claude рисует инверсией —
+    такой знак тоже часть подсказки. Хоть один обычный знак — это набранный текст, а не подсказка."""
+    dim = rev = False
+    chars, pos = [], 0
+    for m in list(SGR.finditer(line)) + [None]:
+        chunk = line[pos:m.start() if m else len(line)]
+        chars += [(ch, dim, rev) for ch in ANSI.sub("", chunk)]
+        if m is None:
+            break
+        dim, rev = sgr_flags(m.group(1), dim, rev)
+        pos = m.end()
+    text = "".join(ch for ch, _, _ in chars)
+    start = text.find("❯")
+    if start < 0:
+        return ""
+    body = chars[start + 1:]
+    if body and body[0][0] in (" ", "\xa0"):
+        body = body[1:]
+    while body and body[-1][0].isspace():
+        body.pop()
+    if not body or not any(d for _, d, _ in body) or any(not (d or r) for ch, d, r in body if not ch.isspace()):
+        return ""
+    out = "".join(ch for ch, _, _ in body).replace("\xa0", " ").strip()
+    return "" if EXAMPLE_HINT.match(out) else cut(out, MAX_ANSWER)
+
+
+def suggestion(text):
+    """Подсказка следующего сообщения, которую Claude вводит по Tab: бледный текст в пустом поле ввода."""
+    raw = (text or "").splitlines()
+    plain = [clean_line(ANSI.sub("", x)) for x in raw]
+    rules = [i for i, line in enumerate(plain) if RULE.match(line)]
+    # Поле ввода — между двумя последними линиями, как в live().
+    if len(rules) < 2:
+        return ""
+    for i in range(rules[-2] + 1, rules[-1]):
+        if plain[i].startswith("❯"):
+            return ghost_text(raw[i])
+    return ""
+
+
+def status_path(home, chat):
+    return os.path.join(home, STATUS_DIR, f"{chat}.json")
+
+
+def status_settings(home, chat):
+    """--settings чата: строка состояния сохраняет свой JSON в файл чата. Вывода нет — в терминале строка пустая."""
+    path = shlex.quote(status_path(home, chat))
+    return json.dumps({"statusLine": {"type": "command", "command": f'cat > {path}.$$ && mv -f {path}.$$ {path}'}})
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def context_of(data):
+    """Контекст из строки состояния: сколько процентов окна занято и какого оно размера. До первого ответа
+    Claude процента не знает — тогда ничего."""
+    ctx = data.get("context_window")
+    if not isinstance(ctx, dict) or not number(ctx.get("used_percentage")) or not number(ctx.get("context_window_size")):
+        return None
+    tokens = ctx.get("total_input_tokens")
+    return {"used": round(float(ctx["used_percentage"]), 1), "size": int(ctx["context_window_size"]),
+            **({"tokens": int(tokens)} if number(tokens) else {})}
+
+
+def limits_of(data):
+    """Лимиты подписки: окно за 5 часов и за неделю — процент и время сброса (unix, секунды). По ключу API
+    их нет."""
+    limits = data.get("rate_limits")
+    if not isinstance(limits, dict):
+        return None
+    out = {}
+    for key in LIMIT_WINDOWS:
+        w = limits.get(key)
+        if isinstance(w, dict) and number(w.get("used_percentage")):
+            out[key] = {"used": round(float(w["used_percentage"]), 1),
+                        **({"resets_at": int(w["resets_at"])} if number(w.get("resets_at")) else {})}
+    return out or None
+
+
+class Usage:
+    """Контекст чата и лимиты подписки для вкладки. Файлы проверяем по времени изменения: строка состояния
+    обновляется, пока Claude работает, а лимиты мог обновить и другой чат."""
+
+    def __init__(self, home, chat):
+        self.chat_path = status_path(home, chat)
+        self.limits_path = os.path.join(home, STATUS_DIR, LIMITS_FILE)
+        self.stamp, self.sent = None, None
+
+    def read(self):
+        """Кадр {"t": "usage", context?, limits?}, если что-то поменялось с прошлого раза, иначе None."""
+        stamp = (mtime(self.chat_path), mtime(self.limits_path))
+        if stamp == self.stamp:
+            return None
+        self.stamp = stamp
+        data = read_json(self.chat_path)
+        context, limits = context_of(data), limits_of(data)
+        saved = read_json(self.limits_path)
+        known = {k: saved[k] for k in LIMIT_WINDOWS if isinstance(saved.get(k), dict) and number(saved[k].get("used"))} or None
+        if limits and limits != known:
+            try:
+                save_json(self.limits_path, limits)
+            except OSError:
+                pass  # не сохранились — этот чат всё равно покажет свои
+        msg = {"t": "usage", **({"context": context} if context else {}), **({"limits": limits or known} if limits or known else {})}
+        if msg == self.sent or len(msg) == 1:
+            return None
+        self.sent = msg
+        return msg
+
+
+def mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def save_json(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".limits-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
 def tmux_out(*args, stdin=None):
     """tmux на сокете сессий; вывод или None — команда не удалась (например, сессии нет)."""
     p = subprocess.run(["tmux", "-L", aiagent.TERM_SOCKET, *args], input=stdin, capture_output=True, text=True, timeout=15, check=False)
@@ -330,6 +495,8 @@ def start(home, chat, project, model, mode, effort=""):
         cmd += f" --effort {effort}"
     if mode != "default":
         cmd += f" --permission-mode {shlex.quote(mode)}"
+    os.makedirs(os.path.join(home, STATUS_DIR), mode=0o700, exist_ok=True)
+    cmd += f" --settings {shlex.quote(status_settings(home, chat))}"
     # Без оболочки после выхода: иначе следующее сообщение из чата ушло бы в bash командой.
     if tmux_out("new-session", "-d", "-s", name, "-c", path, "-x", "160", "-y", "48", "bash", "-lc", f"exec {cmd}") is None:
         raise RuntimeError("Claude не запустился")
@@ -464,7 +631,13 @@ def state_of(chat):
     shot = screen(name)
     if shot is None:
         return {"state": "stopped"}
-    return {**screen_state(shot), "model": current_model(name)}
+    state = screen_state(shot)
+    if state["state"] == "idle":
+        # Отдельный снимок с цветами: бледную подсказку от набранного текста отличает только оформление.
+        hint = suggestion(tmux_out("capture-pane", "-p", "-e", "-J", "-t", f"={name}:"))
+        if hint:
+            state["suggest"] = hint
+    return {**state, "model": current_model(name)}
 
 
 def safe_name(name):
@@ -648,7 +821,7 @@ def pump(ws, home, chat, project, model, mode, deadline):
     log = Transcript(home, chat, cwd)
     put_items(ws, log.read()[-HISTORY:], reset=True)
     last_state, next_screen, last_sent = None, 0.0, time.monotonic()
-    uploads = Uploads(home, chat, project)
+    uploads, usage = Uploads(home, chat, project), Usage(home, chat)
     try:
         if not handle(ws, home, chat, project, model, mode, ws.frames(), uploads):
             return
@@ -668,6 +841,10 @@ def pump(ws, home, chat, project, model, mode, deadline):
                 if state != last_state:
                     put(ws, {"t": "state", **state})
                     last_state, last_sent = state, now
+                spent = usage.read()
+                if spent:
+                    put(ws, spent)
+                    last_sent = now
                 next_screen = now + SCREEN_EVERY
             if time.monotonic() - last_sent >= aiterm.KEEPALIVE:
                 ws.send(b"")
@@ -720,7 +897,7 @@ def delete(home, chat):
     name = session_name(chat)
     if alive(name):
         tmux_out("kill-session", "-t", f"={name}")
-    for path in glob.glob(os.path.join(home, ".claude", "projects", "*", f"{chat}.jsonl")):
+    for path in glob.glob(os.path.join(home, ".claude", "projects", "*", f"{chat}.jsonl")) + glob.glob(status_path(home, chat)):
         os.remove(path)
     for path in glob.glob(os.path.join(home, ".claude", "projects", "*", chat)):
         if os.path.isdir(path) and not os.path.islink(path):

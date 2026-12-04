@@ -301,11 +301,12 @@ class EffortTest(unittest.TestCase):
         with mock.patch.object(aichat, "transcript_path", return_value=None), mock.patch.object(aichat.os, "access", return_value=True), \
                 mock.patch.object(aichat.aiagent, "skip_onboarding"), mock.patch.object(aichat.aiagent, "sessions", return_value=[]), \
                 mock.patch.object(aichat.aiterm, "project_dir", return_value="/home/ai/projects/shop"), mock.patch.object(aichat, "wait_ready"), \
+                mock.patch.object(aichat.os, "makedirs"), \
                 mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: started.append(a) or ""):
             aichat.start("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "xhigh")
             aichat.start("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "high; reboot")
         cmds = [a[-1] for a in started if a[0] == "new-session"]
-        self.assertTrue(cmds[0].endswith("--effort xhigh"), cmds[0])
+        self.assertIn("--effort xhigh --settings ", cmds[0])
         self.assertNotIn("--effort", cmds[1])
 
     def test_effort_line_in_transcript(self):
@@ -399,6 +400,86 @@ class UploadsTest(unittest.TestCase):
             aichat.delete(self.home, CHAT)
         for project in ("shop", "market/Projects/api"):
             self.assertFalse(os.path.exists(os.path.join(self.home, "projects", project, ".airlok-uploads", CHAT)), project)
+
+
+RULE_LINE = "\x1b[38;5;244m" + "─" * 60 + "\x1b[39m"
+
+
+def input_screen(line):
+    return "\n".join(["● Готово.", "", "✻ Churned for 1m 44s", "", RULE_LINE, line, RULE_LINE, "  ⏵⏵ auto mode on (shift+tab to cycle)"])
+
+
+class SuggestionTest(unittest.TestCase):
+    def test_pale_text_with_cursor_is_suggestion(self):
+        line = "❯\xa0\x1b[7mд\x1b[27m\x1b[2mа, найди где слоты не закрывают процессы\x1b[22m"
+        self.assertEqual(aichat.suggestion(input_screen(line)), "да, найди где слоты не закрывают процессы")
+
+    def test_typed_text_is_not_suggestion(self):
+        self.assertEqual(aichat.suggestion(input_screen("❯ почини оплату\x1b[7m \x1b[27m")), "")
+        self.assertEqual(aichat.suggestion(input_screen("❯ \x1b[2mпочи\x1b[22mни")), "", "часть набрана — не подсказка")
+
+    def test_color_arguments_are_not_attributes(self):
+        self.assertEqual(aichat.suggestion(input_screen("❯ \x1b[38;5;2mпривет\x1b[39m")), "", "2 здесь — номер цвета, а не бледность")
+        self.assertEqual(aichat.suggestion(input_screen("❯ \x1b[38;2;2;7;7mпривет\x1b[0m")), "")
+
+    def test_empty_input_and_example(self):
+        self.assertEqual(aichat.suggestion(input_screen("❯\xa0")), "")
+        self.assertEqual(aichat.suggestion(input_screen('❯\xa0\x1b[2mTry "create a util logging.py that..."\x1b[22m')), "")
+        self.assertEqual(aichat.suggestion("● Готово."), "")
+
+    def test_idle_state_carries_suggestion(self):
+        plain = input_screen("❯ ").replace("\x1b[38;5;244m", "").replace("\x1b[39m", "")
+        colored = input_screen("❯ \x1b[2mвыкати\x1b[0m")
+        with mock.patch.object(aichat, "alive", return_value=True), mock.patch.object(aichat, "screen", return_value=plain), \
+                mock.patch.object(aichat, "current_model", return_value="claude-opus-5-5"), \
+                mock.patch.object(aichat, "tmux_out", return_value=colored):
+            self.assertEqual(aichat.state_of(CHAT), {"state": "idle", "suggest": "выкати", "model": "claude-opus-5-5"})
+
+
+STATUS = {
+    "context_window": {"total_input_tokens": 68000, "context_window_size": 200000, "used_percentage": 34.04},
+    "rate_limits": {"five_hour": {"used_percentage": 12.3, "resets_at": 1764870000},
+                    "seven_day": {"used_percentage": 41, "resets_at": 1765300000}, "spend_limit": {"used_percentage": 1}},
+}
+
+
+class UsageTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.home))
+        os.makedirs(os.path.join(self.home, aichat.STATUS_DIR))
+
+    def status_line(self, chat, data):
+        """Как Claude: команда строки состояния из --settings получает JSON на вход."""
+        cmd = json.loads(aichat.status_settings(self.home, chat))["statusLine"]["command"]
+        __import__("subprocess").run(["sh", "-c", cmd], input=json.dumps(data), text=True, check=True)
+
+    def test_context_and_limits(self):
+        self.status_line(CHAT, STATUS)
+        usage = aichat.Usage(self.home, CHAT)
+        self.assertEqual(usage.read(), {"t": "usage", "context": {"used": 34.0, "size": 200000, "tokens": 68000},
+                                        "limits": {"five_hour": {"used": 12.3, "resets_at": 1764870000},
+                                                   "seven_day": {"used": 41.0, "resets_at": 1765300000}}})
+        self.assertIsNone(usage.read(), "ничего не поменялось — кадр не повторяем")
+
+    def test_new_chat_shows_known_limits(self):
+        self.status_line(CHAT, STATUS)
+        aichat.Usage(self.home, CHAT).read()
+        other = "0a1b2c3d-0000-4000-8000-000000000000"
+        self.status_line(other, {"context_window": {"context_window_size": 1000000, "used_percentage": None}})
+        self.assertEqual(aichat.Usage(self.home, other).read()["limits"]["five_hour"]["used"], 12.3)
+        self.assertNotIn("context", aichat.Usage(self.home, other).read(), "до первого ответа контекст неизвестен")
+
+    def test_api_key_and_no_file(self):
+        self.assertIsNone(aichat.Usage(self.home, CHAT).read())
+        self.status_line(CHAT, {"context_window": {"context_window_size": 200000, "used_percentage": 5}})
+        self.assertEqual(aichat.Usage(self.home, CHAT).read(), {"t": "usage", "context": {"used": 5.0, "size": 200000}})
+
+    def test_delete_removes_status(self):
+        self.status_line(CHAT, STATUS)
+        with mock.patch.object(aichat, "become_ai"), mock.patch.object(aichat, "alive", return_value=False):
+            aichat.delete(self.home, CHAT)
+        self.assertFalse(os.path.exists(aichat.status_path(self.home, CHAT)))
 
 
 if __name__ == "__main__":

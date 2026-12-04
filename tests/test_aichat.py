@@ -51,6 +51,15 @@ class ItemsTest(unittest.TestCase):
         self.assertEqual(aichat.items_of(entry("assistant", [{"type": "text", "text": "помощник"}], isSidechain=True)), [])
         self.assertEqual(aichat.items_of({"type": "summary"}), [])
 
+    def test_task_notification(self):
+        done = ("<task-notification>\n<task-id>bji3w9cus</task-id>\n<output-file>/tmp/x.output</output-file>\n<status>completed</status>\n"
+                "<summary>Background command \"Watch cloak-1 deploy\" completed (exit code 0)</summary>\n</task-notification>")
+        self.assertEqual(aichat.items_of(entry("user", done))[0],
+                         {"k": "note", "key": "u1:0", "text": "Фоновая задача «Watch cloak-1 deploy» завершилась", "at": "2026-12-03T10:00:00Z"})
+        failed = "<task-notification><status>failed</status><summary>Something broke</summary></task-notification>"
+        self.assertEqual(aichat.items_of(entry("user", failed))[0]["text"], "Фоновая задача завершилась с ошибкой: Something broke")
+        self.assertEqual(aichat.items_of(entry("user", "смотри <task-notification>"))[0]["k"], "user")
+
     def test_tool_detail(self):
         self.assertEqual(aichat.tool_detail("Bash", {"command": "npm test", "description": "Run tests"}, CWD), "npm test")
         self.assertEqual(aichat.tool_detail("TodoWrite", {"todos": [{}, {}]}, CWD), "2 пунктов")
@@ -204,7 +213,7 @@ class GuardTest(unittest.TestCase):
     def test_no_paste_into_question(self):
         sent = []
         with mock.patch.object(aichat, "alive", return_value=True), \
-                mock.patch.object(aichat, "screen", return_value=ScreenTest.ASK), \
+                mock.patch.object(aichat, "screen", return_value=ScreenTest.ASK), mock.patch.object(aichat, "option", return_value=""), \
                 mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
             with self.assertRaises(RuntimeError):
                 aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет")
@@ -246,7 +255,7 @@ class PasteTest(unittest.TestCase):
         with mock.patch.object(aichat, "alive", return_value=True), \
                 mock.patch.object(aichat, "screen", side_effect=lambda name: next(shots)), \
                 mock.patch.object(aichat, "current_model", return_value="claude-opus-5-5"), \
-                mock.patch.object(aichat, "PASTE_WAIT", 0), mock.patch.object(aichat.time, "sleep"), \
+                mock.patch.object(aichat, "PASTE_WAIT", 0), mock.patch.object(aichat.time, "sleep"), mock.patch.object(aichat, "option", return_value=""), \
                 mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
             aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет\nвторая строка")
         return sent
@@ -265,13 +274,45 @@ class PasteTest(unittest.TestCase):
             self.run_send(["> "] * 10)
 
 
+class ChatModeTest(unittest.TestCase):
+    def run_send(self, mode, running, state="> ", server_mode="auto"):
+        calls, alive = [], [True]
+        def tmux(*a, **k):
+            calls.append(a)
+            if a[0] == "kill-session":
+                alive[0] = False
+            return ""
+        with mock.patch.object(aichat, "alive", side_effect=lambda name: alive[0]), \
+                mock.patch.object(aichat, "screen", return_value=state), \
+                mock.patch.object(aichat, "current_model", return_value="claude-opus-5-5"), \
+                mock.patch.object(aichat, "option", side_effect=lambda name, key: running if key == "@airlok_mode" else ""), \
+                mock.patch.object(aichat, "start", side_effect=lambda *a, **k: calls.append(("start", a[4])) or alive.__setitem__(0, True)), \
+                mock.patch.object(aichat, "settle"), mock.patch.object(aichat, "paste"), mock.patch.object(aichat.time, "sleep"), \
+                mock.patch.object(aichat, "tmux_out", side_effect=tmux):
+            aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", mode, "привет", None, None, server_mode)
+        return [c[0] for c in calls if c[0] in ("kill-session", "start")], [c for c in calls if c[0] == "start"]
+
+    def test_changed_mode_restarts_claude_with_resume(self):
+        kinds, starts = self.run_send("plan", "auto")
+        self.assertEqual(kinds, ["kill-session", "start"])
+        self.assertEqual(starts, [("start", "plan")])
+
+    def test_same_mode_keeps_claude(self):
+        self.assertEqual(self.run_send("plan", "plan")[0], [])
+        self.assertEqual(self.run_send("auto", "", server_mode="auto")[0], [], "запущен до того, как агент стал помнить режим, — в режиме сервера")
+
+    def test_busy_claude_is_not_restarted(self):
+        with self.assertRaises(RuntimeError):
+            self.run_send("plan", "auto", state="⏺ Пишу файл\n✻ Thinking… (3s · esc to interrupt)\n> ")
+
+
 class EffortTest(unittest.TestCase):
     def run_send(self, effort, current, ultracode=None, ultracode_now="off"):
         sent = []
         with mock.patch.object(aichat, "alive", return_value=True), \
                 mock.patch.object(aichat, "screen", return_value="> "), \
                 mock.patch.object(aichat, "current_model", return_value="claude-opus-5-5"), \
-                mock.patch.object(aichat, "option", side_effect=lambda name, key: ultracode_now if key == "@airlok_ultracode" else current), \
+                mock.patch.object(aichat, "option", side_effect=lambda name, key: {"@airlok_ultracode": ultracode_now, "@airlok_mode": "default"}.get(key, current)), \
                 mock.patch.object(aichat, "settle"), mock.patch.object(aichat, "paste"), mock.patch.object(aichat.time, "sleep"), \
                 mock.patch.object(aichat, "tmux_out", side_effect=lambda *a, **k: sent.append(a) or ""):
             aichat.send("/home/ai", CHAT, "shop", "claude-opus-5-5", "default", "привет", effort, ultracode)

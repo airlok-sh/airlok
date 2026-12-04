@@ -37,6 +37,9 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Усилие, с которым Claude запустился без --effort: его прежний выбор из настроек, а не рекомендованное.
 # «Рекомендованное» из вкладки (пустое усилие) поэтому всё равно отправит /effort auto перед первым сообщением.
 SAVED_EFFORT = "saved"
+# Режим, который можно выбрать одному чату поверх режима сервера. «Авто» и «без подтверждений» Claude при первом
+# запуске подтверждает отдельным экраном — их включают на весь сервер, где агент заранее снимает этот вопрос.
+CHAT_MODES = ("default", "acceptEdits", "plan")
 HISTORY = 400
 BATCH = 100
 MAX_TEXT = 20000
@@ -83,6 +86,13 @@ COMMAND = re.compile(r"<command-name>\s*(/\S+)\s*</command-name>")
 COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 STDOUT = re.compile(r"<local-command-(?:stdout|stderr)>(.*?)</local-command-(?:stdout|stderr)>", re.S)
 INTERRUPTED = "[Request interrupted by user"
+# Claude сам дописывает в разговор от имени человека, что фоновая команда или помощник закончили, — это его
+# служебная строка, а не сообщение человека.
+TASK_NOTICE = re.compile(r"^\s*<task-notification>(.*?)</task-notification>", re.S)
+TASK_SUMMARY = re.compile(r"<summary>(.*?)</summary>", re.S)
+TASK_STATUS = re.compile(r"<status>\s*(\w+)\s*</status>")
+TASK_NAMED = re.compile(r'^(?:Background command|Agent|Task)\s+"(.+?)"', re.S)
+TASK_DONE = {"completed": "завершилась", "failed": "завершилась с ошибкой", "killed": "остановлена"}
 # Строка состояния Claude получает JSON с контекстом и лимитами подписки — команда чата сохраняет его сюда.
 # Лимиты общие на вход Claude, и последние известные лежат отдельно: новый чат покажет их до первого ответа.
 STATUS_DIR = os.path.join(".cache", "airlok-chats")
@@ -131,6 +141,18 @@ def tool_detail(name, data, cwd):
     return ""
 
 
+def task_note(body):
+    """Строка про фоновую задачу Claude: что за задача и чем кончилась."""
+    summary = TASK_SUMMARY.search(body)
+    summary = " ".join(summary.group(1).split()) if summary else ""
+    named = TASK_NAMED.match(summary)
+    status = TASK_STATUS.search(body)
+    done = TASK_DONE.get(status.group(1).lower(), "") if status else ""
+    if named:
+        return cut(f"Фоновая задача «{named.group(1)}» {done or 'завершилась'}", MAX_DETAIL)
+    return cut(f"Фоновая задача {done or 'завершилась'}" + (f": {summary}" if summary else ""), MAX_DETAIL)
+
+
 def user_text_item(key, text, at):
     """Строка человека: обычное сообщение, команда вроде /model, её вывод или отметка, что Claude остановили."""
     command = COMMAND.search(text)
@@ -144,6 +166,9 @@ def user_text_item(key, text, at):
     if out:
         note = ANSI.sub("", out.group(1)).strip()
         return {"k": "note", "key": key, "text": cut(note, MAX_DETAIL), "at": at} if note else None
+    task = TASK_NOTICE.match(text)
+    if task:
+        return {"k": "note", "key": key, "text": task_note(task.group(1)), "at": at}
     if text.startswith(INTERRUPTED):
         return {"k": "note", "key": key, "text": "Остановлено", "at": at}
     if text.lstrip().startswith(("<local-command-caveat>", "<system-reminder>", "Caveat:")) or not text.strip():
@@ -500,7 +525,7 @@ def start(home, chat, project, model, mode, effort=""):
     # Без оболочки после выхода: иначе следующее сообщение из чата ушло бы в bash командой.
     if tmux_out("new-session", "-d", "-s", name, "-c", path, "-x", "160", "-y", "48", "bash", "-lc", f"exec {cmd}") is None:
         raise RuntimeError("Claude не запустился")
-    for opt in (("@airlok_tool", "claude"), ("@airlok_project", project), ("@airlok_chat", chat), ("@airlok_model", model or ""),
+    for opt in (("@airlok_tool", "claude"), ("@airlok_project", project), ("@airlok_chat", chat), ("@airlok_model", model or ""), ("@airlok_mode", mode),
                 ("@airlok_effort", effort or SAVED_EFFORT), ("@airlok_ultracode", "off"),
                 ("status", "off"), ("history-limit", "20000")):
         tmux_out("set-option", "-t", f"={name}:", *opt)
@@ -535,10 +560,16 @@ def type_line(name, text):
     tmux_out("send-keys", "-t", f"={name}:", "Enter")
 
 
-def send(home, chat, project, model, mode, text, effort=None, ultracode=None):
+def send(home, chat, project, model, mode, text, effort=None, ultracode=None, server_mode=None):
     """Сообщение в Claude: запустить, если не запущен, сменить модель, усилие и Ultracode, если их поменяли, и
-    вставить текст. effort и ultracode None — вкладка их не прислала (старый дашборд, автоматизация): не трогаем."""
+    вставить текст. effort и ultracode None — вкладка их не прислала (старый дашборд, автоматизация): не трогаем.
+    Режим на ходу не меняется: Claude перезапускается с --resume, переписка остаётся. Claude, запущенный до того, как
+    агент стал помнить режим, работает в режиме сервера — server_mode."""
     name = session_name(chat)
+    if alive(name) and mode != (option(name, "@airlok_mode") or server_mode or mode):
+        if screen_state(screen(name) or "")["state"] != "idle":
+            raise RuntimeError("Claude сейчас работает: режим сменится, когда он закончит, — отправьте сообщение чуть позже")
+        restart(name)
     if not alive(name):
         start(home, chat, project, model, mode, effort or "")
     # Enter на вопросе Claude выбрал бы первый пункт — «Да» за человека.
@@ -561,6 +592,16 @@ def send(home, chat, project, model, mode, text, effort=None, ultracode=None):
         settle(name)
     paste(name, text)
     tmux_out("send-keys", "-t", f"={name}:", "Enter")
+
+
+def restart(name, wait=5.0, step=0.2):
+    """Закрыть Claude чата, чтобы запустить его снова с другими флагами."""
+    tmux_out("kill-session", "-t", f"={name}")
+    end = time.monotonic() + wait
+    while alive(name) and time.monotonic() < end:
+        time.sleep(step)
+    if alive(name):
+        raise RuntimeError("Claude не закрылся, режим не сменился")
 
 
 def settle(name, wait=8.0, step=0.4):
@@ -799,7 +840,9 @@ def handle(ws, home, chat, project, model, mode, frames, uploads=None):
                 effort = msg.get("effort") if msg.get("effort") in EFFORTS + ("",) else None
                 ultracode = msg["ultracode"] if isinstance(msg.get("ultracode"), bool) else None
                 files = uploads.attached(msg["files"]) if uploads and msg.get("files") else []
-                send(home, chat, project, chosen, mode, with_attachments(msg["text"][:MAX_MESSAGE], files), effort, ultracode)
+                # Режим чата поверх режима сервера; пустой или незнакомый — как на сервере.
+                chat_mode = msg["mode"] if msg.get("mode") in CHAT_MODES else mode
+                send(home, chat, project, chosen, chat_mode, with_attachments(msg["text"][:MAX_MESSAGE], files), effort, ultracode, mode)
             elif msg.get("t") == "key" and isinstance(msg.get("key"), str):
                 press(chat, msg["key"], msg["text"] if isinstance(msg.get("text"), str) else "")
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:

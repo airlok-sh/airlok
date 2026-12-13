@@ -76,6 +76,19 @@ test('logUpdate prints only new whole lines while the log window slides', () => 
 
 // fakeDashboard — сервер с API для CLI: вход подтверждается со второго опроса, сборка
 // проходит этапы и завершается успехом.
+
+// failedBuild — сборка упала на шаге сборки: длинный лог и разбор причины, как его отдаёт дашборд.
+function failedBuild(at) {
+  const log = [...Array.from({ length: 40 }, (_, i) => `vite: transforming ${i}`),
+    'ERROR: Top-level await is not available in the configured target environment ("chrome87", "es2020")'].join('\n') + '\n'
+  return {
+    status: 'failed', message: 'сборка проекта завершилась с ошибкой — подробности в логе', log,
+    stages: [{ key: 'source', status: 'done', started_at: at, finished_at: at }, { key: 'build', status: 'failed', started_at: at, finished_at: at }],
+    diagnosis: { code: 'tla', title: 'Сборщик Vite не поддерживает top-level await', action: 'Задайте build.target: "esnext" в vite.config.js',
+      line: 'ERROR: Top-level await is not available', line_no: 41, doc: 'vite-target', source: 'rule' },
+  }
+}
+
 async function fakeDashboard() {
   const state = { polls: 0, created: [], archive: null, title: '', commandPolls: 0, temporary: [], tempUntil: new Date(Date.now() + 3600_000).toISOString() }
   const app = { id: 'a1', name: 'shop', domain: 'shop.airlok.site', hosted: true }
@@ -100,6 +113,7 @@ async function fakeDashboard() {
     if (url.pathname.startsWith('/api/cli/v1/temporary/commands/')) {
       if (req.headers.authorization !== 'Bearer tmp_token') return send(404, { error: { code: 'temporary_not_found', message: 'нет' } })
       const at = '2026-11-17T10:00:00Z'
+      if (state.buildFails) return send(200, { id: url.pathname.split('/').pop(), ...failedBuild(at) })
       return send(200, { id: url.pathname.split('/').pop(), status: 'success', started_at: at, finished_at: '2026-11-17T10:00:09Z',
         stages: [{ key: 'source', status: 'done', started_at: at, finished_at: at }] })
     }
@@ -127,6 +141,7 @@ async function fakeDashboard() {
       const n = ++state.commandPolls
       const at = '2026-10-22T10:00:00Z'
       if (n === 1) return send(200, { id: 'c1', status: 'queued', stages: [] })
+      if (state.buildFails) return send(200, { id: 'c1', ...failedBuild(at) })
       if (state.noStart) {
         const built = [{ key: 'source', status: 'done', started_at: at, finished_at: '2026-10-22T10:00:02Z' }]
         if (n === 2) return send(200, { id: 'c1', status: 'running', stages: [...built, { key: 'release', status: 'running', note: 'запускаем новую версию', started_at: at }] })
@@ -210,12 +225,42 @@ test('login, then deploy a folder into a new app and follow the build', { timeou
   dash.state.noStart = true
   const broken = captureIO()
   assert.equal(await main(['deploy', dir, '--json'], broken, env), 1)
-  assert.equal(JSON.parse(broken.outLines.at(-1)).failed_stage, 'release')
+  const brokenOut = JSON.parse(broken.outLines.at(-1))
+  assert.equal(brokenOut.failed_stage, 'release')
+  assert.match(brokenOut.log_url, /\/apps\/a2\?tab=logs$/)
+  assert.equal(brokenOut.log_tail, undefined, 'лог сборки тут ни при чём: она прошла')
   const brokenLog = broken.errLines.join('\n')
   assert.match(brokenLog, /→ Публикация {4}запускаем новую версию/)
   assert.match(brokenLog, /✗ Новая версия не запустилась/)
   assert.match(brokenLog, /Логи приложения: .*\/apps\/a2\?tab=logs/)
   assert.doesNotMatch(brokenLog, /Конец лога/, 'лог сборки тут ни при чём: она прошла')
+
+  // Упала сборка: в итоговой строке JSON — разбор причины и конец лога, иначе агенту не прочитать лог без дашборда.
+  dash.state.commandPolls = 0
+  dash.state.noStart = false
+  dash.state.buildFails = true
+  const failed = captureIO()
+  assert.equal(await main(['deploy', dir, '--json'], failed, env), 1)
+  const failedOut = JSON.parse(failed.outLines.at(-1))
+  assert.equal(failedOut.failed_stage, 'build')
+  assert.deepEqual(failedOut.diagnosis, {
+    code: 'tla', title: 'Сборщик Vite не поддерживает top-level await', action: 'Задайте build.target: "esnext" в vite.config.js',
+    line: 'ERROR: Top-level await is not available', doc: 'https://www.airlok.ru/docs/errors/#vite-target',
+  })
+  const tail = failedOut.log_tail.split('\n')
+  assert.equal(tail.length, 25)
+  assert.match(tail.at(-1), /Top-level await/)
+  assert.match(failedOut.log_url, /\/apps\/a2\?tab=deploys$/)
+  assert.match(failed.errLines.join('\n'), /Что сделать: Задайте build\.target/)
+  assert.equal(failed.errLines.filter((l) => l.includes('transforming')).length, 0, 'с --json хвост лога только в итоговой строке')
+
+  // Без --json лог уже шёл по ходу сборки: после него — причина и что сделать.
+  dash.state.commandPolls = 0
+  const human = captureIO()
+  assert.equal(await main(['deploy', dir], human, env), 1)
+  assert.match(human.errLines.join('\n'), /Причина: Сборщик Vite не поддерживает top-level await\nЧто сделать: .*\nПодробнее: https:\/\/www\.airlok\.ru\/docs\/errors\/#vite-target/)
+  assert.deepEqual(human.outLines, [], 'адрес в stdout — только после удачной публикации')
+  dash.state.buildFails = false
 
   assert.equal(await main(['logout'], captureIO(), env), 0)
   const after = captureIO()
@@ -282,6 +327,18 @@ test('deploy --temporary publishes without login and then updates the same site'
 
   const both = captureIO()
   assert.equal(await main(['deploy', dir, '--temporary', '--app', 'shop'], both, env), 1)
+
+  // Лог сайта без входа в дашборде не открыть: причина и конец лога приходят в итоговой строке.
+  dash.state.buildFails = true
+  const failed = captureIO()
+  assert.equal(await main(['deploy', dir, '--temporary', '--json'], failed, env), 1)
+  const failedOut = JSON.parse(failed.outLines.at(-1))
+  assert.equal(failedOut.status, 'failed')
+  assert.equal(failedOut.failed_stage, 'build')
+  assert.equal(failedOut.diagnosis.action, 'Задайте build.target: "esnext" в vite.config.js')
+  assert.match(failedOut.log_tail, /Top-level await is not available/)
+  assert.equal(failedOut.log_url, undefined, 'у сайта без входа нет страницы в дашборде')
+  assert.equal(failedOut.url, 'https://tmp-k3f9qz.airlok.site')
 })
 
 test('deploy --new creates no app for a folder it cannot publish', { timeout: 30_000 }, async (t) => {

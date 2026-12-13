@@ -513,33 +513,60 @@ async function deploy(target, opts, io, env) {
     else io.err(`Публикация поставлена в очередь. Ход сборки — в дашборде: ${s.url}/apps/${app.id}?tab=deploys`)
     return 0
   }
-  // С --json вывод читает ИИ-агент: ему хватает этапов, а лог целиком — при ошибке.
+  // С --json вывод читает ИИ-агент: лог по ходу ему не нужен, при ошибке он получит конец лога в итоге.
   const result = await follow(api, cmd.id, io, !opts.json)
   const url = app.domain ? `https://${app.domain}` : ''
   const failedStage = result.status === 'failed' ? result.stages?.find((st) => st.status === 'failed')?.key : undefined
-  if (opts.json) {
-    io.out(JSON.stringify({ status: result.status, command_id: cmd.id, app: app.name, url, message: result.message, failed_stage: failedStage, excluded }))
-  }
+  const failed = failureDetails(result, failedStage)
+  // Сборка прошла, а новая версия не запустилась: причина в выводе приложения, а не в логе сборки.
+  const logUrl = result.status === 'failed' ? `${s.url}/apps/${app.id}?tab=${failedStage === 'release' ? 'logs' : 'deploys'}` : undefined
   if (result.status === 'success') {
     const took = result.started_at && result.finished_at ? ` за ${duration((Date.parse(result.finished_at) - Date.parse(result.started_at)) / 1000)}` : ''
     io.err(`\n✓ Опубликовано${took}${url ? `: ${url}` : ''}`)
-    if (!opts.json && url) io.out(url)
-    return 0
-  }
-  if (result.status === 'canceled') {
+  } else if (result.status === 'canceled') {
     io.err('\nЭту публикацию заменила более новая.')
-    return 1
+  } else {
+    io.err(`\n✗ ${result.message || 'Сборка не удалась'}`)
+    explainFailure(io, failed)
+    io.err(`\n${failedStage === 'release' ? 'Логи приложения' : 'Полный лог'}: ${logUrl}`)
   }
-  io.err(`\n✗ ${result.message || 'Сборка не удалась'}`)
-  if (failedStage === 'release') {
-    // Сборка прошла, а новая версия не запустилась: причина в выводе приложения, а не в логе сборки.
-    io.err(`\nЛоги приложения: ${s.url}/apps/${app.id}?tab=logs`)
-    return 1
+  if (opts.json) {
+    io.out(JSON.stringify({ status: result.status, command_id: cmd.id, app: app.name, url, message: result.message, failed_stage: failedStage, ...failed, log_url: logUrl, excluded }))
+  } else if (result.status === 'success' && url) {
+    io.out(url)
   }
-  const tail = (result.log ?? '').trimEnd().split('\n').slice(-25)
-  if (opts.json && tail.length > 1) io.err(`\nКонец лога:\n${tail.map((l) => `  ${l}`).join('\n')}`)
-  io.err(`\nПолный лог: ${s.url}/apps/${app.id}?tab=deploys`)
-  return 1
+  return result.status === 'success' ? 0 : 1
+}
+
+const LOG_TAIL_LINES = 25
+
+// failureDetails — что известно о неудачной сборке: разбор причины от дашборда и конец лога.
+// С --json это поля итоговой строки, а не stderr после неё: агенты читают вывод через tail,
+// и хвост лога вытеснял бы строку с итогом.
+function failureDetails(result, failedStage) {
+  if (result.status !== 'failed') return {}
+  const out = {}
+  const d = result.diagnosis
+  if (d?.title || d?.line) {
+    out.diagnosis = {
+      code: d.code || undefined,
+      title: d.title || undefined,
+      action: d.action || undefined,
+      line: d.line || undefined,
+      doc: d.doc ? `https://www.airlok.ru/docs/errors/#${d.doc}` : undefined,
+    }
+  }
+  const tail = (result.log ?? '').trimEnd()
+  if (failedStage !== 'release' && tail) out.log_tail = tail.split('\n').slice(-LOG_TAIL_LINES).join('\n')
+  return out
+}
+
+function explainFailure(io, { diagnosis: d }) {
+  if (!d) return
+  if (d.title) io.err(`Причина: ${d.title}`)
+  if (!d.title && d.line) io.err(`Ключевая строка: ${d.line}`)
+  if (d.action) io.err(`Что сделать: ${d.action}`)
+  if (d.doc) io.err(`Подробнее: ${d.doc}`)
 }
 
 // TEMPORARY_FRESH_MS — сайт, которому осталось меньше, не обновляем, а публикуем заново: иначе он
@@ -584,15 +611,17 @@ async function deployTemporary(dir, opts, io, env) {
   }
   const result = await follow(api, cmd.id, io, !opts.json, (id) => api.temporaryCommand(id))
   const failedStage = result.status === 'failed' ? result.stages?.find((st) => st.status === 'failed')?.key : undefined
-  if (opts.json) io.out(JSON.stringify({ status: result.status, command_id: cmd.id, message: result.message, failed_stage: failedStage, ...out }))
-  if (result.status !== 'success') {
+  const failed = failureDetails(result, failedStage)
+  if (result.status === 'success') {
+    io.err(`\n✓ Опубликовано без входа: ${site.url}`)
+    io.err(`Сайт временный и удалится в ${until}. Чтобы оставить его себе, откройте ссылку и войдите:\n${site.claim_url}`)
+  } else {
     io.err(`\n✗ ${result.message || 'Сборка не удалась'}`)
-    return 1
+    explainFailure(io, failed)
   }
-  io.err(`\n✓ Опубликовано без входа: ${site.url}`)
-  io.err(`Сайт временный и удалится в ${until}. Чтобы оставить его себе, откройте ссылку и войдите:\n${site.claim_url}`)
-  if (!opts.json) io.out(site.url)
-  return 0
+  if (opts.json) io.out(JSON.stringify({ status: result.status, command_id: cmd.id, message: result.message, failed_stage: failedStage, ...failed, ...out }))
+  else if (result.status === 'success') io.out(site.url)
+  return result.status === 'success' ? 0 : 1
 }
 
 // check упаковывает папку так же, как deploy, и печатает отчёт дашборда. Код 1 — выкатка не пройдёт.

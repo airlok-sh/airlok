@@ -35,8 +35,12 @@ eth0 00040808 00000000 0001 0 0 100 00FFFFFF 0 0 0
 tailscale0 00004064 00000000 0001 0 0 0 0000C0FF 0 0 0
 br-shop 000012AC 00000000 0001 0 0 0 0000FFFF 0 0 0
 """
-ADDRESSES = "".join("     |-- %s\n        /32 host LOCAL\n" % a for a in ("8.8.4.7", "172.18.0.1", "100.64.0.5"))
-PRIVATE = {"/proc/net/route": ROUTES.replace("01040808", "0100000A").replace("00040808", "0000000A"), "/proc/net/fib_trie": ADDRESSES.replace("8.8.4.7", "10.0.0.7")}
+ADDRESSES = "".join("%d: %s    inet %s scope global %s\\ \n" % (n, card, address, card)
+                    for n, (card, address) in enumerate((("eth0", "8.8.4.7/24"), ("br-shop", "172.18.0.1/16"), ("tailscale0", "100.64.0.5/32")), 2))
+PRIVATE = {"texts": {"/proc/net/route": ROUTES.replace("01040808", "0100000A").replace("00040808", "0000000A")}, "programs": {"ip": ADDRESSES.replace("8.8.4.7", "10.0.0.7")}}
+# Дорога в интернет по IPv6 и адрес на той же карте.
+ROUTE6 = "0" * 32 + " 00 " + "0" * 32 + " 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003     eth0\n"
+ADDRESS6 = "2: eth0    inet6 2001:4860::7/64 scope global \\ \n"
 UFW = """-P INPUT DROP
 -P FORWARD DROP
 -N DOCKER
@@ -77,9 +81,9 @@ class AccessServer(AppServer):
         texts = dict({
             "/etc/passwd": PASSWD, "/etc/group": GROUP, "/etc/shadow": "root:*:1::::::\nwww-data:*:1::::::\nivan:!:1::::::\npetr:!:1::::::\n", "/etc/sudoers": SUDOERS,
             "/etc/os-release": "ID=ubuntu\n", CONFIG: "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM yes\n",
-            "/proc/net/route": ROUTES, "/proc/net/fib_trie": ADDRESSES, "/proc/net/if_inet6": "", "/proc/50/status": ROOT}, **processes(*rows))
+            "/proc/net/route": ROUTES, "/proc/50/status": ROOT}, **processes(*rows))
         programs = {
-            "ss": ss(("0.0.0.0:22", "sshd", 50), *sockets), "iptables -t filter -S": UFW, "iptables -t nat -S": self.nat(containers), "ip6tables -t filter -S": "-P INPUT ACCEPT\n",
+            "ss": ss(("0.0.0.0:22", "sshd", 50), *sockets), "ip": ADDRESSES, "iptables -t filter -S": UFW, "iptables -t nat -S": self.nat(containers), "ip6tables -t filter -S": "-P INPUT ACCEPT\n",
             "ip6tables -t nat -S": "-P PREROUTING ACCEPT\n", "systemctl": (3, "inactive\n", ""), "sshd": effective or Skip("error", "sshd")}
         if containers:
             programs["docker"] = lambda args: "\n".join(c["Id"] for c in containers) if args[1] == "ps" else json.dumps(list(containers))
@@ -93,7 +97,7 @@ class AccessServer(AppServer):
     def nat(containers):
         rows = ["-A DOCKER ! -i br-shop -p %s -m %s --dport %s -j DNAT --to-destination 172.18.0.%d:%s" % (proto, proto, place["HostPort"], n + 2, inner)
                 for n, c in enumerate(containers) for key, places in c["NetworkSettings"]["Ports"].items() for inner, proto in [key.split("/")] for place in places[:1]]
-        return "-P PREROUTING ACCEPT\n-N DOCKER\n" + "\n".join(rows)
+        return "-P PREROUTING ACCEPT\n-N DOCKER\n-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n" + "\n".join(rows)
 
     def stat(self, path):
         return self.answer(self.stats.get(path), path)
@@ -447,7 +451,7 @@ class PortsTest(FindingsTest):
 
     def test_private_address(self):
         """Настоящий адрес держит облако: закрыт ли порт там, отсюда не видно."""
-        self.assertEqual(self.look("ports", AccessServer([REDIS], texts=PRIVATE)), {"port.db_no_password": ("high", ["6379"])})
+        self.assertEqual(self.look("ports", AccessServer([REDIS], **PRIVATE)), {"port.db_no_password": ("high", ["6379"])})
         self.assertEqual(self.last["findings"][0]["confidence"], "likely")
 
     def test_docker_api(self):
@@ -501,7 +505,7 @@ ACCEPT, DROP = {"accept": None}, {"drop": None}
 class NftablesTest(FindingsTest):
     def seen(self, *rules, port=3000, version=4, **options):
         rules = [rule if isinstance(rule, tuple) else ("input", rule) for rule in rules]
-        packet = Packet("tcp", port, "eth0", ["8.8.4.7"] if version == 4 else ["2001:4860::7"])
+        packet = Packet("tcp", port, "eth0", "8.8.4.7" if version == 4 else "2001:4860::7")
         firewalls = checkup.nft_firewalls(json.loads(ruleset(*rules, **options))["nftables"], version, True)
         return [checkup.exposure(f, "INPUT", packet) for f in firewalls]
 
@@ -577,15 +581,16 @@ class FirewallTest(FindingsTest):
         self.assertEqual(self.look("firewall", AccessServer(programs=absent)), {"firewall.open": ("low", ["22"])})
 
     def test_ipv6(self):
-        v6 = {"/proc/net/if_inet6": "20014860000000000000000000000007 02 40 00 80     eth0\n"}
-        self.assertEqual(self.look("firewall", AccessServer(texts=v6)), {"firewall.ipv6": ("low", ["IPv6"])})
-        self.assertEqual(self.look("firewall", AccessServer(texts=v6, sockets=[("*:3000", "node", 70)])), {"firewall.ipv6": ("high", ["IPv6"])})
+        def both(sockets=(), texts=None, **programs):
+            return AccessServer(sockets=sockets, texts=dict({"/proc/net/ipv6_route": ROUTE6}, **texts or {}), programs=dict({"ip": ADDRESSES + ADDRESS6}, **programs))
+        self.assertEqual(self.look("firewall", both()), {"firewall.ipv6": ("low", ["IPv6"])})
+        self.assertEqual(self.look("firewall", both([("*:3000", "node", 70)])), {"firewall.ipv6": ("high", ["IPv6"])})
         self.assertNotIn("ufw", self.last["findings"][0]["fix"])
-        self.look("firewall", AccessServer(texts=dict(v6, **{"/etc/ufw/ufw.conf": "ENABLED=yes\n"})))
+        self.look("firewall", both(texts={"/etc/ufw/ufw.conf": "ENABLED=yes\n"}))
         fix = self.last["findings"][0]["fix"]
         self.assertLess(fix.index("IPV6=yes"), fix.index("`ufw allow 22/tcp`"))
         self.assertLess(fix.index("`ufw allow 22/tcp`"), fix.index("`ufw reload`"))
-        strange = AccessServer(texts=v6, programs={"iptables -t filter -S": "-P INPUT DROP\n-A INPUT -m geoip --source-country RU -j ACCEPT\n"})
+        strange = both(**{"iptables -t filter -S": "-P INPUT DROP\n-A INPUT -m geoip --source-country RU -j ACCEPT\n"})
         self.assertEqual(self.look("firewall", strange), {}, "не разобрали IPv4 — не говорим, что там всё закрыто")
         self.assertEqual(self.reasons(self.last), {"firewall": "error"})
 
@@ -654,11 +659,12 @@ INST = ("Inst openssl [3.0.1] (3.0.2 Ubuntu:24.04/noble-updates, Ubuntu:24.04/no
 
 class UpdatesTest(FindingsTest):
     def updates(self, automatic=True, plan="", days=1, reboot=None, **changes):
-        programs = {"apt-config": "LISTS='1'\nSETUP='%d'\n" % automatic, "dpkg-query": "install ok installed", "apt-get": plan}
+        timers = "\n".join("Id=%s\nLoadState=loaded\nActiveState=active\n" % name for name in ("apt-daily.timer", "apt-daily-upgrade.timer"))
+        programs = {"apt-config": "LISTS='1'\nSETUP='%d'\n" % automatic, "systemctl": timers, "apt-get": plan, "apt-cache": ""}
         stats = {"/var/lib/apt/periodic/update-success-stamp": Info(days=days)}
         if reboot is not None:
             stats["/run/reboot-required"] = Info(days=reboot)
-        return self.look("updates", AccessServer(programs=programs, stats=stats, texts=dict({"/var/lib/apt/lists/x_InRelease": ""}, **changes)))
+        return self.look("updates", AccessServer(programs=programs, stats=stats, texts=dict({"/var/lib/apt/lists/x_InRelease": "", "/usr/bin/unattended-upgrade": ""}, **changes)))
 
     def test_automatic(self):
         self.assertEqual(self.updates(), {})

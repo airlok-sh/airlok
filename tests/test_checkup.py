@@ -73,9 +73,21 @@ SECRETS = [
     ("podman login -u me -p hunter2 ghcr.io", "ghcr.io"),
     ("redis-cli -h cache -a hunter2 ping", "redis-cli -h cache"),
     ("valkey-cli -a hunter2 ping", "valkey-cli -a *** ping"),
+    ("7z a -phunter2 -mhe=on copy.7z /srv/shop", "7z a -p*** -mhe=on copy.7z /srv/shop"),
+    ("rar a -hphunter2 copy.rar /srv/shop", "rar a -hp*** copy.rar /srv/shop"),
+    ("zip -r -P hunter2 copy.zip /srv/shop", "zip -r -P *** copy.zip /srv/shop"),
+    ("zip -rP hunter2 copy.zip /srv/shop", "zip -rP *** copy.zip /srv/shop"),
+    ("tar c /srv | openssl enc -aes-256-cbc -k hunter2 -out copy", "openssl enc -aes-256-cbc -k *** -out copy"),
+    ("openssl aes-256-cbc -salt -k hunter2 -in copy", "openssl aes-256-cbc -salt -k *** -in copy"),
+    ("echo hunter2 | sudo -S apt-get update", "echo *** | sudo -S apt-get update"),
+    ("echo 'bot:hunter2' | chpasswd", "echo *** | chpasswd"),
+    ("printf hunter2 | docker login -u me --password-stdin ghcr.io", "printf *** | docker login -u me --password-stdin"),
+    ("lftp -u me,hunter2 -e 'put copy.zip' ftp.example.ru", "lftp -u me,*** -e 'put copy.zip' ftp.example.ru"),
     ("requirepass hunter2", "requirepass"),
     ("db_password hunter2", "db_password"),
     ("curl -u me:hunter2 https://example.ru", "https://example.ru"),
+    ("curl -su me:hunter2 https://example.ru", "curl -su *** https://example.ru"),
+    ("curl --proxy-user me:hunter2 https://example.ru", "curl --proxy-user *** https://example.ru"),
     ("curl -H 'Authorization: Token hunter2' https://example.ru", "https://example.ru"),
     ("Cookie: a=1; session=hunter2", "Cookie:"),
     ("https://example.ru/hook?id=7&sig=hunter2", "https://example.ru/hook?id=7"),
@@ -92,7 +104,8 @@ ORDINARY = [
     "/root/.ssh/authorized_keys", "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8", "SHA256:nThbg6k/UpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8",
     "t1.my-example-shop.ru", "npm_worker_for_production.service", "0 3 * * * /usr/local/bin/backup.sh >/dev/null 2>&1",
     "127.0.0.1:5432:5432", "live_stream_for_production.service", "session-12.scope", "ssl_certificate_key /etc/ssl/shop.key",
-    "550e8400-e29b-41d4-a716-446655440000", "ёЁ — «»",
+    "550e8400-e29b-41d4-a716-446655440000", "ёЁ — «»", "mkdir -p /srv/library-rar", "tar czf copy.zip -P /srv", "gunzip -k copy.gz",
+    "run-r0123456789abcdef0123456789abcdef.service", "echo готово | tee /srv/log", "openssl x509 -in /srv/cert.pem -noout", "curl -fsSL http://127.0.0.1:3000/health",
 ]
 
 
@@ -102,11 +115,12 @@ class FakeServer(checkup.Server):
     programs — ответы программ по полной команде или по имени: текст, (код, вывод, ошибки) или Skip.
     texts — содержимое файлов по полному пути или Skip.
     disk — что увидит обход диска, см. file(); unseen — Skip о том, чего он не увидел.
+    stats — права, время правки, владелец и время появления файлов: (0o755, 1797940000, 1000, 1797940000). У остальных файлов из texts они 0o644 и нули.
     """
 
-    def __init__(self, programs=None, texts=None, disk=(), root=True, unseen=()):
+    def __init__(self, programs=None, texts=None, disk=(), root=True, unseen=(), stats=None):
         super().__init__()
-        self.is_root = root
+        self.is_root, self.stats = root, stats or {}
         self.programs, self.texts, self.disk, self.unseen = programs or {}, texts or {}, disk, unseen
 
     def start(self, args, seconds):
@@ -120,6 +134,10 @@ class FakeServer(checkup.Server):
         top = path.rstrip("/") + "/"
         names = {known[len(top):].split("/")[0] for known in self.texts if known.startswith(top)}
         return sorted(self.answer(names or None, path))
+
+    def stat(self, path):
+        mode, mtime, uid, ctime = (*self.answer(self.stats.get(path, (0o644, 0) if path in self.texts else None), path), 0, 0)[:4]
+        return os.stat_result((mode if stat.S_IFMT(mode) else stat.S_IFREG | mode, 0, 0, 1, uid, 0, 0, 0, mtime, ctime))
 
     def mounts(self):
         return checkup.parse_mounts(self.texts.get("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4 /dev/sda1 rw"))
@@ -967,6 +985,10 @@ class PipelineTest(CheckTest):
         self.assertEqual(same, "2f12176fa0bcf2fee7420952f251c73d2e16eade574291243b13d12fb4ef1a82", "от версии к версии отпечаток не меняется")
         self.assertEqual(len({same, fingerprint(port), fingerprint(port._replace(owner="docker:pg"), other), fingerprint(port, other, name="test.other")}), 4)
 
+    def test_evidence_that_is_not_text(self):
+        report = self.report(FakeServer(), Check("a", "А", lambda server: [problem(evidence=[Evidence("ports", [80, 443])])]))
+        self.assertEqual(report["findings"][0]["evidence"][0]["value"], "[80, 443]")
+
     def test_repeats_and_limits(self):
         def many(server):
             yield problem(evidence=[Evidence("file", "/srv/%d" % n) for n in range(70)] * 2)
@@ -1099,7 +1121,7 @@ class SourceTest(unittest.TestCase):
 
     # Кому можно трогать сервер напрямую. Проверкам и их помощникам сюда нельзя: за сроком и запретами следит Server.
     FRAME = {"adopt_orphans", "descendants", "stop_started", "only_root_writes", "interpreter", "find_program", "run_program", "seen_twice", "list_folder",
-             "walk", "Server", "describe", "step_aside", "supervise", "main", "interrupt", "utf8"}
+             "walk", "measure", "Server", "describe", "step_aside", "make_room", "supervise", "main", "interrupt", "utf8"}
     PURE = {"os.path"} | {"os.path." + name for name in ("basename", "dirname", "join", "normpath", "splitext")}
 
     def test_checks_go_through_server(self):

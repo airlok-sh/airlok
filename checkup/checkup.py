@@ -3,6 +3,8 @@
 
   sudo python3 -I checkup.py           отчёт в терминал
   sudo python3 -I checkup.py --json    он же в JSON
+  sudo python3 -I checkup.py --json --only list_services,list_ports
+                                       только названное; списки служб, портов и прочего есть только здесь
 
 Только читает: ничего не меняет на сервере и никуда не отправляет. Без root работает, но видит не всё.
 Нужны Linux и Python 3.6 или новее. Код выхода 0 — отчёт готов, что бы в нём ни нашлось.
@@ -23,8 +25,11 @@ import base64
 import calendar
 import collections
 import contextlib
+import datetime
 import fnmatch
+import functools
 import hashlib
+import heapq
 import io
 import ipaddress
 import json
@@ -41,6 +46,7 @@ import textwrap
 import time
 import traceback
 import unicodedata
+import zlib
 from typing import Callable, List, NamedTuple, Optional, Sequence
 
 VERSION = "1.0.0"
@@ -72,10 +78,15 @@ MAX_TEXT = 1500
 MAX_VALUE = 200
 MAX_EVIDENCE = 50
 MAX_ITEMS = 200
+# То же для --only: раздел попросили отдельно, значит, хотят увидеть его целиком.
+MAX_ASKED = 3000
+MAX_LOG = 100
 SHOWN_EVIDENCE = 10
 
 LEVELS = ("crit", "high", "low")
 INVENTORY = ("containers", "compose", "pm2", "services", "sites", "cron", "databases")
+# Эти разделы появляются в отчёте, только когда их попросили через --only.
+ASKED_INVENTORY = ("facts", "ports", "packages", "updates", "disk", "details", "log")
 REASONS = {
     "no_root": "нужен root, запустите через sudo",
     "timeout": "не успели",
@@ -131,20 +142,44 @@ class Check(NamedTuple):
     title: str
     run: Callable
     wants: Optional[Callable] = None
+    # Только через --only: списки для панели и описи и подробности об одной строке в обычный отчёт не входят.
+    by_request: bool = False
+    # Чего проверка ждёт вторым аргументом: имя службы, номер процесса.
+    about: str = ""
 
 
 CHECKS = []
 
 
-def check(name, title, wants=None):
+def check(name, title, wants=None, by_request=False, about=""):
     """Завести проверку: функция от Server отдаёт через yield Finding, Question, Item и Skip.
 
     wants(путь, имя, папка ли) отбирает файлы в общем обходе диска; отобранное приходит вторым аргументом, см. Found.
     """
     def register(run):
-        CHECKS.append(Check(name, title, run, wants))
+        CHECKS.append(Check(name, title, run, wants, by_request or bool(about), about))
         return run
     return register
+
+
+def choose(only, subject):
+    """Какие проверки делать. Без --only — все обычные. Имена чужие, поэтому в ошибке перечисляем только свои."""
+    if not only:
+        if subject:
+            raise ValueError("о чём рассказать, указывают вместе с --only")
+        return [c for c in CHECKS if not c.by_request]
+    known = {c.name: c for c in CHECKS}
+    names = list(dict.fromkeys(only.split(",")))
+    if not set(names) <= set(known):
+        raise ValueError("нет такой проверки, есть: " + ", ".join(sorted(known)))
+    chosen = [known[name] for name in names]
+    if any(bool(c.about) != bool(subject) for c in chosen):
+        raise ValueError("; ".join(f"{c.name} -- {c.about}" if c.about else f"{c.name} — без уточнения" for c in chosen))
+    return [c._replace(run=functools.partial(ask_about, c.run, subject)) if c.about else c for c in chosen]
+
+
+def ask_about(run, subject, server):
+    return run(server, subject)
 
 
 ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]?")
@@ -173,9 +208,15 @@ SECRETS = tuple((re.compile(pattern), mask) for pattern, mask in (
     (r"((?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY)[A-Z0-9_]{0,40}\s)" + SECRET_VALUE, r"\1***"),
     (r"(?i)([_-]key[\"']?\s?[:=]\s?|[?&](?:key|sig|code)=|\b(?:\w{0,40}password|requirepass|masterauth|identified by)\s)" + SECRET_VALUE, r"\1***"),
     # -p и -a бывают и портом, поэтому смотрим, чья это команда.
-    (r"\b(?:mysql|mariadb|mongo|sshpass|(?:docker|podman) login).*", lambda m: re.sub(r"(\s-p\s?)\S+", r"\1***", m.group())),
+    (r"\b(?:mysql|mariadb|mongo|sshpass|(?:docker|podman) login|(?<!\.)(?:7z|(?:un)?rar\s)).*", lambda m: re.sub(r"(\s-(?:p|hp)\s?)\S+", r"\1***", m.group())),
     (r"\b(?:redis|valkey)-cli.*", lambda m: re.sub(r"(\s-a\s?)\S+", r"\1***", m.group())),
-    (r"(\s(?:-u|--user)[\s=]?)[^\s:]+:\S+", r"\1***"),
+    (r"\b(?<!\.)(?:un)?zip\s.*", lambda m: re.sub(r"(\s-\w*P\s?)\S+", r"\1***", m.group())),
+    (r"\bopenssl\s.*", lambda m: re.sub(r"(\s-[kK]\s)\S+", r"\1***", m.group())),
+    (r"\blftp\s.*", lambda m: re.sub(r"(\s-u\s?[^\s,]+,)\S+", r"\1***", m.group())),
+    (r"(\s(?:-u|--(?:proxy-)?user)[\s=]?)[^\s:]+:\S+", r"\1***"),
+    (r"\bcurl\s.*", lambda m: re.sub(r"(\s-\w*[uU]\s?)[^\s:]+:\S+", r"\1***", m.group())),
+    # Пароль, который подают программе на вход.
+    (r"\b(echo|printf)\s[^|]*(?=\|\s*(?:sudo\s[^|]*-\w*S|chpasswd|passwd|cryptsetup|[^|]*--password-stdin|[^|]*--passphrase-fd)\b)", r"\1 *** "),
     (r"(hooks\.slack\.com/services/|discord(?:app)?\.com/api/webhooks/)\S+", r"\1***"),
     (r"\b(sk-(?:ant-|proj-|svcacct-|or-v1-)?)[\w-]{16,}", r"\1***"),
     (r"\b([sr]k_(?:live|test)_|whsec_|github_pat_|glpat-|sb_secret_|dckr_pat_|xox[a-z]-|AQVN|AIza|SG\.|AKIA|ASIA)[\w.-]{12,}", r"\1***"),
@@ -185,8 +226,8 @@ SECRETS = tuple((re.compile(pattern), mask) for pattern, mask in (
     (r"(?<!\d)\d{6,12}:[\w-]{30,}", "***"),
     (r"\beyJ[\w-]{8,}(?:\.[\w-]+){0,2}", "***"),
     (r"\$(?:apr1|2[abxy]|[56y]|argon2[a-z]*)\$\S+", "***"),
-    # Длинная смесь букв и цифр — то ли номер контейнера, то ли ключ: начала хватит, чтобы узнать. Отпечаток ключа SSH — не секрет.
-    (r"SHA256:[\w+/]{43}|(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])([A-Za-z0-9]{6})[A-Za-z0-9]{26,}",
+    # Длинная смесь букв и цифр — то ли номер контейнера, то ли ключ: начала хватит, чтобы узнать. Отпечаток ключа SSH и имя службы от systemd-run — не секрет.
+    (r"SHA256:[\w+/]{43}|\brun-[rpu][0-9a-f]{32}\b|(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])([A-Za-z0-9]{6})[A-Za-z0-9]{26,}",
      lambda m: m.group(1) + "…" if m.group(1) else m.group()),
 ))
 
@@ -197,6 +238,7 @@ def redact(text):
     return text
 
 
+@functools.lru_cache(maxsize=4096, typed=True)
 def clean(text, limit=MAX_TEXT):
     """Строка с сервера — чужой ввод: она не должна управлять терминалом, прятать текст от человека и выдавать секреты."""
     raw = str(text)
@@ -213,6 +255,13 @@ def clean(text, limit=MAX_TEXT):
         tail = limit // 3
         return text[:limit - tail - 1] + "…" + text[-tail:]
     return text or ("\ufffd" if raw.strip() else "")
+
+
+def crowded(value):
+    """Есть ли внутри список, который scrub обрежет."""
+    if isinstance(value, dict):
+        return any(crowded(v) for v in value.values())
+    return isinstance(value, list) and (len(value) > MAX_ITEMS or any(crowded(v) for v in value))
 
 
 def scrub(value, limit=MAX_TEXT):
@@ -309,15 +358,25 @@ def find_program(name):
     return path
 
 
+# Кому нельзя без временных файлов: apt раскладывает так подписи списков. Кэш в десятки мегабайт в этот предел не поместится.
+ROOM = {"apt-get": 4 * 1024 * 1024, "apt-cache": 4 * 1024 * 1024}
+
+
+def make_room(size):
+    resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+
+
 def run_program(args, seconds):
     """Код возврата, вывод и ошибки программы. Без shell, без ввода и без окружения того, кто запустил осмотр."""
     path = find_program(args[0])
     deadline = time.monotonic() + seconds
     # DOCKER_HOST увёл бы осмотр на другой сервер, а настройки из HOME пишет не только root. В /proc домашнюю папку не создать.
-    env = {"PATH": PATH, "LC_ALL": "C", "HOME": "/proc/nonexistent"}
+    # Временное — в память: на диск сервера осмотр не пишет.
+    env = {"PATH": PATH, "LC_ALL": "C", "HOME": "/proc/nonexistent", "TMPDIR": "/dev/shm"}
     try:
         proc = subprocess.Popen(args, executable=path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                cwd="/", env=env, start_new_session=True)
+                                cwd="/", env=env, start_new_session=True,
+                                preexec_fn=functools.partial(make_room, ROOM[args[0]]) if args[0] in ROOM else None)
     except OSError as e:
         raise Skip("error", f"{args[0]} не запустился: {e.strerror}") from e
     output = {proc.stdout: bytearray(), proc.stderr: bytearray()}
@@ -550,6 +609,65 @@ def walk(top, mounts, wants, seconds, max_files=MAX_FILES):
     return found, unseen
 
 
+# Файлы крупнее показываем отдельно: чаще всего это забытый архив, копия базы или журнал.
+BIG_FILE = 50 * 1024 * 1024
+MAX_BIG_FILES = 30
+# Порядок здесь наводят программы, а не человек, поэтому что внутри — не показываем.
+WHOLE = {"/usr/" + name for name in ("bin", "sbin", "lib", "lib32", "lib64", "libexec", "libx32", "include", "share", "src")} | {
+    "/var/lib/" + name for name in ("apt", "dpkg", "snapd", "containerd", "containers", "docker/overlay2", "docker/image", "docker/containers",
+                                    "docker/buildkit", "docker/tmp")} | {"/boot", "/lib", "/snap", "/var/cache/apt"}
+
+
+def measure(top, mounts, seconds, depth=5):
+    """Чем занят один диск: байты по папкам не глубже depth, самые большие файлы и всё ли посчитали.
+
+    Считаем занятое, а не размер: файл бывает разреженным. Файл с несколькими именами считаем один раз.
+    """
+    deadline = time.monotonic() + seconds
+    info = os.lstat(top)
+    disk = next((m for m in mounts if m.point == top), None)
+    # Подтома btrfs — это тот же диск, а остальное подключённое — другой. Его не трогаем: сетевой мог отвалиться.
+    aside = {m.point for m in mounts if m.point != top and not (disk and disk.fstype == "btrfs" and m.device == disk.device)}
+    sizes, big, linked, complete = collections.Counter({top: 0}), [], set(), True
+    queue = [(top, (info.st_dev, info.st_ino), top, 0)]
+    while queue:
+        folder, number, line, level = queue.pop()
+        if time.monotonic() > deadline:
+            complete = False
+            break
+        try:
+            with list_folder(folder, number) as entries:
+                for entry in entries:
+                    path = os.path.join(folder, entry.name)
+                    if path in aside:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    size, own = info.st_blocks * 512, line
+                    if stat.S_ISDIR(info.st_mode):
+                        if info.st_dev != number[0] and info.st_ino != BTRFS_ROOT:
+                            continue
+                        own = path if level < depth and line not in WHOLE else line
+                        queue.append((path, (info.st_dev, info.st_ino), own, level + 1))
+                    elif info.st_nlink > 1:
+                        if (info.st_dev, info.st_ino) in linked:
+                            continue
+                        linked.add((info.st_dev, info.st_ino))
+                    sizes[own] += size
+                    if size >= BIG_FILE and own not in WHOLE and stat.S_ISREG(info.st_mode):
+                        (heapq.heappush if len(big) < MAX_BIG_FILES else heapq.heappushpop)(big, (size, path, info.st_mtime))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            complete = False
+    for path in sorted(sizes, key=lambda p: -p.count("/")):
+        if path != top:
+            sizes[os.path.dirname(path)] += sizes[path]
+    return sizes, sorted(big, reverse=True), complete
+
+
 class Server:
     """Чем проверка смотрит на сервер. Сама она файлы не открывает и программы не запускает: за сроком и запретами следит Server."""
 
@@ -738,7 +856,7 @@ class Server:
         self.left()
         disk = self.access(point, lambda: os.statvfs(point))
         return Space((disk.f_blocks - disk.f_bfree) * disk.f_frsize, disk.f_bavail * disk.f_frsize, disk.f_files, disk.f_favail,
-                     bool(disk.f_flag & os.ST_RDONLY))
+                     bool(disk.f_flag & os.ST_RDONLY), disk.f_blocks * disk.f_frsize)
 
     def stat(self, path):
         """Права и время файла. По ссылке не идём: за ней бывает отвалившийся диск."""
@@ -751,6 +869,11 @@ class Server:
     def files(self, wants):
         """Общий обход диска, см. walk."""
         return self.once("files", lambda: walk("/", self.mounts(), wants, self.left()))
+
+    def sizes(self, point):
+        """Чем занят диск, см. measure."""
+        # Секунда в запасе: иначе срок выйдет раньше, чем мы отдадим то, что успели посчитать.
+        return measure(point, self.mounts(), self.left() - 1)
 
 
 NO_HOST = {"os": "", "os_version": "", "mem_total_mb": 0, "disk_free_mb": 0}
@@ -774,7 +897,7 @@ def describe(server):
 def to_event(result):
     """Находка, вопрос или строка описи в том виде, в каком она уйдёт в отчёт. Негодный результат — ошибка проверки, а не отчёта."""
     if isinstance(result, Item):
-        if result.section not in INVENTORY:
+        if result.section not in INVENTORY + ASKED_INVENTORY:
             raise ValueError("нет такого раздела описи")
         return {"item": json.loads(json.dumps(result.data, default=str, skipkeys=True)), "section": result.section}
     evidence = [e._asdict() for e in result.evidence]
@@ -848,7 +971,7 @@ def step_aside():
     with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as f:
         f.write("1000")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    make_room(0)
 
 
 def supervise(work, seconds, notice):
@@ -917,14 +1040,14 @@ def examine(checks, seconds=TOTAL_SECONDS, notice=lambda event: None):
 
 def stamp(problem):
     """Находка или вопрос с отпечатком. По нему находку скрывают, поэтому он зависит от id и от того, где она, но не от текстов и замеров."""
-    cleaned = [{key: clean(value, MAX_VALUE) for key, value in e.items()} for e in problem["evidence"]]
+    cleaned = [{key: clean(str(value), MAX_VALUE) for key, value in e.items()} for e in problem["evidence"]]
     evidence = list({tuple(e.values()): e for e in cleaned}.values())
     places = sorted({(e["kind"], e["value"], e["owner"]) for e in evidence})
     digest = hashlib.sha256(json.dumps([problem["id"], places]).encode()).hexdigest()
     return dict(problem, evidence=evidence[:MAX_EVIDENCE], evidence_total=len(evidence), fingerprint=digest)
 
 
-def assemble(events, is_root, duration_ms):
+def assemble(events, is_root, duration_ms, max_items=MAX_ITEMS):
     """Отчёт по контракту v1. Всё, что пришло с сервера, проходит через clean здесь: мимо отчёта ничего не печатается."""
     report = {
         "schema": 1, "version": VERSION, "advisories_date": ADVISORIES_DATE, "root": is_root, "duration_ms": duration_ms,
@@ -933,9 +1056,10 @@ def assemble(events, is_root, duration_ms):
         "summary": {},
         "findings": [], "questions": [], "skipped": [], "checked": [],
         "inventory": {section: [] for section in INVENTORY},
+        "inventory_total": {},
         "connect": {"ready": False, "blockers": [], "warnings": []},
     }
-    problems = {}
+    problems, cut = {}, set()
     # Сначала опасное: если две проверки нашли одно и то же, останется более строгая.
     for event in sorted(events, key=lambda e: LEVELS.index(e["finding"]["level"]) if "finding" in e else 0):
         if "finding" in event or "question" in event:
@@ -944,7 +1068,13 @@ def assemble(events, is_root, duration_ms):
             problem = stamp(dict(scrub({k: v for k, v in problem.items() if k != "evidence"}), evidence=problem["evidence"]))
             problems.setdefault((section, problem["fingerprint"]), problem)
         elif "item" in event:
-            report["inventory"][event["section"]].append(scrub(event["item"], MAX_VALUE))
+            section = event["section"]
+            report["inventory_total"][section] = report["inventory_total"].get(section, 0) + 1
+            if report["inventory_total"][section] <= max_items:
+                # Команду и строку журнала читают целиком, а в списке длинное только мешает.
+                item = scrub(event["item"], MAX_TEXT if section in ("details", "log") else MAX_VALUE)
+                report["inventory"].setdefault(section, []).append(item)
+                cut.update([section] if crowded(event["item"]) else [])
         elif "skip" in event:
             skip = scrub(event["skip"], MAX_VALUE)
             if skip not in report["skipped"]:
@@ -953,11 +1083,10 @@ def assemble(events, is_root, duration_ms):
             report["checked"].append(scrub(event["done"]))
     for (section, _), problem in problems.items():
         report[section].append(problem)
-    for section, items in report["inventory"].items():
-        if len(items) > MAX_ITEMS:
-            detail = f"{section}: показано {MAX_ITEMS} из {len(items)}"
-            report["skipped"].append({"check": "inventory", "title": "Опись", "reason": "error", "detail": detail})
-            del items[MAX_ITEMS:]
+    for section, total in report["inventory_total"].items():
+        details = [f"{section}: показано {max_items} из {total}"] if total > max_items else []
+        details += [f"{section}: внутри строк показаны первые {MAX_ITEMS}"] if section in cut else []
+        report["skipped"] += [{"check": "inventory", "title": "Опись", "reason": "error", "detail": detail} for detail in details]
     report["summary"] = {level: sum(f["level"] == level for f in report["findings"]) for level in LEVELS}
     report["summary"]["skipped"] = len(report["skipped"])
     return report
@@ -1118,6 +1247,7 @@ class Space(NamedTuple):
     inodes: int
     inodes_free: int
     read_only: bool
+    size: int = 0
 
 
 def percent(used, free):
@@ -1264,12 +1394,25 @@ def container_id(server, pid):
     return ""
 
 
+def docker(server, *args, **options):
+    """Вывод docker. Остановленный Docker не зовём: его сокет держит systemd, и первый же вопрос запустил бы службу снова."""
+    def stopped():
+        with contextlib.suppress(Skip):
+            shown = server.run("systemctl", "show", "--property=Id,ActiveState", "--", "docker.service", "docker.socket")
+            states = {unit.get("Id"): unit.get("ActiveState") for unit in blocks(shown)}
+            return states.get("docker.socket") == "active" and states.get("docker.service") in ("inactive", "failed")
+        return False
+    if server.once("docker stopped", stopped):
+        raise Skip("absent", "docker: служба не запущена")
+    return server.run("docker", *args, **options)
+
+
 def docker_containers(server):
     """Ответ docker inspect о работающих и остановленных контейнерах. Внутри есть и переменные с паролями: целиком в отчёт не отдавать."""
     def load():
-        ids = server.run("docker", "ps", "-aq", "--no-trunc").split()
+        ids = docker(server, "ps", "-aq", "--no-trunc").split()
         # Код 1 — пока спрашивали, один из контейнеров удалили. Об остальных ответ есть.
-        return json.loads(server.run("docker", "inspect", "--type", "container", "--", *ids, ok=(0, 1)) or "[]") if ids else []
+        return json.loads(docker(server, "inspect", "--type", "container", "--", *ids, ok=(0, 1)) or "[]") if ids else []
     try:
         return server.once("docker inspect", load)
     except ValueError as e:
@@ -3151,21 +3294,28 @@ class Packet(NamedTuple):
     port: int
     # Сетевая карта, через которую он пришёл. Пусто — не узнали.
     came: str
-    # На какой адрес: у сервера их бывает несколько, а у контейнера он уже подменён Docker.
-    addresses: Sequence[str] = ()
+    # На какой адрес: у контейнера он уже подменён Docker. Пусто — не узнали.
+    address: str = ""
     # Мост контейнера, а пусто — пакет самому серверу.
     leaves: str = ""
     # Порт, в который стучались, пока Docker его не подменил.
     asked: int = 0
 
 
-# Подходит ли пакет под условие: нет; только с некоторых адресов; такого условия мы не знаем; да. Из нескольких условий решает наименьшее.
-NO, SOME, MAYBE, YES = range(4)
+# Подходит ли пакет под условие: нет; только с некоторых адресов; только с порта, который посторонний выберет нарочно; такого условия мы не знаем; да.
+# Из нескольких условий решает наименьшее.
+NO, SOME, PICKED, MAYBE, YES = range(5)
 # Уточнения к другим условиям, сами ничего не решают.
 NEUTRAL = {"--comment", "--syn", "--set", "--limit", "--limit-burst", "--seconds", "--hitcount", "--name", "--mask", "--rsource", "--rdest",
            "--connlimit-upto", "--connlimit-mask", "--connlimit-saddr", "--hashlimit-upto", "--hashlimit-burst", "--hashlimit-mode", "--hashlimit-name"}
-# Первого пакета это не касается: счётчики ещё пустые, а порт отправителя случайный.
-LATER = {"--update", "--rcheck", "--connlimit-above", "--hashlimit-above", "--sport", "--sports", "--icmp-type", "--icmpv6-type"}
+# Обычного первого пакета это не касается: счётчики ещё пустые, а заголовка со своим маршрутом у него нет.
+LATER = {"--update", "--rcheck", "--connlimit-above", "--hashlimit-above", "--icmp-type", "--icmpv6-type", "--rt-type"}
+
+
+def spans(value):
+    """Порты из условия, парами «от и до»: 80,443 или 3000:3010."""
+    for low, colon, high in (span.partition(":") for span in value.split(",")):
+        yield int(low or 0), int(high or (65535 if colon else low))
 
 
 def holds(option, values, packet):
@@ -3191,13 +3341,18 @@ def holds(option, values, packet):
         if not net.prefixlen:
             return YES
         if option == "-d":
-            return whether(any(ipaddress.ip_address(address) in net for address in packet.addresses))
+            return whether(ipaddress.ip_address(packet.address) in net) if packet.address else MAYBE
         # С частного адреса посторонний из интернета не придёт.
         return SOME if net.is_global else NO
     if option in ("--dport", "--dports", "--ports", "--ctorigdstport"):
-        port = packet.asked if option == "--ctorigdstport" else packet.port
-        spans = [span.partition(":") for span in value.split(",")]
-        return whether(any(int(low or 0) <= port <= int(high or (65535 if colon else low)) for low, colon, high in spans))
+        port = packet.asked or packet.port if option == "--ctorigdstport" else packet.port
+        return whether(any(low <= port <= high for low, high in spans(value)))
+    if option in ("--sport", "--sports"):
+        # С 67 на 68 хостер раздаёт адреса, а программы здесь не ждут никого.
+        if packet.port == 68:
+            return NO
+        # Обычно этот порт случайный, из таких.
+        return YES if any(low <= 32768 and high >= 60999 for low, high in spans(value)) else PICKED
     if option in ("--ctstate", "--state"):
         return whether({"NEW", "DNAT"} & set(value.split(",")) - (set() if packet.asked else {"DNAT"}))
     if option == "--dst-type":
@@ -3271,7 +3426,7 @@ def verdict(firewall, chain, packet, doubts, depth=0):
             passed = target == "ACCEPT"
         elif target in firewall.chains and depth < 32:
             passed = verdict(firewall, target, packet, doubts, depth + 1)
-        elif target == "RETURN" and level != MAYBE:
+        elif target == "RETURN" and level in (SOME, YES):
             if level == YES:
                 return None
             doubts.add("some")
@@ -3284,7 +3439,7 @@ def verdict(firewall, chain, packet, doubts, depth=0):
                 doubts.add("some")
             if passed is not None or jump == ["-g"]:
                 return passed
-        elif level == MAYBE and passed is not None:
+        elif level == MAYBE and passed is not None or level == PICKED and passed:
             doubts.add(passed)
         elif passed:
             doubts.add("some")
@@ -3304,18 +3459,8 @@ def exposure(firewall, chain, packet):
     return "open" if passed else "limited" if "some" in doubts else "closed"
 
 
-def foreign_nftables(text):
-    """Есть ли запреты в таблицах nftables, которые ведёт не iptables. Их условий мы не разбираем, а блокировка отдельных адресов не в счёт."""
-    for table in re.findall(r"^table .*?(?=^table |\Z)", text, re.M | re.S):
-        head = re.match(r"table (\S+) (\S+)", table)
-        if head and "hook input" in table and not (head.group(1) in ("ip", "ip6") and head.group(2) in ("filter", "nat", "mangle", "raw", "security")):
-            if any("saddr" not in line for line in re.findall(r"^.*(?:\bdrop\b|\breject\b).*$", table, re.M)):
-                return True
-    return False
-
-
 class Network(NamedTuple):
-    """Сеть сервера глазами постороннего, по версиям IP: карта с выходом в интернет, адреса на ней, правила файрвола и порты Docker."""
+    """Сеть сервера глазами постороннего, по версиям IP: карта с выходом в интернет, адреса на ней, правила файрвола и порты, которые отправляют дальше."""
     card: dict
     addresses: dict
     # Какая сеть за какой картой.
@@ -3325,18 +3470,24 @@ class Network(NamedTuple):
 
 
 def redirects(nat):
-    """Порты, которые Docker перенаправил в контейнеры: (протокол, адрес сервера или пусто, порт) → (адрес контейнера, порт)."""
-    found = {}
-    for conditions, _, target, rest in nat.chains.get("DOCKER", ()):
-        given = dict(zip(conditions, conditions[1:]))
-        address, _, port = "".join(rest[1:2]).rpartition(":")
-        if target == "DNAT" and given.get("--dport", "").isdigit() and port.isdigit():
-            found[given.get("-p", ""), given.get("-d", "").split("/")[0], int(given["--dport"])] = address.strip("[]"), int(port)
+    """Порты, которые Docker и другие отправляют дальше, обычно в контейнер: (протокол, порт) → условия правил, новый адрес и порт."""
+    found, chains = collections.defaultdict(list), ["PREROUTING"]
+    for chain in chains:
+        for conditions, _, target, rest in nat.chains.get(chain, ()):
+            if target in nat.chains and target not in chains:
+                chains.append(target)
+            given = dict(zip(conditions, conditions[1:]))
+            address, _, port = "".join(rest[1:2]).rpartition(":")
+            if target == "DNAT" and given.get("--dport", "").isdigit() and port.isdigit():
+                found[given.get("-p", ""), int(given["--dport"])].append((conditions, address.strip("[]"), int(port)))
     return found
 
 
+ADDRESS = re.compile(r"^\d+: ([^\s@]+)\S* +inet6? ([\da-f.:]+)(?: peer [\da-f.:]+)?/(\d+)", re.M)
+
+
 def read_network(server):
-    """Network и то, чего не узнали."""
+    """Network без правил файрвола и то, чего не узнали."""
     card, addresses, nets, missed = {}, {4: [], 6: []}, [], []
     routes = [line.split() for line in server.read("/proc/net/route").splitlines()[1:]]
     for name, target, mask, _ in sorted(((r[0], r[1], r[7], int(r[6])) for r in routes if len(r) > 7), key=lambda r: r[3]):
@@ -3346,28 +3497,20 @@ def read_network(server):
         else:
             card.setdefault(4, name)
     with contextlib.suppress(Skip):
-        for address in dict.fromkeys(re.findall(r"\|-- (\S+)\n\s+/32 host LOCAL", server.read("/proc/net/fib_trie"))):
-            if card_of(nets, address) == card.get(4):
-                addresses[4].append(address)
-    with contextlib.suppress(Skip):
-        for words in (line.split() for line in server.read("/proc/net/if_inet6").splitlines()):
-            address = ipaddress.ip_address(bytes.fromhex(words[0]))
-            if address.is_global:
-                nets.append((ipaddress.ip_network(address), words[5]))
-                card.setdefault(6, words[5])
-                addresses[6].append(str(address))
-    firewall, ports = {}, {}
-    for version, program in ((4, "iptables"), (6, "ip6tables")):
-        try:
-            firewall[version] = parse_iptables(server.run(program, "-t", "filter", "-S"))
-            ports[version] = redirects(parse_iptables(server.run(program, "-t", "nat", "-S")))
-        except Skip as why:
-            missed.append(why)
-    with contextlib.suppress(Skip):
-        if foreign_nftables(server.run("nft", "list", "ruleset")):
-            missed.append(Skip("error", "на сервере свои правила nftables, их мы не разбираем"))
-            firewall = {}
-    return Network(card, addresses, nets, firewall, ports), missed
+        # У заглушки «дороги нет» назначение тоже нулевое, а карта — lo.
+        ways = [r for r in map(str.split, server.read("/proc/net/ipv6_route").splitlines()) if not int(r[0] + r[1], 16) and r[9] != "lo"]
+        card.update({6: way[9] for way in sorted(ways, key=lambda r: int(r[5], 16))[:1]})
+    try:
+        shown = server.run("ip", "-o", "address")
+    except Skip as why:
+        shown = ""
+        missed.append(why)
+    for name, address, width in ADDRESS.findall(shown):
+        nets.append((ipaddress.ip_network(f"{address}/{width}", strict=False), name))
+        known, version = ipaddress.ip_address(address), 6 if ":" in address else 4
+        if name == card.get(version) and not known.is_loopback and (version == 4 or known.is_global):
+            addresses[version].append(address)
+    return Network(card, addresses, nets, {}, {}), missed
 
 
 def card_of(nets, address):
@@ -3379,6 +3522,8 @@ def card_of(nets, address):
 class Socket(NamedTuple):
     proto: str
     address: str
+    # Одна карта, если программа слушает только её.
+    card: str
     port: int
     programs: list
 
@@ -3388,36 +3533,53 @@ def listening(text):
     for words in (line.split(None, 6) for line in text.splitlines()):
         address, _, port = words[4].rpartition(":") if len(words) > 4 else ("", "", "")
         if port.isdigit():
+            address, _, card = address.partition("%")
             programs = re.findall(r'\("(.*?)",pid=(\d+),fd=', words[6] if len(words) > 6 else "")
-            yield Socket(words[0], address.split("%")[0].strip("[]"), int(port), [(name, int(pid)) for name, pid in programs])
+            # Java пишет адрес IPv4 внутри IPv6, а придут на него по IPv4.
+            yield Socket(words[0], re.sub(r"^::ffff:(?=\d+\.)", "", address.strip("[]")), card.strip("[]"), int(port), [(name, int(pid)) for name, pid in programs])
 
 
-SEEN = ("local", "private", "closed", "unknown", "limited", "open")
+SEEN = ("local", "private", "closed", "limited", "unknown", "open")
+ANYWHERE = ("*", "0.0.0.0", "::")
+
+
+def passage(network, version, packet, docker):
+    """Пустят ли постороннего: слово из SEEN, и обошёл ли он файрвол — порт контейнера правила самого сервера не закрывают."""
+    firewall = network.firewall.get(version)
+    direct = exposure(firewall, "INPUT", packet)
+    for conditions, address, port in network.redirects.get(version, {}).get((packet.proto, packet.port), ()):
+        if fits(conditions, packet)[0] in (MAYBE, YES):
+            bridge = card_of(network.nets, address)
+            seen = exposure(firewall, "FORWARD", Packet(packet.proto, port, packet.came, address, bridge, packet.port)) if bridge else "unknown"
+            return seen, seen in ("limited", "open") and direct == "closed"
+    # Порт открыл Docker, а как — мы не нашли: запрету для самого сервера тут верить нельзя.
+    blind = docker and (packet.proto, packet.port) not in network.redirects.get(4, {})
+    return "unknown" if blind and direct in ("closed", "limited") else direct, False
+
+
+# У каждого адреса сервера могут быть свои правила. Больше бывает только у прокси, и там они одинаковые.
+MAX_ADDRESSES = 16
 
 
 def reach(network, version, sock, docker):
-    """Кому виден порт по этой версии IP: слово из SEEN. private — только внутренней сети, local — только самому серверу."""
+    """Кому виден порт по этой версии IP, см. passage. private — только внутренней сети, local — только самому серверу."""
     card = network.card.get(version, "")
-    addresses = network.addresses[version]
-    if sock.address in ("*", "0.0.0.0", "::"):
-        if version == 6 and not card:
-            return "local"
-    else:
+    if sock.card and card and sock.card != card:
+        return "local" if sock.card == "lo" else "private", False
+    addresses = network.addresses[version][:MAX_ADDRESSES] or [""]
+    if sock.address not in ANYWHERE:
         address = ipaddress.ip_address(sock.address)
         if address.is_loopback:
-            return "local"
+            return "local", False
         # Внутренний адрес на карте с интернетом бывает и у облаков: снаружи хостер меняет его на настоящий.
-        if address.is_link_local or not (address.is_global or card and card_of(network.nets, sock.address) == card):
-            return "private"
+        ours = address.is_global or card and card_of(network.nets, sock.address) == card
+        if address.is_link_local or address.is_multicast or not ours or version == 6 and not card:
+            return "private", False
         addresses = [sock.address]
-    firewall, ports = network.firewall.get(version), network.redirects.get(version, {})
-    target = ports.get((sock.proto, sock.address, sock.port)) or ports.get((sock.proto, "", sock.port))
-    if target:
-        bridge = card_of(network.nets, target[0]) or "docker0"
-        return exposure(firewall, "FORWARD", Packet(sock.proto, target[1], card, [target[0]], bridge, sock.port))
-    seen = exposure(firewall, "INPUT", Packet(sock.proto, sock.port, card, addresses))
-    # Docker умеет открывать порты и в обход iptables, поэтому запрету здесь не верим.
-    return "unknown" if docker and seen in ("closed", "limited") else seen
+    elif version == 6 and not card:
+        return "local", False
+    answers = [passage(network, version, Packet(sock.proto, sock.port, card, address), docker) for address in addresses]
+    return max(answers, key=lambda answer: SEEN.index(answer[0]))
 
 
 # Правила nftables: свои и те, что пишет firewalld. Переводим их в вид iptables, чтобы разбирать одним способом.
@@ -3580,19 +3742,19 @@ class Outside(NamedTuple):
     networks: List[Network]
     missed: List[Skip]
 
-    def before(self, version, proto, port):
-        """Что решают правила, до которых пакет доходит раньше всех."""
-        return min((exposure(n.firewall.get(version), "PREROUTING", Packet(proto, port, n.card.get(version, ""), n.addresses[version]))
-                    for n in self.networks if n.firewall.get(version)), key=SEEN.index, default="open")
+    def passes(self, version, proto, port, hooks=("PREROUTING", "INPUT")):
+        """Пустит ли файрвол к самому серверу, если не считать Docker."""
+        def one(network, hook):
+            # Адресов у сервера бывает несколько: хватит любого.
+            return max((exposure(network.firewall.get(version), hook, Packet(proto, port, network.card.get(version, ""), address))
+                        for address in network.addresses[version][:MAX_ADDRESSES] or [""]), key=SEEN.index)
+        return min((one(network, hook) for network in self.networks for hook in hooks), key=SEEN.index)
 
     def sees(self, version, sock, docker):
-        return min((self.before(version, sock.proto, sock.port), *(reach(network, version, sock, docker) for network in self.networks)), key=SEEN.index)
-
-    def passes(self, version, proto, port):
-        """Пустит ли файрвол к самому серверу, если не считать Docker."""
-        return min((self.before(version, proto, port),
-                    *(exposure(n.firewall.get(version), "INPUT", Packet(proto, port, n.card.get(version, ""), n.addresses[version])) for n in self.networks)),
-                   key=SEEN.index)
+        """Кому виден порт и обошёл ли он файрвол, см. reach. Запрет до подмены порта закрывает и контейнеры."""
+        answers = [reach(network, version, sock, docker) for network in self.networks]
+        seen = min((self.passes(version, sock.proto, sock.port, ["PREROUTING"]), *(seen for seen, _ in answers)), key=SEEN.index)
+        return seen, seen in ("limited", "open") and any(around for _, around in answers)
 
     @property
     def has_public_address(self):
@@ -3603,7 +3765,7 @@ class Outside(NamedTuple):
 def outside(server):
     def load():
         network, missed = read_network(server)
-        firewall, reasons, ruleset = dict(network.firewall), [], []
+        firewall, ports, reasons, extra = {}, {}, [], []
         try:
             ruleset = at({"nft": load_json(server.run("nft", "-j", "list", "ruleset"))}, "nft").get("nftables")
             if not isinstance(ruleset, list):
@@ -3611,23 +3773,28 @@ def outside(server):
         except Skip as why:
             ruleset = None
             reasons.append(why)
-        extra, known = [], []
         for version, program in ((4, "iptables"), (6, "ip6tables")):
+            if version == 6 and not network.card.get(6):
+                # Из интернета по IPv6 сюда не попасть, какими бы ни были правила.
+                firewall[version] = Firewall({}, {})
+                continue
             try:
-                firewall[version] = firewall.get(version) or parse_iptables(server.run(program, "-t", "filter", "-S"))
-                known.append(version)
+                firewall[version] = parse_iptables(server.run(program, "-t", "filter", "-S"))
+                ports[version] = redirects(parse_iptables(server.run(program, "-t", "nat", "-S")))
             except Skip as why:
                 reasons.append(why)
-                # Правила, которые iptables не понял или ставили без него, nft покажет сам. А без обеих программ файрволу взяться неоткуда.
-                if ruleset is not None or {why.reason for why in reasons} == {"absent"}:
-                    firewall[version] = Firewall({}, {})
-            others = nft_firewalls(ruleset or [], version, version in known)
+            others = nft_firewalls(ruleset or [], version, version in firewall)
+            # Правила, которые iptables не понял или ставили без него, nft покажет сам. А без обеих программ файрволу взяться неоткуда.
+            if version not in firewall and (ruleset is not None or {why.reason for why in reasons} == {"absent"}):
+                firewall[version] = Firewall({}, {})
             # Набор правил для IPv4 об IPv6 ничего не говорит, и наоборот.
-            extra += [network._replace(firewall={v: rules if v == version else Firewall({}, {}) for v in (4, 6)}) for rules in others]
+            extra += [{v: rules if v == version else Firewall({}, {}) for v in (4, 6)} for rules in others]
+        network = network._replace(redirects=ports)
         if ruleset is None and reasons[0].reason != "absent":
             # Запреты могли остаться там, куда мы не заглянули.
-            return Outside([network._replace(firewall=firewall), network._replace(firewall={})], [reasons[0]])
-        return Outside([network._replace(firewall=firewall), *extra], [] if len(firewall) == 2 else missed)
+            return Outside([network._replace(firewall=firewall), network], missed + reasons[:1])
+        missed += [why for why in reasons if why.reason != "absent"] if len(firewall) < 2 else []
+        return Outside([network._replace(firewall=rules) for rules in (firewall, *extra)], missed)
     return server.once("outside", load)
 
 
@@ -3656,6 +3823,15 @@ class Port(NamedTuple):
         return Evidence("port", str(self.number) + ("/udp" if self.proto == "udp" else ""), self.owner, ", ".join(filter(None, notes)))
 
 
+# Порты самого Docker: управление и связь между серверами. Контейнеров за ними нет.
+DOCKER_OWN = {2375, 2376, 2377, 7946}
+
+
+def opened_by_docker(program, port):
+    """Держит ли порт контейнера сам Docker. Без docker-proxy и в Swarm это делает dockerd."""
+    return program == "docker-proxy" or program == "dockerd" and port not in DOCKER_OWN
+
+
 def container_ports(container):
     """Что контейнер открыл на сервере: протокол, адрес, порт и порт внутри."""
     for inside_port, places in (at(container, "NetworkSettings").get("Ports") or {}).items():
@@ -3673,22 +3849,22 @@ def ports(server):
             for container in docker_containers(server):
                 for proto, address, number, inner in container_ports(container):
                     holders[proto, number] = container, inner
-                    found[proto, number].add((address, "", ""))
+                    found[proto, number].add((address, "", "", ""))
         for sock in listening(server.run("ss", "-H", "-tulnp")):
             program, pid = min(sock.programs, key=lambda p: (p[1] == 1, p[1]), default=("", ""))
-            found[sock.proto, sock.port].add((sock.address, program, str(pid)))
+            found[sock.proto, sock.port].add((sock.address, sock.card, program, str(pid)))
         result = []
         for (proto, number), places in sorted(found.items(), key=lambda pair: (pair[0][1], pair[0][0])):
             container, inner = holders.get((proto, number), (None, number))
-            by_docker = container is not None or any(program == "docker-proxy" for _, program, _ in places)
-            seen = {4: "local", 6: "local"}
-            for address, _, _ in places:
+            by_docker = container is not None or any(opened_by_docker(program, number) for _, _, program, _ in places)
+            seen, around = {4: "local", 6: "local"}, False
+            for address, card, _, _ in places:
                 for version in (4, 6) if address == "*" else (6,) if ":" in address else (4,):
-                    sock = Socket(proto, address, number, [])
-                    seen[version] = max(seen[version], view.sees(version, sock, by_docker), key=SEEN.index)
+                    answer, passed_by = view.sees(version, Socket(proto, address, card, number, []), by_docker)
+                    seen[version] = max(seen[version], answer, key=SEEN.index)
+                    around = around or by_docker and passed_by
             best = max(seen.values(), key=SEEN.index)
-            around = by_docker and any(seen[v] in ("open", "limited") and view.passes(v, proto, number) == "closed" for v in seen)
-            _, program, pid = max(places, key=lambda place: (place[1] not in ("", "docker-proxy"), place[1], place[2]))
+            _, _, program, pid = max(places, key=lambda place: (place[2] not in ("", "docker-proxy"), place[2], place[3]))
             result.append(Port(proto, number, program, pid, container, inner, best, around, best == "open" and seen[4] in ("closed", "limited")))
         return result
     return server.once("ports", load)
@@ -4557,6 +4733,32 @@ def containers_setup(server):
 # Обновления.
 
 APT_INST = re.compile(r"^Inst (\S+)(?: \[([^\]]*)\])? \((\S+) ([^)]*)\)", re.M)
+# Без этих ключей apt пишет на диск: собранные кэши и журнал расчёта. Кэши всё равно соберёт, но в памяти.
+APT_QUIET = [part for name in ("Dir::Cache::pkgcache=", "Dir::Cache::srcpkgcache=", "Dir::Log::Planner=", "Dir::Log::Solver=", "Debug::NoLocking=1")
+             for part in ("-o", name)]
+
+
+def fixes(policy):
+    """Пакеты, для которых вышло исправление безопасности, — и тогда, когда поставится уже следующая, обычная версия."""
+    tables = re.findall(r"^(\S+):\n((?: .*\n?)+)", policy, re.M)
+    # Звёздочками отмечена установленная версия, выше неё — только новые.
+    return {name for name, table in tables if "-security" in table.partition("\n ***")[0].lower()}
+
+
+def upgrades(server):
+    """Обновления, которые ждут: имя, прежняя версия, новая и закрывает ли оно уязвимость. И то, чего о них не узнали."""
+    def load():
+        updates, missed = APT_INST.findall(server.run("apt-get", "-s", *APT_QUIET, "--with-new-pkgs", "upgrade", seconds=25)), []
+        urgent = {name for name, _, _, source in updates if "-security" in source.lower()}
+        rest = [name for name, *_ in updates if name not in urgent]
+        try:
+            urgent |= fixes(server.run("apt-cache", *APT_QUIET, "policy", "--", *rest, seconds=25)) if rest else set()
+        except Skip as why:
+            missed.append(why)
+        return [(name, old, version, name in urgent) for name, old, version, _ in updates], missed
+    return server.once("upgrades", load)
+
+
 REBOOT_DAYS = 30
 # До какого дня система бесплатно получает исправления безопасности.
 SUPPORTED = {("ubuntu", "18.04"): "2023-05-31", ("ubuntu", "20.04"): "2025-05-31", ("ubuntu", "22.04"): "2027-04-30", ("ubuntu", "24.04"): "2029-04-30",
@@ -4567,12 +4769,12 @@ LISTS_DAYS = 14
 def waiting_updates(server):
     """Сколько обновлений безопасности ещё не поставили."""
     try:
-        # Без ключей apt пишет на диск: собранный кэш пакетов и журнал расчёта. Кэш всё равно соберёт, но в памяти.
-        plan = server.run("apt-get", "-s", "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Log::Planner=", "-o", "Dir::Log::Solver=",
-                          "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade", seconds=25)
-        return sum("-security" in source.lower() for _, _, _, source in APT_INST.findall(plan))
+        updates, missed = upgrades(server)
+        if missed:
+            raise missed[0]
+        return sum(urgent for *_, urgent in updates)
     except Skip:
-        # apt из Ubuntu 22.04 не обходится без временных файлов. Но система и сама ведёт счёт: его показывают при входе по SSH.
+        # Система и сама ведёт счёт: его показывают при входе по SSH.
         with contextlib.suppress(Skip):
             text = server.read("/var/lib/update-notifier/updates-available")
             count = re.search(r"^(\d+) of these updates (?:is a|are) (?:standard )?security update", text, re.M)
@@ -4605,10 +4807,7 @@ def security_updates(server):
             "Обновления уже стоят, но ядро и часть программ работают старые, с известными дырами.",
             "Выбрать спокойное время и сначала проверить, что всё поднимется само: у контейнеров включён автозапуск (`docker update --restart unless-stopped ИМЯ`), службы включены (`systemctl is-enabled ИМЯ`), консоль в панели хостера "
             "открывается. Потом `reboot`.", [Evidence("file", "/run/reboot-required", detail=f"дней ждёт: {days}")])
-    settings = server.run("apt-config", "shell", "LISTS", "APT::Periodic::Update-Package-Lists", "SETUP", "APT::Periodic::Unattended-Upgrade")
-    automatic = len(re.findall(r"^(?:LISTS|SETUP)='[1-9]", settings, re.M)) == 2
-    with contextlib.suppress(Skip):
-        automatic = automatic and "install ok installed" in server.run("dpkg-query", "-W", "-f=${Status}", "unattended-upgrades", ok=(0, 1))
+    automatic = updates_itself(server)
     age = None
     for path in ("/var/lib/apt/periodic/update-success-stamp", "/var/lib/apt/lists/partial"):
         with contextlib.suppress(Skip):
@@ -4628,7 +4827,8 @@ def security_updates(server):
         yield Finding(
             "updates.manual", "high" if waiting or age is None or age > LISTS_DAYS else "low", "Обновления безопасности не ставятся сами",
             "О новых дырах в программах узнают все сразу, и боты пробуют их в первые же дни. Без автоматических обновлений сервер остаётся с ними, пока о нём не вспомнят.",
-            f"Поставить то, что накопилось: {install} Потом включить автоматические: `apt install unattended-upgrades` и `dpkg-reconfigure -plow unattended-upgrades`, ответить «да». "
+            f"Поставить то, что накопилось: {install} Потом включить автоматические: `apt install unattended-upgrades`, `dpkg-reconfigure -plow unattended-upgrades` — ответить «да» — "
+            "и `systemctl enable --now apt-daily.timer apt-daily-upgrade.timer`. "
             "Сам сервер при этом не перезагружается.",
             [Evidence("packages", "обновления безопасности", detail=state)])
     elif waiting and age is not None and age > LISTS_DAYS:
@@ -4639,11 +4839,725 @@ def security_updates(server):
             [Evidence("packages", "обновления безопасности", detail=f"{state}, списки обновляли дней назад: {age}")])
 
 
+def as_number(text):
+    """Число из ответа программы. «[not set]» и наибольшее 64-битное у systemd значат, что считать нечего."""
+    return int(text) if re.fullmatch(r"\d{1,19}", text, re.A) else None
+
+
+def json_lines(text):
+    """Ответ по объекту JSON на строку. splitlines не годится: он делит и по знакам, которые бывают внутри сообщения."""
+    return [json.loads(line) for line in text.split("\n") if line.strip()]
+
+
+def blocks(text):
+    """Ответ systemctl show, по словарю на юнит. Поле из нескольких строк — одно значение с переводами строк."""
+    for part in text.split("\n\n"):
+        unit = {}
+        for key, equals, value in (line.partition("=") for line in part.splitlines()):
+            if equals:
+                unit[key] = unit[key] + "\n" + value if unit.get(key) else value
+        if unit.get("Id"):
+            yield unit
+
+
+UNIT_FIELDS = "Id,Description,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,SourcePath,"
+SERVICE_FIELDS = ("Result,Type,NRestarts,MemoryCurrent,ExecMainStatus,MainPID,TriggeredBy,ActiveEnterTimestampMonotonic,"
+                  "InactiveEnterTimestampMonotonic")
+TIMER_FIELDS = "Unit,TimersCalendar,TimersMonotonic,RandomizedDelayUSec,Persistent"
+
+
+UNIT_NAME = re.compile(r"(?!-)[\w:.\\@-]{1,250}\.(?:service|timer)", re.A)
+
+
+def show_units(server, fields, *names):
+    shown = server.run("systemctl", "show", "--all", "--no-pager", "--property=" + UNIT_FIELDS + fields, "--", *names)
+    # На ненайденный юнит обычно просто ссылаются другие. Но бывает, что файл удалили, а служба ещё работает.
+    return {u["Id"]: u for u in blocks(shown) if u.get("LoadState") != "not-found" or u.get("ActiveState") in ("active", "failed")}
+
+
+def describe_unit(unit):
+    """Описание службы или таймера. У запущенных через systemd-run это вся команда, а в ней бывают пароли."""
+    return "" if unit.get("FragmentPath", "").startswith("/run/systemd/transient/") else unit.get("Description", "")
+
+
+def units(server, kind, fields):
+    """Службы или таймеры по именам: загруженные и те выключенные, что поставил человек. Их systemd в память не берёт, а таймер часто забывают включить."""
+    loaded, ours = show_units(server, fields, "*." + kind), set()
+    # Все выключенные знает list-unit-files, но на него systemd тратит полсекунды процессора: перечитывает все папки.
+    for folder in ("/etc/systemd/system", "/usr/local/lib/systemd/system"):
+        with contextlib.suppress(Skip):
+            ours.update(server.names(folder))
+    with contextlib.suppress(Skip):
+        ours.update(os.path.basename(path) for path, package in owners(server).items() if package in added(server))
+    idle = sorted(name for name in ours if UNIT_NAME.fullmatch(name) and name.endswith("." + kind) and "@." not in name and name not in loaded)
+    return dict(loaded, **show_units(server, fields, *idle)) if idle else loaded
+
+
+def owners(server):
+    """Из какого пакета служба, таймер или задание cron: путь к файлу → пакет. Без /usr в начале: его пишут не все."""
+    def load():
+        listing = server.run("dpkg-query", "-S", "*/systemd/system/*.service", "*/systemd/system/*.timer", "/etc/cron.*", ok=(0, 1))
+        found = (re.match(r"(?!diversion )([^\s:,]+)[^/]*: (?:/usr)?(/.+)", line) for line in listing.splitlines())
+        return {m.group(2): m.group(1) for m in found if m}
+    with contextlib.suppress(Skip):
+        return server.once("owners", load)
+    return {}
+
+
+def created(server):
+    """Когда появился сервер: тогда же создали его ключи SSH. Что старше — пришло с образом хостера. Ноль — не узнали."""
+    def load():
+        keys = ["/etc/ssh/" + name for name in server.names("/etc/ssh") if re.fullmatch(r"ssh_host_\w+_key\.pub", name)]
+        return min(server.stat(path).st_mtime for path in keys or ["/etc/machine-id"])
+    with contextlib.suppress(Skip):
+        return server.once("created", load)
+    return 0
+
+
+def appeared(info):
+    """Когда файл положили на сервер. Время правки tar и wget сохраняют старое."""
+    return max(info.st_mtime, info.st_ctime)
+
+
+DPKG_INSTALL = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) install ([^\s:]+)(?::\S+)? <none> ", re.M)
+DPKG_LOG = re.compile(r"dpkg\.log(?:\.(\d+)(?:\.gz)?)?")
+
+
+def unpacked(server, path):
+    text = server.read(path, MAX_OUTPUT)
+    if not path.endswith(".gz"):
+        return text
+    try:
+        return zlib.decompressobj(31).decompress(text.encode("utf-8", "surrogateescape"), MAX_OUTPUT).decode("utf-8", "replace")
+    except zlib.error as e:
+        raise Skip("error", path) from e
+
+
+def added(server):
+    """Пакеты, которые поставили уже на этом сервере: имя → когда. Журналы dpkg хранятся год."""
+    def load():
+        logs = [m for m in map(DPKG_LOG.fullmatch, server.names("/var/log")) if m]
+        if not logs:
+            raise Skip("absent", "/var/log/dpkg.log")
+        start, moved, found = created(server), 0, {}
+        with contextlib.suppress(Skip):
+            moved = server.stat("/etc/localtime").st_mtime
+        for log in sorted(logs, key=lambda m: -int(m.group(1) or 0)):
+            for stamp_, name in DPKG_INSTALL.findall(unpacked(server, "/var/log/" + log.group())):
+                written = time.strptime(stamp_, "%Y-%m-%d %H:%M:%S")
+                at = time.mktime(written)
+                # В журнале местное время. Если часовой пояс сменили уже на живом сервере, до этого там было UTC.
+                if moved > start:
+                    at = max(at, min(calendar.timegm(written), moved))
+                if at >= start:
+                    found[name] = int(at)
+        return found
+    return server.once("added", load)
+
+
+def origin(server, name, path):
+    """Откуда служба или задание и какой у неё пакет: airlok, added — из пакета, который поставили уже на этом сервере, manual — сделали руками, system."""
+    package = owners(server).get(re.sub("^/usr(?=/)", "", path), "")
+    if package:
+        with contextlib.suppress(Skip):
+            return "added" if package in added(server) else "system", package
+        return "system", package
+    if name.startswith("airlok"):
+        return "airlok", ""
+    if name.startswith("snap."):
+        return "added", "snap"
+    # В /run службы кладут сами программы при загрузке. Человек запускает их там только через systemd-run.
+    if not path or path.startswith("/dev/") or path.startswith("/run/") and not path.startswith("/run/systemd/transient/"):
+        return "system", ""
+    with contextlib.suppress(Skip):
+        # Файл старше сервера положил хостер, когда готовил образ.
+        return "manual" if appeared(server.stat(path)) >= created(server) else "system", ""
+    return "manual", ""
+
+
+@check("list_services", "Список служб", by_request=True)
+def list_services(server):
+    # Обычные отметки времени systemd пишет словами и в разных версиях по-разному, поэтому берём время от загрузки.
+    booted = time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)
+    for name, unit in sorted(units(server, "service", SERVICE_FIELDS).items()):
+        whence, package = origin(server, name, unit.get("SourcePath") or unit.get("FragmentPath", ""))
+        entered = "ActiveEnterTimestampMonotonic" if unit.get("ActiveState") == "active" else "InactiveEnterTimestampMonotonic"
+        since = as_number(unit.get(entered, ""))
+        yield Item("services", {
+            "name": name, "about": describe_unit(unit), "state": unit.get("ActiveState", ""), "sub": unit.get("SubState", ""),
+            "loaded": unit.get("LoadState", ""), "autostart": unit.get("UnitFileState", ""), "kind": unit.get("Type", ""),
+            "restarts": as_number(unit.get("NRestarts", "")) or 0, "memory": as_number(unit.get("MemoryCurrent", "")),
+            "pid": as_number(unit.get("MainPID", "")) or None, "since": int(booted + since / 1e6) if since else None,
+            "result": unit.get("Result", ""), "code": as_number(unit.get("ExecMainStatus", "")) or 0, "timer": unit.get("TriggeredBy", ""),
+            "origin": whence, "package": package})
+
+
+class Job(NamedTuple):
+    """Задание cron. what — имя для списка: сама команда — только по клику, в ней бывают пароли."""
+    source: str
+    user: str
+    when: str
+    command: str
+    what: str
+    # Как о запуске пишет сам cron: у скрипта из cron.daily это строка crontab, которая запускает всю папку.
+    logged: str
+    # Почему cron его не запустит: name — в имени файла точка, mode — не те права или владелец, newline — последняя строка не закончена,
+    # shebang — у скрипта нет строки #!/bin/sh, when — cron не понимает время, user — нет такого пользователя, line — в файле есть другая
+    # строка с ошибкой, crontab — cron не читает /etc/crontab, а папку запускает строка оттуда.
+    broken: str = ""
+
+    @property
+    def id(self):
+        return hashlib.sha256("\0".join((self.source, self.user, self.when, self.command)).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+CRON_WORDS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0", "@daily": "0 0 * * *",
+              "@midnight": "0 0 * * *", "@hourly": "0 * * * *", "@reboot": ""}
+CRON_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+WEEKDAYS = "sun mon tue wed thu fri sat".split()
+CRON_PART = re.compile(r"(?:\*|([a-z\d]*)(?:([-~])([a-z\d]*))?)(?:(/)([a-z\d]*))?", re.A)
+CRON_LINE = re.compile(r"(@\w+|(?:[\w*,/~-]+[ \t]+){4}[\w*,/~-]+)(?:[ \t]+(\S.*))?[ \t]*", re.A)
+CRON_SIGNS = re.compile(r"[\d\s*,/~-]|(?:%s)[a-z]*" % "|".join(MONTHS + WEEKDAYS), re.A | re.I)
+CRON_VARIABLE = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s="']*)[ \t]*=""")
+CRON_FOLDERS = ("hourly", "daily", "weekly", "monthly")
+# Файлы с другими именами cron и run-parts молча пропускают: backup.sh в cron.daily не запустится никогда.
+CRON_FILE = re.compile(r"[\w-]+", re.A)
+LEFTOVER = re.compile(r"\..*|.*(?:~|\.dpkg-\w+|\.ucf-\w+|\.bak|\.old|\.disabled)")
+
+# После этих слов идёт не то, ради чего задание завели.
+GLUE = {"cd", "test", "[", "[[", "command", "export", "source", ".", "sleep", "true", ":", "set", "umask", "if", "then", "fi", "echo", "{", "}", "!"}
+# Обёртки: какие ключи у них со значением и сколько слов идёт до самой команды.
+WRAPPERS = {"nice": ("n", 0), "ionice": ("cnp", 0), "timeout": ("ks", 1), "flock": ("wE", 1), "sudo": ("ugh", 0), "env": ("u", 0),
+            "exec": ("a", 0), "nohup": ("", 0), "setsid": ("", 0), "chronic": ("", 0), "time": ("", 0)}
+RUNNERS = re.compile(r"(?:ba|da|z)?sh|python[\d.]*|node(?:js)?|php[\d.]*|perl|ruby|bun|deno")
+
+
+# Слова команды, как их видит оболочка: перенаправление, граница между командами или само слово, вместе с кавычками.
+SHELL_PARTS = re.compile(r"""(\d*[<>]+&?)|([;|&()\n]+)|((?:[^\s"'\\;|&()<>]|\\.|"(?:[^"\\]|\\.)*(?:"|\\?$)|'[^']*(?:'|$))+)""", re.S)
+
+
+def what_runs(command):
+    """Имя программы или скрипта, ради которого написана команда, без папки и без ключей."""
+    parts, aside = [[]], False
+    for redirect, divider, word in SHELL_PARTS.findall(command):
+        if divider:
+            parts.append([])
+        elif word and not aside:
+            parts[-1].append(re.sub(r"\\(.)|[\"']", r"\1", word))
+        aside = bool(redirect)
+    for words in parts:
+        while words:
+            name = os.path.basename(words[0])
+            if name in WRAPPERS:
+                keys, extra = WRAPPERS[name]
+                del words[0]
+                while words and (words[0].startswith("-") or "=" in words[0]):
+                    del words[:2 if len(words[0]) == 2 and words[0][1] in keys else 1]
+                del words[:extra]
+            elif "=" in words[0]:
+                del words[0]
+            elif name in GLUE or not name:
+                break
+            elif RUNNERS.fullmatch(name):
+                # После незнакомого ключа идёт его значение, а не скрипт, и это может быть пароль.
+                script = next((word for word in words[1:] if not re.fullmatch("-[uqnmBEIOS]+", word)), "-")
+                return name if script.startswith("-") or "=" in script else os.path.basename(script)
+            else:
+                return name
+    return ""
+
+
+def unread(server, path, text, user=""):
+    """Почему cron пропустит файл с заданиями: он не верит чужим и не читает файл, где не закончена последняя строка. user — чей это личный crontab."""
+    link, file = server.stat(path), server.stat(server.real(path))
+    if user:
+        known = re.search(r"^%s:[^:\n]*:(\d+):" % re.escape(user), server.read("/etc/passwd"), re.M)
+        strange = stat.S_ISLNK(link.st_mode) or stat.S_IMODE(file.st_mode) != 0o600 or known and file.st_uid not in (0, int(known.group(1)))
+    else:
+        strange = link.st_uid or file.st_uid or file.st_mode & 0o022
+    last = text.rpartition("\n")[2].strip()
+    return "mode" if strange or file.st_nlink > 1 else "newline" if last and not last.startswith("#") else ""
+
+
+def unrunnable(server, path):
+    """Почему не запустится скрипт из cron.daily и соседних папок."""
+    if not server.stat(server.real(path)).st_mode & 0o111:
+        return "mode"
+    # Без первой строки ядро не знает, чем выполнять файл, а сам cron оболочку здесь не зовёт.
+    return "" if server.read(path, 2, part=True) in ("#!", "\x7fE") else "shebang"
+
+
+def cron_field(text, low, high, names=()):
+    """Числа, которые подходят под одно поле расписания. None — любое на выбор cron, ValueError — такого поля он не примет."""
+    def number(word):
+        value = low + names.index(word) if word in names else int(word)
+        if not low <= value <= high:
+            raise ValueError(word)
+        return value
+
+    found, chance = set(), False
+    for part in text.lower().split(","):
+        parsed = CRON_PART.match(part)
+        first, dash, last, slash, step = parsed.groups()
+        start, stop = (low, high) if first is None else (number(first), number(last if dash else first))
+        # Шаг бывает только у промежутка: вместо 0/5 пишут */5.
+        if slash and (first is not None and not dash or not int(step)):
+            raise ValueError(part)
+        chance = chance or dash == "~"
+        found.update(range(start, stop + 1, int(step or 1)))
+        # Лишнее в конце cron молча пропускает, вместе с остатком поля.
+        if parsed.end() < len(part):
+            break
+    return None if chance else found
+
+
+def cron_times(when):
+    """Минуты, часы, числа, месяцы и дни недели. None — заранее не узнать, ValueError — такого расписания cron не примет."""
+    if when.startswith("@") and when not in CRON_WORDS:
+        raise ValueError(when)
+    if when == "@reboot":
+        return None
+    minutes, hours, days, months, weekdays = (
+        cron_field(text, low, high, names) for text, (low, high), names in zip(CRON_WORDS.get(when, when).split(), CRON_RANGES, ((), (), (), MONTHS, WEEKDAYS)))
+    if None in (minutes, hours, days, months, weekdays):
+        return None
+    return minutes, hours, days, months, {day % 7 for day in weekdays}
+
+
+def cron_table(text, users=None):
+    """Задания из файла cron: (когда, пользователь, команда, почему не запустится). И есть ли строки, в которых задания не узнать.
+
+    Из-за любой ошибки cron пропускает файл целиком. users — кто есть на сервере; у личного расписания None: там пользователя не пишут.
+    """
+    jobs, strange = [], False
+    for line in (line.lstrip(" \t") for line in text.split("\n")):
+        if not line or line.startswith("#") or CRON_VARIABLE.match(line):
+            continue
+        found = CRON_LINE.fullmatch(line)
+        # Полей меньше пяти — значит, вместо времени там уже кусок команды, а команды показываем только по клику.
+        if not found or not line.startswith("@") and CRON_SIGNS.sub("", found.group(1)):
+            strange = True
+            continue
+        when, command, user, broken = " ".join(found.group(1).split()), found.group(2) or "", "", ""
+        # Пустую команду в личном расписании cron терпит.
+        if users is None and not command:
+            continue
+        if users is not None:
+            user, *rest = re.split(r"[ \t]+", command, maxsplit=1)
+            if user in users or not users:
+                command = "".join(rest)
+            else:
+                user, broken = "", "user"
+        try:
+            cron_times(when)
+        except ValueError:
+            broken = "when"
+        jobs.append((when, user, command, broken or ("" if command else "line")))
+    if strange or any(broken for *_, broken in jobs):
+        jobs = [(when, user, command, broken or "line") for when, user, command, broken in jobs]
+    return jobs, strange
+
+
+def cron_jobs(server):
+    """Все задания cron и пропавшие по дороге части: чужой crontab без root не прочитать."""
+    jobs, missed, folders = [], [], {}
+
+    def seen(work, *args):
+        try:
+            return work(*args)
+        except Skip as why:
+            missed.extend([] if why.reason == "absent" else [why])
+
+    def names(folder):
+        return seen(server.names, folder) or []
+
+    # С anacron по этим папкам ходит он, и когда — crontab не знает.
+    anacron = bool(seen(server.stat, "/usr/sbin/anacron"))
+    users = set(re.findall(r"^([^:\n]+):", seen(server.read, "/etc/passwd") or "", re.M))
+    for path in ["/etc/crontab"] + ["/etc/cron.d/" + name for name in names("/etc/cron.d") if not LEFTOVER.fullmatch(name)]:
+        name, text = os.path.basename(path), seen(server.read, path) or ""
+        whole = "" if path == "/etc/crontab" or CRON_FILE.fullmatch(name) else "name"
+        whole = whole or seen(unread, server, path, text) or ""
+        table, strange = cron_table(text, users)
+        shown = len(jobs)
+        for when, user, command, broken in table:
+            folder = re.search(r"run-parts\b.*/etc/cron\.(\w+)", command)
+            if folder and path == "/etc/crontab":
+                folders[folder.group(1)] = when, command, "crontab" if whole or broken else ""
+            else:
+                jobs.append(Job(path, user, when, command, what_runs(command) if path == "/etc/crontab" else name, command, whole or broken))
+        if strange and len(jobs) == shown:
+            jobs.append(Job(path, "", "", "", name, "", whole or "line"))
+    for user in names("/var/spool/cron/crontabs"):
+        path = "/var/spool/cron/crontabs/" + user
+        text = seen(server.read, path) or ""
+        whole = seen(unread, server, path, text, user) or ""
+        for when, _, command, broken in cron_table(text)[0]:
+            jobs.append(Job(path, user, when, command, what_runs(command), command, whole or broken))
+    for folder in CRON_FOLDERS:
+        when, logged, spoiled = ("@" + folder, "", "") if anacron and folder != "hourly" else folders.get(folder, ("@" + folder, "", ""))
+        for name in (n for n in names("/etc/cron." + folder) if not LEFTOVER.fullmatch(n)):
+            path = "/etc/cron.%s/%s" % (folder, name)
+            broken = "" if CRON_FILE.fullmatch(name) else "name"
+            jobs.append(Job(path, "root", when, path, name, logged, broken or seen(unrunnable, server, path) or spoiled))
+    return jobs, missed
+
+
+def next_cron(when, now):
+    """Когда задание запустится в следующий раз. Ноль — никогда, None — заранее не узнать."""
+    try:
+        times = cron_times(when)
+    except ValueError:
+        return None
+    if not times:
+        return None
+    minutes, hours, days, months, weekdays = times
+    fields = CRON_WORDS.get(when, when).split()
+    # Если ограничены и число, и день недели, cron берёт любое из них.
+    both = not fields[2].startswith("*") and not fields[4].startswith("*")
+    start = datetime.datetime.fromtimestamp(now).replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+    # 29 февраля бывает раз в четыре года.
+    for day in (start.date() + datetime.timedelta(days=n) for n in range(4 * 366)):
+        by_date, by_week = day.day in days, day.isoweekday() % 7 in weekdays
+        if day.month not in months or not (by_date or by_week if both else by_date and by_week):
+            continue
+        for hour, minute in ((h, m) for h in sorted(hours) for m in sorted(minutes)):
+            moment = datetime.datetime(day.year, day.month, day.day, hour, minute)
+            if moment >= start:
+                return int(moment.timestamp())
+    return 0
+
+
+def in_journal(command):
+    """Команда, как её пишет в журнал cron: до первого %, остальное он подаёт ей на вход."""
+    text = re.sub(r"\\([\\%])", r"\1", re.match(r"(?:\\.|[^\\%])*\\?", command, re.S).group())
+    return "".join("\\%03o" % b if b > 126 else chr(b) for b in text.encode("utf-8", "surrogateescape")).replace("^I", "\t").strip()
+
+
+CRON_RECORDS = 3000
+
+
+def cron_runs(server):
+    """Когда cron запускал задания в последний раз, по журналу: (пользователь, команда) → время. И хватило ли записей, чтобы дойти до конца."""
+    records = json_lines(server.run(
+        "journalctl", "--identifier=CRON", r"--grep=CMD \(", "--reverse", f"--lines={CRON_RECORDS}", "--no-pager", "--output=json",
+        # Код 1 — ничего не нашли.
+        "--output-fields=MESSAGE", ok=(0, 1)))
+    runs = {}
+    for record in records:
+        started = re.fullmatch(r"(?:\[\d+\] )?\((\S+)\) CMD \((.*)\)", str(record.get("MESSAGE")).strip(), re.S)
+        if started:
+            # Табуляцию cron пишет как ^I.
+            runs.setdefault((started.group(1), started.group(2).replace("^I", "\t").strip()), int(record["__REALTIME_TIMESTAMP"]) // 10**6)
+    return runs, len(records) < CRON_RECORDS
+
+
+def timer_runs(server):
+    """Прошлый и следующий запуск таймеров: имя → (прошлый, следующий)."""
+    try:
+        listing = json.loads(server.run("systemctl", "list-timers", "--all", "--output=json", "--no-pager"))
+    except ValueError as e:
+        raise Skip("error", "когда запускались таймеры: этот systemd отвечает только таблицей") from e
+    return {timer["unit"]: tuple(int(timer.get(key) or 0) // 10**6 or None for key in ("last", "next")) for timer in listing}
+
+
+@check("list_schedule", "Расписание", by_request=True)
+def list_schedule(server):
+    jobs, missed = cron_jobs(server)
+    yield from missed
+    services, timers, ran, enough, planned = {}, {}, {}, True, {}
+    try:
+        timers = units(server, "timer", TIMER_FIELDS)
+        services = show_units(server, SERVICE_FIELDS, "cron.service", "crond.service", *sorted({u["Unit"] for u in timers.values() if u.get("Unit")}))
+        planned = timer_runs(server) if timers else {}
+    except Skip as why:
+        yield why
+    try:
+        ran, enough = cron_runs(server) if jobs else ({}, True)
+    except Skip as why:
+        yield why
+    # Без systemd не узнать, работает ли cron, а пугать зря нельзя.
+    asleep = bool(services) and not any(services.get(name, {}).get("ActiveState") == "active" for name in ("cron.service", "crond.service"))
+    now = time.time()
+    for job in jobs:
+        whence, package = origin(server, job.what, job.source)
+        last, broken, following = ran.get((job.user, in_journal(job.logged))), job.broken, None
+        if last and broken in ("when", "user", "line", "crontab"):
+            with contextlib.suppress(Skip):
+                # Запускалось уже после правки файла — значит, cron его понял, а не поняли мы.
+                file = server.stat(server.real("/etc/crontab" if broken == "crontab" else job.source))
+                broken = "" if last >= appeared(file) else broken
+        broken = broken or ("cron" if asleep else "")
+        if job.logged and not broken:
+            following = next_cron(job.when, now)
+            broken = "never" if following == 0 else ""
+        yield Item("cron", {
+            "id": job.id, "kind": "cron", "name": job.what, "about": "", "user": job.user, "source": job.source, "when": [job.when] if job.when else [],
+            "last": last, "next": following or None, "broken": broken,
+            "failed": False, "runs": "", "spread": "", "catch_up": False, "origin": whence, "package": package})
+    if not enough and any(job.logged and (job.user, in_journal(job.logged)) not in ran for job in jobs):
+        yield Skip("error", f"когда запускались редкие задания: посмотрели только последние {CRON_RECORDS} запусков")
+    for name, unit in sorted(timers.items()):
+        whence, package = origin(server, name, unit.get("FragmentPath", ""))
+        runs = unit.get("Unit", "")
+        service = services.get(runs, {})
+        last, following = planned.get(name, (None, None))
+        broken = "" if unit.get("ActiveState") == "active" else "file" if unit.get("LoadState") in ("bad-setting", "error") else "off"
+        yield Item("cron", {
+            "id": name, "kind": "timer", "name": name, "user": "", "source": unit.get("FragmentPath", ""),
+            "about": describe_unit(service if unit.get("Description") == name else unit),
+            "when": re.findall(r"\{ OnCalendar=(.*?) ;", unit.get("TimersCalendar", ""))
+            + re.findall(r"\{ (On\w+=.*?) ;", unit.get("TimersMonotonic", "")),
+            "last": last, "next": following, "broken": broken,
+            "failed": service.get("ActiveState") == "failed", "runs": runs,
+            "spread": "" if unit.get("RandomizedDelayUSec") in (None, "0") else unit["RandomizedDelayUSec"],
+            "catch_up": unit.get("Persistent") == "yes", "origin": whence, "package": package})
+
+
+def containers(server):
+    def load():
+        return json_lines(docker(server, "ps", "--all", "--no-trunc", "--format", "{{json .}}"))
+    return server.once("containers", load)
+
+
+def compose(container):
+    """Метки Docker Compose: проект, служба, папка."""
+    return dict(re.findall(r"(?:^|,)com\.docker\.compose\.(project|service|project\.working_dir)=([^,]*)", container.get("Labels", "")))
+
+
+PUBLISHED = re.compile(r"(?:^|, )(\S+):(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(\w+)")
+
+
+def published(server):
+    """Чьи порты открыл Docker: (протокол, порт) → контейнер."""
+    names = {}
+    with contextlib.suppress(Skip):
+        for container in containers(server):
+            for _, first, last, proto in PUBLISHED.findall(container.get("Ports", "")):
+                names.update({(proto, port): container.get("Names", "") for port in range(int(first), int(last or first) + 1)})
+    return names
+
+
+@check("list_ports", "Открытые порты", by_request=True)
+def list_ports(server):
+    output = server.run("ss", "-H", "-tulnp")
+    view = outside(server)
+    yield from view.missed
+    if not server.is_root:
+        yield Skip("no_root", "какая программа открыла порт")
+    names, rows = published(server), collections.defaultdict(list)
+    for sock in listening(output):
+        # Порты контейнеров держит docker-proxy, а если его выключили — сам dockerd.
+        holders = {name for name, _ in sock.programs}
+        container = names.get((sock.proto, sock.port), "") if holders & {"docker-proxy", "dockerd"} else ""
+        # У порта, который открыл systemd, служба видна рядом с ним, если уже запущена.
+        program, pid = min(sock.programs, key=lambda p: (p[1] == 1, p[1]), default=("", None))
+        rows[sock.port, sock.proto, container, program].append((pid, sock))
+    for (port, proto, container, program), found in sorted(rows.items()):
+        docker = bool(container) or opened_by_docker(program, port)
+        seen, around = {4: [], 6: []}, False
+        for _, sock in found:
+            for version in (4, 6) if sock.address == "*" else (6,) if ":" in sock.address else (4,):
+                # conmon держит порты контейнеров Podman.
+                answer, passed_by = view.sees(version, sock, docker or program == "conmon")
+                seen[version].append(SEEN.index(answer))
+                around = around or docker and passed_by
+        best = SEEN[max(seen[4] + seen[6])]
+        yield Item("ports", {
+            "port": port, "proto": proto, "program": program, "pid": found[0][0], "container": container, "docker": docker, "seen": best,
+            "addresses": [sock.address + ("%" + sock.card if sock.card and sock.address in ANYWHERE else "") for _, sock in found],
+            "only_ipv6": best in ("limited", "open") and bool(seen[4]) and max(seen[4]) <= SEEN.index("closed"),
+            # Файрвол этот порт закрывает, но Docker открыл его раньше, чем до файрвола дошла очередь.
+            "around_firewall": around})
+    # Порт 1 никто не открывает: если пускают и туда, файрвол не закрывает ничего. Пускает только своих — для остальных закрыт.
+    state = view.passes(4, "tcp", 1)
+    yield Item("facts", {"firewall": "closed" if state == "limited" else state})
+
+
+@check("list_containers", "Контейнеры", by_request=True)
+def list_containers(server):
+    for container in containers(server):
+        labels = compose(container)
+        yield Item("containers", {
+            "id": container.get("ID", "")[:12], "name": container.get("Names", ""), "image": container.get("Image", ""),
+            "state": container.get("State", ""), "status": container.get("Status", ""), "project": labels.get("project", ""),
+            "service": labels.get("service", ""), "folder": labels.get("project.working_dir", "")})
+
+
+@check("list_programs", "Программы", by_request=True)
+def list_programs(server):
+    listing = server.run(
+        "dpkg-query", "-W", "-f=${db:Status-Status}\t${Package}\t${Version}\t${Installed-Size}\t${binary:Summary}\n")
+    installed = {f[1]: f for f in (line.split("\t") for line in listing.splitlines()) if len(f) == 5 and f[0] == "installed"}
+    since = added(server)
+    helpers = set()
+    try:
+        helpers = set(re.findall(r"^Package: (\S+)\n(?:.+\n)*?Auto-Installed: 1$", server.read("/var/lib/apt/extended_states", MAX_OUTPUT), re.M))
+    except Skip as why:
+        yield why
+    ours = {name for name in since if name in installed}
+    for name in sorted(ours - helpers):
+        _, _, version, size, about = installed[name]
+        yield Item("packages", {"name": name, "source": "apt", "version": version, "size": (as_number(size) or 0) * 1024, "about": about, "at": since[name]})
+    start = created(server)
+    for folder, source in (("/usr/local/bin", "local"), ("/usr/local/sbin", "local"), ("/snap", "snap")):
+        with contextlib.suppress(Skip):
+            for name in server.names(folder):
+                at = int(appeared(server.stat(folder + "/" + name)))
+                if at >= start and not (source == "snap" and re.fullmatch(r"bin|README|bare|snapd|core\d*", name)):
+                    yield Item("packages", {"name": name, "source": source, "version": "", "size": None, "about": "", "at": at})
+    for folder in ("/usr/lib/node_modules", "/usr/local/lib/node_modules"):
+        with contextlib.suppress(Skip):
+            for name in server.names(folder):
+                inner = [name + "/" + part for part in server.names(folder + "/" + name)] if name.startswith("@") else [name]
+                for package in (p for p in inner if p not in ("npm", "corepack") and not p.startswith(".")):
+                    version = ""
+                    with contextlib.suppress(Skip):
+                        found = re.search(r'^\s*"version":\s*"([^"]+)"', server.read(f"{folder}/{package}/package.json"), re.M)
+                        version = found.group(1) if found else ""
+                    at = int(appeared(server.stat(folder + "/" + package)))
+                    yield Item("packages", {"name": package, "source": "npm", "version": version, "size": None, "about": "", "at": at})
+    facts = {"created_at": int(start) or None, "installed": len(installed), "came_along": len(ours & helpers),
+             # dpkg хранит журнал год: если самый старый на месте, раньше него могли быть и другие.
+             "log_full": "dpkg.log.12.gz" not in server.names("/var/log")}
+    yield Item("facts", facts)
+
+
+def updates_itself(server):
+    """Ставит ли сервер исправления безопасности сам: включено ли это в настройках, есть ли чем и работают ли оба таймера."""
+    told = dict(re.findall(r"^(\w+)='(.*)'$", server.run(
+        "apt-config", "shell", "ALL", "APT::Periodic::Enable", "LISTS", "APT::Periodic::Update-Package-Lists", "SETUP", "APT::Periodic::Unattended-Upgrade"), re.M))
+    timers = ("apt-daily.timer", "apt-daily-upgrade.timer")
+    states = show_units(server, "", *timers)
+    return (told.get("ALL", "1") != "0" and all(told.get(name, "0") != "0" for name in ("LISTS", "SETUP")) and "unattended-upgrade" in server.names("/usr/bin")
+            and all(states.get(name, {}).get("ActiveState") == "active" for name in timers))
+
+
+@check("list_updates", "Обновления", by_request=True)
+def list_updates(server):
+    facts = {"lists_at": None, "reboot": False, "reboot_since": None, "reboot_for": [], "auto_security": None}
+    # Отметку ставит update-notifier, а где его нет, время последнего обновления списков видно по папке загрузок.
+    for path in ("/var/lib/apt/periodic/update-success-stamp", "/var/lib/apt/lists/partial"):
+        with contextlib.suppress(Skip):
+            if any(name.endswith("Release") for name in server.names("/var/lib/apt/lists")):
+                facts["lists_at"] = facts["lists_at"] or int(server.stat(path).st_mtime)
+    with contextlib.suppress(Skip):
+        facts.update(reboot_since=int(server.stat("/run/reboot-required").st_mtime), reboot=True)
+        facts["reboot_for"] = sorted(set(server.read("/run/reboot-required.pkgs").split()))
+    with contextlib.suppress(Skip):
+        facts["auto_security"] = updates_itself(server)
+    yield Item("facts", facts)
+    updates, missed = upgrades(server)
+    yield from missed
+    for name, old, version, urgent in updates:
+        yield Item("updates", {"name": name, "from": old, "to": version, "security": urgent})
+
+
+DOCKER_SIZE = re.compile(r"([\d.]+)([kMGT]?)B")
+DOCKER_KINDS = {"Images": "images", "Containers": "containers", "Local Volumes": "volumes", "Build Cache": "cache"}
+
+
+def docker_bytes(text):
+    size = DOCKER_SIZE.match(text)
+    return int(float(size.group(1)) * 1000 ** " kMGT".index(size.group(2) or " ")) if size else None
+
+
+@check("list_disk", "Место на диске", by_request=True)
+def list_disk(server):
+    points = []
+    for point in disks(server):
+        try:
+            space = server.usage(point)
+        except Skip as why:
+            yield why
+            continue
+        points.append(point)
+        yield Item("disk", {"kind": "disk", "disk": point, "path": point, "bytes": space.used, "total": space.size, "free": space.free})
+    try:
+        for row in json_lines(docker(server, "system", "df", "--format", "{{json .}}", seconds=15)):
+            yield Item("disk", {
+                "kind": "docker", "disk": "/", "path": DOCKER_KINDS.get(row.get("Type"), ""), "bytes": docker_bytes(row.get("Size", "")),
+                "count": as_number(str(row.get("TotalCount", "")))})
+    except Skip as why:
+        if why.reason != "absent":
+            yield why
+    for point in points:
+        sizes, big, complete = server.sizes(point)
+        # Мелочь никому не поможет, а папок тысячи.
+        floor = max(10 * 1024 * 1024, sizes[point] // 500)
+        for path, size in sorted(sizes.items()):
+            if size >= floor or path == point:
+                yield Item("disk", {"kind": "folder", "disk": point, "path": path, "bytes": size})
+        for size, path, changed in big:
+            yield Item("disk", {"kind": "file", "disk": point, "path": path, "bytes": size, "at": int(changed)})
+        if not complete:
+            yield Skip("timeout", f"{point}: посчитали не всё")
+
+
+KEY_BEGINS, KEY_ENDS = "-----BEGIN ", "-----END "
+
+
+def journal(server, unit, lines=MAX_LOG):
+    """Последние строки журнала службы, от старых к новым."""
+    output = server.run("journalctl", "--no-pager", "--output=json", "--output-fields=MESSAGE,PRIORITY", f"--lines={lines}", "--unit=" + unit)
+    rows = []
+    for record in json_lines(output):
+        text = record.get("MESSAGE", "")
+        # Строку не в UTF-8 journalctl отдаёт списком байт, а длиннее 4 КБ — не отдаёт.
+        if isinstance(text, list):
+            text = bytes(byte for byte in text if isinstance(byte, int)).decode("utf-8", "replace")
+        text = "(длинная строка, здесь не видна)" if text is None else text
+        rows.append((int(record["__REALTIME_TIMESTAMP"]) // 10**6, as_number(str(record.get("PRIORITY"))), text))
+    # Закрытый ключ печатают по строчке, и каждая по отдельности на ключ не похожа. Начало могло остаться выше.
+    inside = next((KEY_ENDS in text for _, _, text in rows if KEY_BEGINS in text or KEY_ENDS in text), False)
+    for at, level, text in rows:
+        inside = inside or KEY_BEGINS in text
+        yield {"at": at, "level": level, "text": "***" if inside else text}
+        inside = inside and KEY_ENDS not in text
+
+
+@check("show_service", "Служба", about="ИМЯ.service")
+def show_service(server, name):
+    # Имя попадёт в аргументы программы, поэтому пускаем только то, чем оно бывает у systemd.
+    if not UNIT_NAME.fullmatch(name):
+        raise Skip("absent", "такой службы нет")
+    fields = "Id,LoadState,ActiveState,ExecStart,User,WorkingDirectory,FragmentPath,DropInPaths"
+    unit = next(blocks(server.run("systemctl", "show", "--no-pager", "--property=" + fields, "--", name)), {})
+    if unit.get("LoadState", "not-found") == "not-found" and unit.get("ActiveState") not in ("active", "failed"):
+        raise Skip("absent", "такой службы нет")
+    yield Item("details", {
+        "command": "; ".join(re.findall(r"argv\[\]=(.*?) ; ignore_errors=", unit.get("ExecStart", ""))), "user": unit.get("User") or "root",
+        "folder": unit.get("WorkingDirectory", "").lstrip("!-"), "file": unit.get("FragmentPath", ""), "changes": unit.get("DropInPaths", "").split()})
+    yield from (Item("log", line) for line in journal(server, name))
+
+
+@check("show_cron", "Задание cron", about="НОМЕР")
+def show_cron(server, wanted):
+    job = next((job for job in cron_jobs(server)[0] if job.id == wanted), None)
+    if not job:
+        raise Skip("absent", "такого задания нет")
+    yield Item("details", {"command": job.command, "user": job.user, "folder": "", "file": job.source, "changes": []})
+
+
+@check("show_process", "Процесс", about="PID")
+def show_process(server, pid):
+    if not re.fullmatch(r"[1-9]\d{0,9}", pid, re.A):
+        raise Skip("absent", "такого процесса нет")
+    yield Item("details", {"command": server.read(f"/proc/{pid}/cmdline").strip("\0"), "user": "", "folder": "", "file": "", "changes": []})
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="checkup.py", description="Осмотр сервера: только читает, ничего не меняет и никуда не отправляет.")
     parser.add_argument("--json", action="store_true", help="отчёт в JSON")
+    parser.add_argument("--only", metavar="ИМЯ[,ИМЯ]", default="", help="только эти проверки; списки служб, портов и прочего видны только в JSON")
+    parser.add_argument("subject", nargs="?", default="", metavar="О ЧЁМ", help="имя службы или номер процесса для show_*, после --")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
+    try:
+        checks = choose(args.only, args.subject)
+    except ValueError as e:
+        parser.error(str(e))
     if not os.path.isdir("/proc/self/fd"):
         print("Осмотр работает только на Linux с папкой /proc. Запустите его на сервере, а не на своём компьютере.", file=sys.stderr)
         return 1
@@ -4655,11 +5569,11 @@ def main(argv=None):
 
     started = time.monotonic()
     try:
-        events = examine(CHECKS, notice=notice)
+        events = examine(checks, notice=notice)
     finally:
         if progress:
             print("\r\x1b[K", end="", file=sys.stderr, flush=True)
-    report = assemble(events, os.geteuid() == 0, int((time.monotonic() - started) * 1000))
+    report = assemble(events, os.geteuid() == 0, int((time.monotonic() - started) * 1000), MAX_ASKED if args.only else MAX_ITEMS)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

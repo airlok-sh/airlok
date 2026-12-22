@@ -920,6 +920,34 @@ dashboard_fetch() {{ echo "$2" >>{t}/urls; cp "${{4#@}}" {t}/body; cat {t}/code;
         self.assertTrue(values <= set(range(10, 16)) and len(values) > 1, values)
 
 
+@unittest.skipUnless(server_shell(), "нужны bash 4+ и GNU coreutils, как на сервере")
+class RestTest(unittest.TestCase):
+    """Сервер подключили заново: агент, которому дашборд отказал, не досыпает свои минуты."""
+
+    def rest(self, on_sleep=":"):
+        func = re.search(r"^rest\(\) \{\n.*?^\}$", SOURCE, re.S | re.M).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = f"""{func}
+DASHBOARD_CONF={tmp}/dashboard.env SELF={tmp}/agent.sh; echo old >"$DASHBOARD_CONF"; echo old >"$SELF"
+sleep() {{ SECONDS=$((SECONDS + $1)); {on_sleep}; }}
+SECONDS=0; rest 302; echo "$SECONDS"
+"""
+            return int(subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_sleeps_the_whole_time(self):
+        self.assertIn(self.rest(), range(302, 305))
+
+    def test_new_token_or_code_wakes(self):
+        for name in ("DASHBOARD_CONF", "SELF"):
+            wake = f'((SECONDS < 10)) || {{ echo new >"${name}.new"; mv "${name}.new" "${name}"; }}'
+            self.assertLess(self.rest(wake), 20, name)
+
+    def test_every_long_pause_of_the_agent(self):
+        text = re.search(r"^poll_once\(\) \{\n.*?^\}$", SOURCE, re.S | re.M).group(0)
+        self.assertEqual(text.count("rest "), 3)
+        self.assertEqual(re.findall(r"sleep (.*)", text), ["30", "5"])
+
+
 def term_tree(pid):
     """TERM процессу и всем его потомкам разом — как systemd всей группе службы."""
     out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout

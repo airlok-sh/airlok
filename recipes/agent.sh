@@ -1461,6 +1461,17 @@ side_poll() {
 	rm -f "$resp"
 }
 
+# rest СЕКУНДЫ — пауза, которую обрывают новый токен и новый код агента: сервер только что подключили заново, и человек
+# ждёт публикацию сейчас, а не через несколько минут.
+rest() {
+	local until=$((SECONDS + $1)) was
+	was=$(stat -c '%i %y' "$DASHBOARD_CONF" "$SELF" 2>/dev/null)
+	while ((SECONDS < until)); do
+		sleep $((until - SECONDS < 5 ? until - SECONDS : 5))
+		[[ $(stat -c '%i %y' "$DASHBOARD_CONF" "$SELF" 2>/dev/null) == "$was" ]] || return 0
+	done
+}
+
 # poll_once — один шаг основного цикла.
 poll_once() {
 	local resp=$RUN_DIR/next.json code started pause
@@ -1494,16 +1505,16 @@ poll_once() {
 		;;
 	401 | 403)
 		echo "дашборд не принимает токен сервера, следующая попытка через 5 минут"
-		sleep "$(jitter 300)"
+		rest "$(jitter 300)"
 		;;
 	404)
 		# Дашборд без команд для агента: проверим, не обновился ли он.
-		sleep "$(jitter 300)"
+		rest "$(jitter 300)"
 		;;
 	*)
 		pause=$(jitter "$BACKOFF")
 		echo "дашборд недоступен (код ${code}), повтор через ${pause} с"
-		sleep "$pause"
+		rest "$pause"
 		BACKOFF=$((BACKOFF * 2 > 300 ? 300 : BACKOFF * 2))
 		;;
 	esac

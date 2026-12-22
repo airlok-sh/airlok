@@ -12,6 +12,7 @@ import { DeviceError, deviceCommand } from './device.js'
 import { DomainError, domainCommand } from './domain.js'
 import { EnvError, envCommand } from './env.js'
 import { checkFiles, homeProblem, listFiles, pack, PackError } from './pack.js'
+import { telemetryOn } from './progress.js'
 import { plural, serverCommand, ServerError, system } from './server.js'
 import { agents, detect, filesWithToken, homePath, onPath, setupAgents, SKILLS } from './setup.js'
 
@@ -77,6 +78,9 @@ const help = `Airlok — публикация проекта на хостинг
   --json            итог одной строкой JSON
   Если сервер ещё не пускает по ключу, CLI создаст ~/.ssh/airlok_ed25519 и положит его на сервер:
   пароль от сервера спросит ssh, один раз и только в терминале человека.
+  Дашборд показывает, на каком шаге подключение и почему оно остановилось: CLI отправляет ему шаг и код причины,
+  установщик — ещё систему, память и место на диске. Текста ошибок, адреса и имён в этих сообщениях нет.
+  Не отправлять: переменная окружения AIRLOK_TELEMETRY=off.
 
 Для device add:
   --name <имя>      название устройства (по умолчанию — имя компьютера)
@@ -89,7 +93,8 @@ const help = `Airlok — публикация проекта на хостинг
   --agents <список> каких агентов настроить: claude,codex,antigravity,cursor (по умолчанию — найденных)
   --yes             не спрашивать подтверждения
 
-Переменные окружения: AIRLOK_TOKEN — токен вместо входа (для CI), AIRLOK_URL — адрес дашборда.`
+Переменные окружения: AIRLOK_TOKEN — токен вместо входа (для CI), AIRLOK_URL — адрес дашборда, AIRLOK_TELEMETRY=off — не
+сообщать дашборду ход подключения сервера.`
 
 export const stageLabel = { source: 'Код', detect: 'Стек', install: 'Зависимости', build: 'Сборка', image: 'Образ', release: 'Публикация' }
 
@@ -267,7 +272,7 @@ export async function main(argv, io = makeIO(), env = process.env, sys = system)
         }
         if (positionals[1] === 'connect') s = await cliLoginSession(s, io, env)
         const home = env.HOME || env.USERPROFILE || homedir()
-        return await serverCommand(new Api(s.url, s.token), s.url, positionals[1], positionals.slice(2), opts, io, home, sys)
+        return await serverCommand(new Api(s.url, s.token), s.url, positionals[1], positionals.slice(2), { ...opts, telemetry: telemetryOn(env) }, io, home, sys)
       }
       case 'device': {
         let s = await session(env)

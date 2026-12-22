@@ -22,14 +22,14 @@ export class Api {
     this.fetch = fetchImpl
   }
 
-  async request(method, path, body, { raw = false, okStatuses = [] } = {}) {
+  async request(method, path, body, { raw = false, okStatuses = [], signal } = {}) {
     const headers = { 'User-Agent': USER_AGENT }
     if (this.token) headers.Authorization = `Bearer ${this.token}`
     if (body !== undefined && !raw) headers['Content-Type'] = 'application/json'
     if (raw) headers['Content-Type'] = 'application/gzip'
     let res
     try {
-      res = await this.fetch(this.url + path, { method, headers, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) })
+      res = await this.fetch(this.url + path, { method, headers, signal, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) })
     } catch (err) {
       throw new ApiError(0, 'network', `Нет связи с ${this.url}: ${err.cause?.code ?? err.message}`)
     }
@@ -133,13 +133,24 @@ export class Api {
     return this.request('GET', '/api/cli/v1/servers').then((r) => r.data.servers)
   }
 
-  // createServer и rotateServerToken отдают токен агента: он нужен только установщику на сервере.
-  createServer(name) {
-    return this.request('POST', '/api/cli/v1/servers', { name }).then((r) => r.data)
+  // createServer и rotateServerToken отдают токен агента: он нужен только установщику на сервере. installId — попытка
+  // подключить этот сервер, дальше действует номер из ответа.
+  createServer(name, installId = '') {
+    return this.request('POST', '/api/cli/v1/servers', { name, ...(installId && { install_id: installId }) }).then((r) => r.data)
   }
 
-  rotateServerToken(id) {
-    return this.request('POST', `/api/cli/v1/servers/${encodeURIComponent(id)}/token`).then((r) => r.data)
+  rotateServerToken(id, installId = '') {
+    return this.request('POST', `/api/cli/v1/servers/${encodeURIComponent(id)}/token`, installId ? { install_id: installId } : undefined).then((r) => r.data)
+  }
+
+  // beginInstall заводит попытку подключить сервер, которого в дашборде ещё нет, и возвращает её номер.
+  beginInstall(signal) {
+    return this.request('POST', '/api/cli/v1/server-installs', undefined, { signal }).then((r) => r.data?.install_id)
+  }
+
+  // installEvent дописывает попытке событие. Право на это даёт её номер, вход CLI туда не отправляем.
+  installEvent(event, signal) {
+    return new Api(this.url, '', this.fetch).request('POST', '/install/v1/events', event, { signal })
   }
 
   // Обновления системы на сервере: action — upgrade или reboot. Выполняет агент сервера.

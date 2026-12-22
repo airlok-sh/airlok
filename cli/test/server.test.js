@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { execFile, spawn } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 import { main } from '../src/main.js'
-import { defaultName, installCommand, installFailure, parseTarget, osUpdatesText, sshFailure } from '../src/server.js'
+import { withProgress } from '../src/progress.js'
+import { defaultName, installCommand, installFailure, installInput, parseTarget, osUpdatesText, sshFailure, system } from '../src/server.js'
 
 test('parseTarget', () => {
   assert.deepEqual(parseTarget('1.2.3.4'), { user: 'root', host: '1.2.3.4', dest: 'root@1.2.3.4' })
@@ -28,13 +32,17 @@ const FETCH =
   `command -v curl >/dev/null 2>&1 || { echo 'airlok: на сервере нет curl' >&2; exit 96; }; ` +
   `s=$(curl -fsSL https://airlok.ru/install.sh) && [ -n "$s" ] || { echo 'airlok: не скачался установщик https://airlok.ru/install.sh' >&2; exit 97; }; `
 
+// Номер попытки установщик читает из stdin первой строкой.
+const RUN = 'bash -c "read -r AIRLOK_INSTALL_ID; $s" install'
+
 test('installCommand never carries the token and checks what goes into the shell', () => {
-  assert.equal(installCommand('https://app.airlok.ru'), `${FETCH}bash -c "$s" install https://app.airlok.ru`)
+  assert.equal(installCommand('https://app.airlok.ru'), `${FETCH}${RUN} https://app.airlok.ru`)
   assert.equal(
     installCommand('https://app.airlok.ru', { letsencrypt: true, email: 'a@b.ru', keysOnly: true, root: false }),
-    `${FETCH}sudo -n env AIRLOK_SSH_CONFIRM=cli bash -c "$s" install https://app.airlok.ru --letsencrypt a@b.ru --ssh-keys-only`,
+    `${FETCH}sudo -n env AIRLOK_SSH_CONFIRM=cli ${RUN} https://app.airlok.ru --letsencrypt a@b.ru --ssh-keys-only`,
   )
-  assert.equal(installCommand('https://app.airlok.ru', { root: false }), `${FETCH}sudo -n bash -c "$s" install https://app.airlok.ru`)
+  assert.equal(installCommand('https://app.airlok.ru', { root: false }), `${FETCH}sudo -n ${RUN} https://app.airlok.ru`)
+  assert.equal(installCommand('https://app.airlok.ru', { telemetry: false }), `${FETCH}bash -c "export AIRLOK_TELEMETRY=off; $s" install https://app.airlok.ru`)
   assert.match(installCommand('http://localhost:8080', { letsencrypt: true }), /install http:\/\/localhost:8080 --letsencrypt$/)
   assert.throws(() => installCommand('https://x.ru/$(id)'), /адрес дашборда/)
   assert.throws(() => installCommand('https://x.ru', { email: 'a@b.ru;id' }), /email/)
@@ -43,7 +51,7 @@ test('installCommand never carries the token and checks what goes into the shell
 test('installCommand passes the AI agent options and checks them', () => {
   assert.equal(
     installCommand('https://app.airlok.ru', { ai: 'claude,codex', aiSudo: true, aiBypass: true }),
-    `${FETCH}bash -c "$s" install https://app.airlok.ru --ai claude,codex --ai-sudo --ai-bypass`,
+    `${FETCH}${RUN} https://app.airlok.ru --ai claude,codex --ai-sudo --ai-bypass`,
   )
   assert.match(installCommand('https://app.airlok.ru', { ai: 'gemini' }), / --ai gemini$/)
   assert.throws(() => installCommand('https://x.ru', { ai: 'claude;id' }), /--ai/)
@@ -51,16 +59,39 @@ test('installCommand passes the AI agent options and checks them', () => {
   assert.throws(() => installCommand('https://x.ru', { aiSudo: true }), /только вместе с --ai/)
 })
 
-test('installFailure tells a missing curl and a failed download from the installer itself', () => {
-  assert.match(installFailure(96, 'airlok: на сервере нет curl', '1.2.3.4'), /нет curl.*apt install curl/)
-  assert.match(installFailure(97, 'curl: (6) Could not resolve host: airlok.ru\nairlok: не скачался установщик', '1.2.3.4'), /не смог скачать установщик.*DNS/)
-  assert.equal(installFailure(97, 'Ошибка: что-то в установщике', '1.2.3.4'), null, 'тот же код из install.sh — не про скачивание')
-  assert.equal(installFailure(1, 'airlok: что-то', '1.2.3.4'), null)
+test('installFailure tells a missing curl, a failed download and a sudo password from the installer itself', () => {
+  const root = parseTarget('root@1.2.3.4')
+  const ubuntu = parseTarget('ubuntu@1.2.3.4')
+  const problem = (...args) => {
+    const err = installFailure(...args)
+    return err && `${err.reasonCode}: ${err.message}`
+  }
+  assert.match(problem(96, 'airlok: на сервере нет curl', root), /^no_curl: .*нет curl.*apt install curl/)
+  assert.match(problem(97, 'curl: (6) Could not resolve host: airlok.ru\nairlok: не скачался установщик', root), /^no_installer: .*не смог скачать установщик.*DNS/)
+  assert.equal(problem(97, 'Ошибка: что-то в установщике', root), null, 'тот же код из install.sh — не про скачивание')
+  assert.equal(problem(1, 'airlok: что-то', root), null)
+  for (const line of ['sudo: a password is required', 'sudo: a terminal is required to read the password', 'sudo: interactive authentication is required']) {
+    assert.match(problem(1, line, ubuntu), /^sudo_password: У ubuntu sudo спрашивает пароль/, line)
+    assert.equal(problem(1, line, root), null)
+  }
+})
+
+test('installInput puts the attempt before the token', () => {
+  assert.equal(installInput('token', { installId: 'ID' }), 'ID\ntoken\n')
+  assert.equal(installInput('token'), '\ntoken\n', 'номера нет — строка пустая: установщик ждёт токен второй')
+  assert.equal(installInput('token', { telemetry: false, installId: 'ID' }), 'token\n')
 })
 
 test('sshFailure', () => {
   assert.equal(sshFailure('root@1.2.3.4: Permission denied (publickey,password).'), 'auth')
-  assert.equal(sshFailure('ssh: connect to host 1.2.3.4 port 22: Connection timed out'), 'network')
+  assert.equal(sshFailure('Permission denied, please try again.\nConnection closed by 1.2.3.4 port 22'), 'auth', 'пароль не подошёл, а потом вышло время')
+  // Последние два — Alpine и файрвол на своём компьютере.
+  for (const why of ['Connection timed out', 'Connection refused', 'No route to host', 'Network is unreachable', 'Host is unreachable', 'Permission denied']) {
+    assert.equal(sshFailure(`ssh: connect to host 1.2.3.4 port 22: ${why}`), 'network', why)
+  }
+  for (const line of ['ssh: Could not resolve hostname x.ru: Name does not resolve', 'Connection timed out during banner exchange', 'Connection closed by 1.2.3.4 port 22']) {
+    assert.equal(sshFailure(line), 'network', line)
+  }
   assert.equal(sshFailure('WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!'), 'hostkey')
   assert.equal(sshFailure('kex_exchange_identification: banner exchange'), 'other')
 })
@@ -70,8 +101,16 @@ function captureIO({ tty = false } = {}) {
   return io
 }
 
-async function fakeDashboard(servers = [], { devices = true } = {}) {
-  const state = { servers, created: [], rotated: [], devices: [], upgrades: [], osUpdates: null, afterUpgrade: { total: 0, security: 0, reboot_required: false } }
+// Номера попыток: до SSH и вместе с сервером — дашборд может выдать и другой.
+const FIRST = 'A'.repeat(26)
+const BOUND = 'B'.repeat(26)
+
+// installs: false — дашборд старше попыток подключения: ручек нет, в ответах номера нет.
+async function fakeDashboard(servers = [], { devices = true, installs = true } = {}) {
+  const state = {
+    servers, created: [], rotated: [], devices: [], upgrades: [], osUpdates: null, afterUpgrade: { total: 0, security: 0, reboot_required: false },
+    begun: 0, events: [], installIds: [], unknown: [],
+  }
   const server = createServer(async (req, res) => {
     const chunks = []
     for await (const c of req) chunks.push(c)
@@ -81,6 +120,22 @@ async function fakeDashboard(servers = [], { devices = true } = {}) {
       res.end(JSON.stringify(data))
     }
     const p = new URL(req.url, 'http://x').pathname
+    if (installs && p === '/api/cli/v1/server-installs' && req.method === 'POST') {
+      state.begun++
+      return send(201, { install_id: FIRST })
+    }
+    if (installs && p === '/install/v1/events' && req.method === 'POST') {
+      state.events.push(body)
+      state.eventHeaders = req.headers
+      await state.onEvent?.(body)
+      res.writeHead(state.eventStatus ?? 204)
+      return res.end()
+    }
+    // Номер в теле приходит при создании сервера и при новом токене.
+    const issued = () => {
+      state.installIds.push(body?.install_id)
+      return installs ? { install_id: BOUND } : {}
+    }
     if (p === '/api/cli/v1/token' && state.scopes) {
       const scope = state.scopes[req.headers.authorization]
       return scope ? send(200, { scope }) : send(401, { error: { code: 'unauthorized', message: 'x' } })
@@ -88,10 +143,11 @@ async function fakeDashboard(servers = [], { devices = true } = {}) {
     if (p === '/api/cli/v1/servers' && req.method === 'GET') return send(200, { servers: state.servers })
     if (p === '/api/cli/v1/servers' && req.method === 'POST') {
       state.createdWith = req.headers.authorization
+      if (state.createError) return send(409, { error: { code: state.createError, message: 'x' } })
       const s = { id: `id-${body.name}`, name: body.name, last_seen_at: null }
       state.servers.push(s)
       state.created.push(body.name)
-      return send(201, { server: s, agent_token: 'airlok_srv_secret' })
+      return send(201, { server: s, agent_token: 'airlok_srv_secret', ...issued() })
     }
     if (devices && p === '/api/cli/v1/devices' && req.method === 'POST') {
       const d = { id: `d-${body.name}`, name: body.name, public_key: body.public_key, server_ids: body.server_ids }
@@ -111,8 +167,9 @@ async function fakeDashboard(servers = [], { devices = true } = {}) {
     const rotate = /^\/api\/cli\/v1\/servers\/([^/]+)\/token$/.exec(p)
     if (rotate) {
       state.rotated.push(rotate[1])
-      return send(200, { server: state.servers.find((s) => s.id === rotate[1]), agent_token: 'airlok_srv_rotated' })
+      return send(200, { server: state.servers.find((s) => s.id === rotate[1]), agent_token: 'airlok_srv_rotated', ...issued() })
     }
+    state.unknown.push(p)
     send(404, { error: { code: 'not_found', message: p } })
   })
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
@@ -139,12 +196,15 @@ function fakeSystem(dash, replies) {
     },
     readFile: async () => 'ssh-ed25519 AAAA airlok@test\n',
     sleep: async () => {},
+    onInterrupt: () => () => {},
   }
 }
 
 async function home() {
   return mkdtemp(join(tmpdir(), 'airlok-home-'))
 }
+
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms))
 
 test('server connect with a working key installs without asking anything', async (t) => {
   const dash = await fakeDashboard()
@@ -160,9 +220,9 @@ test('server connect with a working key installs without asking anything', async
   assert.equal(probe.args.at(-1), 'true')
   assert.ok(probe.args.includes('BatchMode=yes'))
   assert.ok(!probe.args.includes('-i'), 'своего ключа Airlok ещё нет — пускают ключи человека')
-  assert.equal(install.input, 'airlok_srv_secret\n', 'токен идёт через stdin')
-  assert.ok(!install.args.join(' ').includes('airlok_srv_'), 'и не попадает в аргументы')
-  assert.equal(install.args.at(-1), `${FETCH}bash -c "$s" install ${dash.url} --letsencrypt`)
+  assert.equal(install.input, `${BOUND}\nairlok_srv_secret\n`, 'номер попытки и токен идут через stdin')
+  assert.doesNotMatch(install.args.join(' '), /airlok_srv_|A{26}|B{26}/, 'и не попадают в аргументы')
+  assert.equal(install.args.at(-1), `${FETCH}${RUN} ${dash.url} --letsencrypt`)
   assert.deepEqual(install.args.slice(-3, -1), ['--', 'root@1.2.3.4'])
 
   const res = JSON.parse(io.outLines[0])
@@ -235,7 +295,8 @@ test('server connect retries reuse a server that never came online', async (t) =
   assert.equal(await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: dir }, sys), 0, io.errLines.join('\n'))
   assert.deepEqual(dash.state.rotated, ['old'])
   assert.deepEqual(dash.state.created, [])
-  assert.equal(sys.calls[1].input, 'airlok_srv_rotated\n')
+  assert.deepEqual(dash.state.installIds, [FIRST], 'новый токен — с той же попыткой')
+  assert.equal(sys.calls[1].input, `${BOUND}\nairlok_srv_rotated\n`)
   assert.ok(sys.calls[0].args.includes(join(dir, '.ssh', 'airlok_ed25519')), 'свой ключ Airlok уже есть — входим с ним')
 
   dash.state.servers[0].last_seen_at = '2026-10-28T10:00:00Z'
@@ -287,9 +348,11 @@ test('server connect explains a failed install and a changed host key', async (t
   assert.equal(await main(['server', 'connect', '1.2.3.4'], failed, env, fakeSystem(dash, [{ code: 0 }, { code: 1, output: 'Ошибка: Airlok ставится на Ubuntu' }])), 1)
   assert.match(failed.errLines.join('\n'), /Ошибка: Airlok ставится на Ubuntu[\s\S]*Установка не закончилась/)
 
-  const changed = captureIO()
-  assert.equal(await main(['server', 'connect', '5.6.7.8'], changed, env, fakeSystem(dash, [{ code: 255, output: 'Host key verification failed.' }])), 1)
-  assert.match(changed.errLines.join('\n'), /ssh-keygen -R 5\.6\.7\.8/)
+  for (const [port, known] of [[[], '5.6.7.8'], [['--port', '22'], '5.6.7.8'], [['--port', '2222'], '"[5.6.7.8]:2222"']]) {
+    const changed = captureIO()
+    assert.equal(await main(['server', 'connect', '5.6.7.8', ...port], changed, env, fakeSystem(dash, [{ code: 255, output: 'Host key verification failed.' }])), 1)
+    assert.ok(changed.errLines.join('\n').includes(`ssh-keygen -R ${known}. `), port.join(' '))
+  }
 })
 
 test('server connect stops at once when the server cannot fetch the installer', async (t) => {
@@ -456,4 +519,254 @@ test('server connect stops before ssh when only a dashboard token is there', asy
     assert.match(io.errLines.join('\n'), /npx @airlok\/cli login/)
   }
   assert.deepEqual(dash.state.created, [])
+})
+
+const DENIED = { code: 255, output: 'root@1.2.3.4: Permission denied (publickey,password).' }
+// Так сервер отвечает адресу, с которого несколько раз ошиблись паролем: соединение закрыто ещё до ключей.
+const HUNG_UP = 'kex_exchange_identification: read: Connection reset by peer\nConnection reset by 1.2.3.4 port 22'
+
+// connect запускает server connect и возвращает, что дошло до дашборда.
+async function connect(t, { replies, dash: opts = {}, state = {}, tty = false, target = 'root@1.2.3.4', env = {} }) {
+  const dash = await fakeDashboard([], opts)
+  t.after(dash.close)
+  Object.assign(dash.state, state)
+  const io = captureIO({ tty })
+  const sys = fakeSystem(dash, replies)
+  const code = await main(['server', 'connect', target], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home(), ...env }, sys)
+  const events = dash.state.events.map((e) => [e.step, e.status, ...(e.reason ? [e.reason] : [])].join(' '))
+  return { code, events, state: dash.state, calls: sys.calls, err: io.errLines.join('\n') }
+}
+
+test('server connect tells the dashboard how far it got before the installer takes over', async (t) => {
+  const { code, events, state, calls, err } = await connect(t, { replies: [{ code: 0 }, { code: 0, online: true }] })
+  assert.equal(code, 0, err)
+  assert.ok(!JSON.stringify(calls.map((c) => c.args)).match(`${FIRST}|${BOUND}`), 'номера попытки в аргументах нет')
+  assert.equal(state.begun, 1)
+  assert.deepEqual(events, ['ssh started', 'ssh done'])
+  assert.deepEqual(state.installIds, [FIRST], 'сервер заводится с той же попыткой')
+  assert.ok(state.events.every((e) => e.install_id === FIRST && e.run === state.events[0].run && Number.isInteger(e.run) && e.run > 0))
+  assert.equal(state.eventHeaders.authorization, undefined, 'вход CLI с событиями не уходит')
+})
+
+test('server connect reports why it stopped with a code only', async (t) => {
+  const ok = { code: 0 }
+  const early = [
+    ['ssh_auth', { replies: [DENIED] }],
+    ['ssh_network', { replies: [{ code: 255, output: 'ssh: connect to host 1.2.3.4 port 22: Connection refused' }] }],
+    ['ssh_hostkey', { replies: [{ code: 255, output: 'Host key verification failed.' }] }],
+    ['unknown', { replies: [{ code: 255, output: 'Unable to negotiate with 1.2.3.4: no matching host key type found' }] }],
+    ['ssh_auth', { tty: true, replies: [DENIED, ok, DENIED] }],
+    ['ssh_auth', { tty: true, replies: [DENIED, ok, { code: 255, output: 'Connection closed by 1.2.3.4 port 22' }] }],
+    ['ssh_network', { tty: true, replies: [DENIED, ok, { code: 255, output: 'ssh: connect to host 1.2.3.4 port 22: Connection refused' }] }],
+    ['ssh_network', { tty: true, replies: [DENIED, ok, { code: 255, output: HUNG_UP }] }],
+    ['unknown', { tty: true, replies: [DENIED, { code: 1, output: 'Saving key failed' }] }],
+    ['unknown', { tty: true, replies: [DENIED, ok, ok, DENIED] }],
+  ]
+  // По SSH вошли, а дальше не вышло. Установщик о своём сбое сообщил сам: событие ssh после него дашборд не учитывает.
+  const late = [
+    ['unknown', { replies: [ok], state: { createError: 'name_taken' } }, FIRST],
+    ['unknown', { replies: [ok], state: { createError: 'server_limit' } }, FIRST],
+    ['no_curl', { replies: [ok, { code: 96, output: 'airlok: на сервере нет curl' }] }, BOUND],
+    ['no_installer', { replies: [ok, { code: 97, output: 'airlok: не скачался установщик' }] }, BOUND],
+    ['sudo_password', { target: 'ubuntu@1.2.3.4', replies: [ok, { code: 1, output: 'sudo: a password is required' }] }, BOUND],
+    ['unknown', { replies: [ok, { code: 1, output: 'Ошибка: Airlok ставится на Ubuntu' }] }, BOUND],
+  ]
+  let busy = 0
+  let overlap = false
+  const onEvent = async () => {
+    overlap ||= busy > 0
+    busy++
+    await pause(10)
+    busy--
+  }
+  for (const [reason, given, id = ''] of [...early, ...late]) {
+    const { code, events, state } = await connect(t, { ...given, state: { ...given.state, onEvent } })
+    const what = `${reason}: ${JSON.stringify(given.replies.at(-1))}`
+    assert.equal(code, 1, what)
+    assert.deepEqual(events, ['ssh started', ...(id ? ['ssh done'] : []), `ssh failed ${reason}`], what)
+    assert.equal(state.events.at(-1).install_id, id || FIRST, what)
+    for (const e of state.events) {
+      assert.deepEqual(Object.keys(e).filter((k) => !['install_id', 'run', 'step', 'status', 'reason', 'duration_sec'].includes(k)), [])
+      assert.ok(!JSON.stringify(e).includes(hostname()))
+    }
+  }
+  assert.equal(overlap, false, 'событие ждёт ответа на прежнее: «вошли», пришедшее после сбоя, его бы сняло')
+})
+
+test('server connect says why the dashboard did not take the server', async (t) => {
+  const refusals = {
+    name_taken: /Имя 1\.2\.3\.4 уже занято: .*--name/,
+    server_limit: /На вашем тарифе больше своих серверов не подключить/,
+    email_not_verified: /Подтвердите почту/,
+  }
+  for (const [createError, text] of Object.entries(refusals)) {
+    const { err } = await connect(t, { state: { createError }, replies: [{ code: 0 }] })
+    assert.match(err, text)
+  }
+})
+
+test('server connect does not blame the password when the server never asked for it', async (t) => {
+  const copied = async (output) => (await connect(t, { tty: true, replies: [DENIED, { code: 0 }, { code: 255, output }] })).err
+  assert.match(await copied('root@1.2.3.4: Permission denied (publickey).'), /пускает только по ключу/)
+  assert.match(await copied('Permission denied, please try again.\nroot@1.2.3.4: Permission denied (publickey,password).'), /Пароль не подошёл/)
+  assert.match(await copied('Connection closed by 1.2.3.4 port 22'), /не дождался пароля/)
+  assert.match(await copied(HUNG_UP), /только что отвечал, а теперь не пускает.*подождите минут десять/)
+})
+
+test('server connect works silently with a dashboard that has no attempts', async (t) => {
+  const { code, state, calls, err } = await connect(t, { dash: { installs: false }, replies: [{ code: 0 }, { code: 0, online: true }] })
+  assert.equal(code, 0, err)
+  assert.deepEqual(state.unknown.filter((p) => p.includes('install')), ['/api/cli/v1/server-installs'], 'событий без номера попытки нет')
+  assert.deepEqual(state.installIds, [undefined])
+  assert.equal(calls[1].input, '\nairlok_srv_secret\n')
+  assert.doesNotMatch(err, /404|not_found|server-installs/)
+})
+
+test('server connect survives a dashboard that refuses events or does not answer', async (t) => {
+  for (const eventStatus of [400, 404, 429, 500]) {
+    const { code, events, err } = await connect(t, { state: { eventStatus }, replies: [{ code: 0 }, { code: 0, online: true }] })
+    assert.equal(code, 0, err)
+    assert.equal(events.length, 2, 'отказ не повторяем')
+  }
+  const began = Date.now()
+  const { err } = await connect(t, { state: { onEvent: () => new Promise(() => {}) }, replies: [DENIED] })
+  assert.match(err, /пароль здесь ввести негде/)
+  assert.ok(Date.now() - began < 5_500, 'на все неотвеченные события — одни три секунды')
+})
+
+test('AIRLOK_TELEMETRY=off: no attempt, no events, and the installer is told too', async (t) => {
+  for (const value of ['off', '0', 'false']) {
+    const { code, state, calls, err } = await connect(t, { env: { AIRLOK_TELEMETRY: value }, replies: [{ code: 0 }, { code: 0, online: true }] })
+    assert.equal(code, 0, err)
+    assert.deepEqual([state.begun, state.events, state.installIds], [0, [], [undefined]])
+    assert.match(calls[1].args.at(-1), /; bash -c "export AIRLOK_TELEMETRY=off; \$s" install /)
+    assert.equal(calls[1].input, 'airlok_srv_secret\n')
+  }
+  const { state } = await connect(t, { env: { AIRLOK_TELEMETRY: 'off' }, replies: [DENIED] })
+  assert.deepEqual([state.begun, state.events], [0, []])
+  assert.equal((await connect(t, { env: { AIRLOK_TELEMETRY: 'on' }, replies: [DENIED] })).state.begun, 1)
+})
+
+// binDir — папка с подставными программами для PATH.
+async function binDir(scripts) {
+  const dir = await mkdtemp(join(tmpdir(), 'airlok-bin-'))
+  for (const [name, text] of Object.entries(scripts)) await writeFile(join(dir, name), `#!/bin/sh\n${text}\n`, { mode: 0o755 })
+  return dir
+}
+
+test('the install command hands over the attempt and the token but not through arguments or the environment', async () => {
+  const bin = await binDir({
+    // Установщик: что ему досталось и что видят другие.
+    curl: `cat <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+read -r token
+echo "id=\${AIRLOK_INSTALL_ID:-} telemetry=\${AIRLOK_TELEMETRY:-} token=$token args=$*"
+env | grep AIRLOK_INSTALL_ID || true
+tr '\\0' ' ' </proc/$$/cmdline 2>/dev/null || ps -o args= -p $$
+EOF`,
+    // sudo, который чистит окружение и переменных не разрешает.
+    sudo: '[ "$1" = -n ] || exit 1; shift; exec env -i PATH="$PATH" "$@"',
+  })
+  const run = async (opts, installId) => {
+    const child = promisify(execFile)('sh', ['-c', installCommand('https://app.airlok.ru', opts)], { env: { PATH: `${bin}:${process.env.PATH}` } })
+    child.child.stdin.end(installInput('TOKEN', { ...opts, installId }))
+    return (await child).stdout
+  }
+  for (const root of [true, false]) {
+    const out = await run({ root }, FIRST)
+    assert.match(out, new RegExp(`^id=${FIRST} telemetry= token=TOKEN args=https://app\\.airlok\\.ru\n`))
+    assert.equal(out.split(FIRST).length, 2, 'номер виден только установщику')
+    assert.match(await run({ root }, ''), /^id= telemetry= token=TOKEN /)
+    assert.match(await run({ root, telemetry: false }, FIRST), /^id= telemetry=off token=TOKEN /)
+  }
+})
+
+test('after Ctrl+C no command goes on or starts, and the last event is waited for', async () => {
+  const works = {
+    'пока идёт ssh': async (ssh, interrupt) => {
+      const running = ssh()
+      interrupt('SIGINT')
+      await running
+    },
+    'между командами': async (ssh, interrupt) => {
+      interrupt('SIGINT')
+      await ssh()
+    },
+  }
+  for (const [when, work] of Object.entries(works)) {
+    const log = []
+    let interrupt
+    let exit
+    const exited = new Promise((ok) => { exit = ok })
+    const sys = {
+      onInterrupt: (handler) => {
+        interrupt = handler
+        return () => log.push('сигналы больше не ловим')
+      },
+      exitBy: (signal) => {
+        log.push(signal)
+        exit()
+      },
+      run: async () => log.push('ssh'),
+    }
+    const api = {
+      beginInstall: async () => FIRST,
+      installEvent: async (e) => {
+        await pause(20)
+        log.push(e.reason ?? e.status)
+      },
+    }
+    withProgress(api, true, sys, async (progress, { run }) => {
+      await work(run, interrupt)
+      log.push('пошли дальше')
+    })
+    await pause(10)
+    interrupt('SIGINT')
+    await exited
+    await pause(50)
+    assert.deepEqual(log, [...(when === 'пока идёт ssh' ? ['ssh'] : []), 'started', 'interrupted', 'сигналы больше не ловим', 'SIGINT'], when)
+  }
+})
+
+test('a container that forbids signals still gets a quiet exit', { skip: process.platform === 'win32' }, (t) => {
+  t.mock.method(process, 'kill', () => { throw new Error('kill EACCES') })
+  const exit = t.mock.method(process, 'exit', () => {})
+  system.exitBy('SIGINT')
+  assert.deepEqual(exit.mock.calls.map((c) => c.arguments), [[1]])
+})
+
+test('Ctrl+C tells the dashboard before the program ends', { skip: process.platform === 'win32' }, async (t) => {
+  const dash = await fakeDashboard()
+  t.after(dash.close)
+  const dir = await home()
+  const log = join(dir, 'ssh.log')
+  // ssh ждёт пароль и умирает от того же Ctrl+C.
+  const bin = await binDir({ ssh: `echo "$@" >>${log}; exec sleep 30` })
+  const cli = fileURLToPath(new URL('../bin/airlok.js', import.meta.url))
+  const sshRuns = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').length - 1
+  for (const [i, signal] of ['SIGINT', 'SIGTERM', 'SIGHUP'].entries()) {
+    dash.state.events = []
+    // Своя группа процессов — как у команды в терминале: сигнал получают и CLI, и ssh.
+    const child = spawn(process.execPath, [cli, 'server', 'connect', 'root@1.2.3.4'], {
+      detached: true, stdio: ['ignore', 'ignore', 'pipe'],
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't' },
+    })
+    let err = ''
+    child.stderr.on('data', (c) => { err += c })
+    const ended = new Promise((ok) => child.on('close', (code, by) => ok({ code, by })))
+    dash.state.onEvent = async (e) => {
+      // npx шлёт тот же сигнал ещё раз, пока событие в пути.
+      if (e.status === 'failed') {
+        process.kill(child.pid, signal)
+        await pause(200)
+      }
+    }
+    for (let n = 0; n < 500 && await sshRuns() <= i; n++) await pause(20)
+    process.kill(-child.pid, signal)
+    assert.deepEqual(await ended, { code: null, by: signal }, err)
+    assert.deepEqual(dash.state.events.map((e) => [e.status, e.reason]), [['started', undefined], ['failed', 'interrupted']])
+    assert.equal(err, '', 'обрыв ssh — не ошибка подключения')
+  }
+  assert.equal(await sshRuns(), 3, 'после сигнала новых команд нет')
 })

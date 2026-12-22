@@ -9,8 +9,15 @@ import { dirname, join } from 'node:path'
 
 import { ApiError } from './api.js'
 import { deviceName, ensureDevice, findPublicKey, parsePublicKey } from './device.js'
+import { withProgress } from './progress.js'
 
-export class ServerError extends Error {}
+// reasonCode — код причины для дашборда (progress.js): объяснение по нему человек видит на экране подключения.
+export class ServerError extends Error {
+  constructor(message, reasonCode) {
+    super(message)
+    this.reasonCode = reasonCode
+  }
+}
 
 export const INSTALL_URL = 'https://airlok.ru/install.sh'
 const KEY_NAME = 'airlok_ed25519'
@@ -51,15 +58,17 @@ const NO_INSTALLER = 97
 const AI_TOOLS = /^(claude|codex|gemini)(,(claude|codex|gemini))*$/
 const AI_CONNECT = 'sudo /opt/airlok/recipes/ai-agent.sh connect'
 
-// installCommand — что выполнить на сервере. Токен в ней не участвует: он придёт через stdin.
+// installCommand — что выполнить на сервере. Токена и номера попытки в ней нет: строку команды видно в ps всю
+// установку, поэтому они приходят через stdin (installInput). Номер читается уже под sudo: передать переменную он
+// разрешает не везде.
 // Скрипт сначала скачивается в переменную: bash -c "$(curl …)" при сбое curl выполнил бы пустую
 // строку и вернул 0, будто установка прошла.
-export function installCommand(origin, { letsencrypt = false, email = '', keysOnly = false, root = true, ai = '', aiSudo = false, aiBypass = false } = {}) {
+export function installCommand(origin, { letsencrypt = false, email = '', keysOnly = false, root = true, ai = '', aiSudo = false, aiBypass = false, telemetry = true } = {}) {
   if (!ORIGIN.test(origin)) throw new ServerError(`Странный адрес дашборда: ${origin}`)
   if (email && !EMAIL.test(email)) throw new ServerError(`Это не похоже на email: ${email}`)
   if (ai && !AI_TOOLS.test(ai)) throw new ServerError(`--ai — список через запятую: claude, codex, gemini. Здесь: ${ai}`)
   if ((aiSudo || aiBypass) && !ai) throw new ServerError('--ai-sudo и --ai-bypass работают только вместе с --ai')
-  let run = `bash -c "$s" install ${origin}`
+  let run = `bash -c "${telemetry ? 'read -r AIRLOK_INSTALL_ID' : 'export AIRLOK_TELEMETRY=off'}; $s" install ${origin}`
   if (letsencrypt) run += email ? ` --letsencrypt ${email}` : ' --letsencrypt'
   if (ai) run += ` --ai ${ai}${aiSudo ? ' --ai-sudo' : ''}${aiBypass ? ' --ai-bypass' : ''}`
   // Вход по ключу CLI подтверждает сам (confirmKeysOnly): установщику не нужно звать человека во второе окно.
@@ -73,21 +82,39 @@ export function installCommand(origin, { letsencrypt = false, email = '', keysOn
   )
 }
 
-// installFailure — понятная причина, если до установщика дело не дошло; null — упал сам установщик.
-export function installFailure(code, output, host) {
-  if (!/airlok: /.test(output)) return null
-  if (code === NO_CURL) return `На ${host} нет curl, а без него установщик не скачать. Поставьте его (apt install curl) и запустите команду ещё раз.`
-  if (code === NO_INSTALLER) {
-    return `Сервер ${host} не смог скачать установщик ${INSTALL_URL}: ничего не установлено. Проверьте на сервере DNS и исходящий доступ в интернет (curl -I ${INSTALL_URL}) и запустите команду ещё раз.`
+// installInput — stdin команды установки: номер попытки, если он нужен (пустая строка — его нет), и токен.
+export const installInput = (token, { telemetry = true, installId = '' } = {}) => `${telemetry ? `${installId}\n` : ''}${token}\n`
+
+// installFailure — ошибка, если до установщика дело не дошло; null — упал сам установщик, о причине он сообщает сам.
+export function installFailure(code, output, { user, host }) {
+  if (code === NO_CURL && /airlok: /.test(output)) {
+    return new ServerError(`На ${host} нет curl, а без него установщик не скачать. Поставьте его (apt install curl) и запустите команду ещё раз.`, 'no_curl')
+  }
+  if (code === NO_INSTALLER && /airlok: /.test(output)) {
+    return new ServerError(
+      `Сервер ${host} не смог скачать установщик ${INSTALL_URL}: ничего не установлено. Проверьте на сервере DNS и исходящий доступ в интернет (curl -I ${INSTALL_URL}) и запустите команду ещё раз.`,
+      'no_installer',
+    )
+  }
+  // Последнее — sudo-rs из Ubuntu 26.04.
+  if (user !== 'root' && /sudo: (a (terminal|password)|interactive authentication) is required/.test(output)) {
+    return new ServerError(`У ${user} sudo спрашивает пароль. Подключитесь как root (server connect root@${host}) или разрешите ${user} sudo без пароля.`, 'sudo_password')
   }
   return null
 }
 
+// HUNG_UP — сервер закрыл соединение сразу, до ключей и пароля.
+const HUNG_UP = /exchange_identification/
+
+const BLOCKED = 'Если перед этим несколько раз ошиблись паролем, подождите минут десять: сервер на время перестаёт пускать.'
+
 // sshFailure — почему ssh не пустил, по его сообщению: от этого зависит, что советовать человеку.
 export function sshFailure(output) {
   if (/REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed/i.test(output)) return 'hostkey'
+  // До сервера не дошли. Причину каждая система пишет по-своему, а «Permission denied» здесь — запрет файрвола.
+  if (/connect to host \S+ port \d+:|Could not resolve/i.test(output)) return 'network'
   if (/Permission denied|Too many authentication failures|No more authentication methods/i.test(output)) return 'auth'
-  if (/Could not resolve|Connection refused|timed out|No route to host|Network is unreachable|Connection closed|Connection reset/i.test(output)) return 'network'
+  if (/timed out|Connection closed|Connection reset/i.test(output)) return 'network'
   return 'other'
 }
 
@@ -112,6 +139,22 @@ export const system = {
   },
   readFile: (path) => readFile(path, 'utf8'),
   sleep: (ms) => new Promise((ok) => setTimeout(ok, ms)),
+  // onInterrupt — handler узнаёт о Ctrl+C, закрытом терминале и остановке; возвращает, как перестать слушать.
+  onInterrupt(handler) {
+    const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+    signals.forEach((s) => process.on(s, handler))
+    return () => signals.forEach((s) => process.off(s, handler))
+  },
+  // exitBy завершает программу тем же сигналом: иначе npx и скрипт, который её запустил, не узнают о прерывании.
+  exitBy(signal) {
+    if (process.platform === 'win32') process.exit(1)
+    try {
+      process.kill(process.pid, signal)
+    } catch {
+      // В контейнере сигналы бывают запрещены.
+      process.exit(1)
+    }
+  },
 }
 
 function sshArgs(key, target, opts = {}) {
@@ -132,26 +175,27 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
   const name = opts.name ?? defaultName(target.host)
   if (!SERVER_NAME.test(name)) throw new ServerError('Имя сервера: буквы, цифры, пробелы, точки и дефисы, до 64 символов.')
   const ai = opts.ai ?? ''
+  const { telemetry } = opts
   const remote = installCommand(origin, {
     letsencrypt: Boolean(opts.letsencrypt || opts.email), email: opts.email ?? '', keysOnly: Boolean(opts['ssh-keys-only']), root: target.user === 'root',
-    ai, aiSudo: Boolean(opts['ai-sudo']), aiBypass: Boolean(opts['ai-bypass']),
+    ai, aiSudo: Boolean(opts['ai-sudo']), aiBypass: Boolean(opts['ai-bypass']), telemetry,
   })
   const echo = (chunk) => io.err(chunk.toString('utf8').replace(/\n$/, ''))
 
   const key = join(home, '.ssh', KEY_NAME)
-  const usedKey = await ensureAccess(target, key, port, io, sys, echo)
-
-  const server = await registerServer(api, name, opts.name ? '' : target.host)
-  io.err(`\nСтавлю Airlok на ${target.host} — несколько минут: Docker, nginx, файрвол, агент.\n`)
-  const install = await sys.run('ssh', [...sshArgs(usedKey, target, { port }), remote], { input: `${server.token}\n`, out: echo })
-  if (install.code !== 0) {
-    const early = installFailure(install.code, install.output, target.host)
-    if (early) throw new ServerError(early)
-    if (target.user !== 'root' && /sudo: a (terminal|password) is required/.test(install.output)) {
-      throw new ServerError(`У ${target.user} sudo спрашивает пароль. Подключитесь как root (server connect root@${target.host}) или разрешите ${target.user} sudo без пароля.`)
+  const { server, usedKey } = await withProgress(api, telemetry, sys, async (progress, sys) => {
+    const usedKey = await ensureAccess(target, key, port, io, sys, echo)
+    progress.done()
+    const server = await registerServer(api, name, opts.name ? '' : target.host, progress.id())
+    progress.use(server.installId)
+    io.err(`\nСтавлю Airlok на ${target.host} — несколько минут: Docker, nginx, файрвол, агент.\n`)
+    const install = await sys.run('ssh', [...sshArgs(usedKey, target, { port }), remote], { input: installInput(server.token, { telemetry, installId: progress.id() }), out: echo })
+    if (install.code !== 0) {
+      throw installFailure(install.code, install.output, target) ??
+        new ServerError(`Установка не закончилась (код ${install.code}): причина — в выводе выше. Команду можно запустить ещё раз, она продолжит с того же места.`)
     }
-    throw new ServerError(`Установка не закончилась (код ${install.code}): причина — в выводе выше. Команду можно запустить ещё раз, она продолжит с того же места.`)
-  }
+    return { server, usedKey }
+  })
 
   let keysOnly = false
   if (opts['ssh-keys-only']) keysOnly = await confirmKeysOnly(target, usedKey, port, io, sys)
@@ -302,13 +346,14 @@ async function ensureAccess(target, key, port, io, sys, echo) {
   const hasKey = Boolean(await stat(key).catch(() => null))
   const probe = await sys.run('ssh', [...sshArgs(hasKey ? key : '', target, { port }), 'true'])
   if (probe.code === 0) return hasKey ? key : ''
-  explainProbe(probe.output, target)
+  explainProbe(probe.output, target, port)
 
   if (!io.interactive) {
     throw new ServerError(
       `Сервер ${target.host} не пускает по ключу, а пароль здесь ввести негде.\n` +
         `Пусть человек один раз выполнит эту же команду в своём терминале (Терминал на macOS, PowerShell на Windows): ` +
         `ssh спросит пароль от сервера, дальше вход будет по ключу ${key}.`,
+      'ssh_auth',
     )
   }
   if (!hasKey) {
@@ -323,7 +368,21 @@ async function ensureAccess(target, key, port, io, sys, echo) {
   const add = 'read -r k; umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && { grep -qxF "$k" ~/.ssh/authorized_keys || printf "%s\\n" "$k" >> ~/.ssh/authorized_keys; }'
   const copy = await sys.run('ssh', [...sshArgs('', target, { port, batch: false }), add], { input: `${pub}\n`, out: echo })
   if (copy.code !== 0) {
-    if (sshFailure(copy.output) === 'auth') throw new ServerError('Пароль не подошёл. Его присылает хостер в письме о сервере или показывает в панели управления.')
+    if (sshFailure(copy.output) === 'auth') {
+      throw new ServerError(
+        /Permission denied \(publickey\)/.test(copy.output)
+          ? `Сервер ${target.host} пускает только по ключу, пароль он не спрашивает. Запустите команду на компьютере, с которого вы на него уже заходите, и под тем же пользователем: server connect <имя>@${target.host}.`
+          : 'Пароль не подошёл. Его присылает хостер в письме о сервере или показывает в панели управления.',
+        'ssh_auth',
+      )
+    }
+    // Пароля сервер ждёт около двух минут, а ssh узнаёт об этом, только когда его ввели.
+    if (/Connection (closed|reset)/i.test(copy.output) && !HUNG_UP.test(copy.output)) {
+      throw new ServerError('Сервер не дождался пароля и закрыл соединение. Найдите пароль — он в письме хостера о сервере или в панели управления — и запустите команду ещё раз.', 'ssh_auth')
+    }
+    if (sshFailure(copy.output) === 'network') {
+      throw new ServerError(`Сервер ${target.host} только что отвечал, а теперь не пускает. ${BLOCKED} Если нет — запустите команду ещё раз.`, 'ssh_network')
+    }
     throw new ServerError(`Не удалось положить ключ на сервер (код ${copy.code}).`)
   }
   const check = await sys.run('ssh', [...sshArgs(key, target, { port }), 'true'])
@@ -331,17 +390,21 @@ async function ensureAccess(target, key, port, io, sys, echo) {
   return key
 }
 
-function explainProbe(output, target) {
+function explainProbe(output, target, port) {
   switch (sshFailure(output)) {
     case 'auth':
       return
     case 'hostkey':
       throw new ServerError(
         `Ключ сервера ${target.host} не совпадает с тем, что этот компьютер помнит. Если сервер переустанавливали, ` +
-          `забудьте старый ключ: ssh-keygen -R ${target.host}. Если нет — не подключайтесь, это может быть подмена.`,
+          `забудьте старый ключ: ssh-keygen -R ${port && port !== 22 ? `"[${target.host}]:${port}"` : target.host}. Если нет — не подключайтесь, это может быть подмена.`,
+        'ssh_hostkey',
       )
     case 'network':
-      throw new ServerError(`Не достучаться до ${target.host} по SSH: проверьте адрес и что сервер включён.\n${output.trim()}`)
+      throw new ServerError(
+        `Не достучаться до ${target.host} по SSH: проверьте адрес и что сервер включён. ${BLOCKED}\n${output.trim()}`,
+        'ssh_network',
+      )
     default:
       throw new ServerError(`ssh не подключился к ${target.host}:\n${output.trim()}`)
   }
@@ -350,7 +413,8 @@ function explainProbe(output, target) {
 // registerServer заводит сервер в дашборде. Сервер, ни разу не выходивший на связь, — прошлая попытка:
 // ему выпускается новый токен вместо второй записи. Без --name сервер ищется и по адресу: его могли
 // переименовать, и вторая запись с новым токеном отключила бы прежнюю вместе с её приложениями.
-async function registerServer(api, name, address) {
+// installId — номер попытки, которая идёт сейчас; в ответе дашборда он может быть уже другим.
+async function registerServer(api, name, address, installId) {
   const servers = await api.servers()
   const byAddress = address ? servers.find((s) => s.public_ip === address) : undefined
   const existing = byAddress ?? servers.find((s) => s.name === name)
@@ -359,11 +423,20 @@ async function registerServer(api, name, address) {
     throw new ServerError(`${known} уже подключён к Airlok. Подключить другой сервер с этим адресом — задайте имя: --name <имя>.`)
   }
   try {
-    const created = existing ? await api.rotateServerToken(existing.id) : await api.createServer(name)
-    return { id: created.server.id, name: created.server.name, token: created.agent_token }
+    const created = existing ? await api.rotateServerToken(existing.id, installId) : await api.createServer(name, installId)
+    return { id: created.server.id, name: created.server.name, token: created.agent_token, installId: created.install_id }
   } catch (err) {
-    if (err instanceof ApiError && err.code === 'name_taken') throw new ServerError(`Имя ${name} уже занято: задайте другое через --name.`)
-    throw err
+    if (!(err instanceof ApiError)) throw err
+    switch (err.code) {
+      case 'name_taken':
+        throw new ServerError(`Имя ${name} уже занято: задайте другое через --name.`)
+      case 'server_limit':
+        throw new ServerError('На вашем тарифе больше своих серверов не подключить: удалите лишний в дашборде, в «Серверах», или смените тариф.')
+      case 'email_not_verified':
+        throw new ServerError('Подтвердите почту, чтобы подключить сервер: ссылка — в письме от Airlok. Отправить его ещё раз можно в дашборде.')
+      default:
+        throw err
+    }
   }
 }
 

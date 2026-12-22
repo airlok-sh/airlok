@@ -32,6 +32,7 @@ import re
 import resource
 import select
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -66,8 +67,8 @@ MAX_FILES = 1000000
 MAX_MATCHES = 5000
 # Сколько байт памяти, примерно, займёт очередь папок.
 MAX_QUEUE = 100 * 1024 * 1024
-MAX_RAW = 1024
-MAX_TEXT = 600
+MAX_RAW = 2048
+MAX_TEXT = 1500
 MAX_VALUE = 200
 MAX_EVIDENCE = 50
 MAX_ITEMS = 200
@@ -738,6 +739,11 @@ class Server:
         disk = self.access(point, lambda: os.statvfs(point))
         return Space((disk.f_blocks - disk.f_bfree) * disk.f_frsize, disk.f_bavail * disk.f_frsize, disk.f_files, disk.f_favail,
                      bool(disk.f_flag & os.ST_RDONLY))
+
+    def stat(self, path):
+        """Права и время файла. По ссылке не идём: за ней бывает отвалившийся диск."""
+        self.left()
+        return self.access(path, lambda: os.lstat(path))
 
     def mounts(self):
         return self.once("mounts", lambda: parse_mounts(self.read("/proc/self/mountinfo")))
@@ -3137,6 +3143,1500 @@ def odd_jobs(server):
             "Надёжнее перенести данные на новый сервер.",
             [Evidence("cron", source, detail=", ".join(sorted(signs))) for source, signs in sorted(found.items())], "likely")
     yield from planned.missed
+
+
+class Packet(NamedTuple):
+    """Первый пакет соединения от постороннего из интернета — для разбора правил iptables."""
+    proto: str
+    port: int
+    # Сетевая карта, через которую он пришёл. Пусто — не узнали.
+    came: str
+    # На какой адрес: у сервера их бывает несколько, а у контейнера он уже подменён Docker.
+    addresses: Sequence[str] = ()
+    # Мост контейнера, а пусто — пакет самому серверу.
+    leaves: str = ""
+    # Порт, в который стучались, пока Docker его не подменил.
+    asked: int = 0
+
+
+# Подходит ли пакет под условие: нет; только с некоторых адресов; такого условия мы не знаем; да. Из нескольких условий решает наименьшее.
+NO, SOME, MAYBE, YES = range(4)
+# Уточнения к другим условиям, сами ничего не решают.
+NEUTRAL = {"--comment", "--syn", "--set", "--limit", "--limit-burst", "--seconds", "--hitcount", "--name", "--mask", "--rsource", "--rdest",
+           "--connlimit-upto", "--connlimit-mask", "--connlimit-saddr", "--hashlimit-upto", "--hashlimit-burst", "--hashlimit-mode", "--hashlimit-name"}
+# Первого пакета это не касается: счётчики ещё пустые, а порт отправителя случайный.
+LATER = {"--update", "--rcheck", "--connlimit-above", "--hashlimit-above", "--sport", "--sports", "--icmp-type", "--icmpv6-type"}
+
+
+def holds(option, values, packet):
+    """Подходит ли пакет под одно условие правила iptables."""
+    value = values[0] if values else ""
+
+    def whether(answer):
+        return YES if answer else NO
+
+    if option in NEUTRAL:
+        return YES
+    if option in LATER:
+        return NO
+    if option == "-p":
+        return whether(value in (packet.proto, "all"))
+    if option in ("-i", "-o"):
+        card = packet.came if option == "-i" else packet.leaves
+        if option == "-i" and not card:
+            return MAYBE
+        return whether(card.startswith(value[:-1]) if card and value.endswith("+") else card == value)
+    if option in ("-s", "-d"):
+        net = ipaddress.ip_network(value, strict=False)
+        if not net.prefixlen:
+            return YES
+        if option == "-d":
+            return whether(any(ipaddress.ip_address(address) in net for address in packet.addresses))
+        # С частного адреса посторонний из интернета не придёт.
+        return SOME if net.is_global else NO
+    if option in ("--dport", "--dports", "--ports", "--ctorigdstport"):
+        port = packet.asked if option == "--ctorigdstport" else packet.port
+        spans = [span.partition(":") for span in value.split(",")]
+        return whether(any(int(low or 0) <= port <= int(high or (65535 if colon else low)) for low, colon, high in spans))
+    if option in ("--ctstate", "--state"):
+        return whether({"NEW", "DNAT"} & set(value.split(",")) - (set() if packet.asked else {"DNAT"}))
+    if option == "--dst-type":
+        return whether(("UNICAST" if packet.leaves else "LOCAL") in value.split(","))
+    if option in ("--src-type", "--pkt-type"):
+        return whether("UNICAST" in value.upper().split(","))
+    if option == "--ctdir":
+        return whether(value == "ORIGINAL")
+    if option == "--tcp-flags" and len(values) == 2:
+        return whether({"SYN"} & set(value.replace("ALL", "SYN").split(",")) == set(values[1].split(",")) - {"NONE"})
+    if option == "--src-range" or (option == "--match-set" and "src" in values[-1]):
+        return SOME
+    return MAYBE
+
+
+def fits(conditions, packet):
+    """Подходит ли пакет под все условия правила и есть ли исключения: «всем, кроме этого адреса»."""
+    level, spares, words = YES, False, collections.deque(conditions)
+    while words:
+        negated = words[0] == "!"
+        if negated:
+            words.popleft()
+        option, values = words.popleft(), []
+        # Комментарий бывает любым, и начинаться может тоже с дефиса.
+        while words and (option == "--comment" and not values or not words[0].startswith("-") and words[0] != "!"):
+            values.append(words.popleft())
+        if option == "-m":
+            continue
+        answer = holds(option, values, packet)
+        if negated:
+            spares = spares or answer == SOME
+            answer = {NO: YES, YES: NO, SOME: YES}.get(answer, answer)
+        level = min(level, answer)
+    return level, spares
+
+
+class Firewall(NamedTuple):
+    """Правила одной таблицы iptables: что делать, если ни одно не подошло, и правила по цепочкам — условия, -j или -g, цель и её ключи."""
+    policies: dict
+    chains: dict
+
+
+# Запрет одному адресу на постороннего не действует, а таких правил бывают десятки тысяч.
+BAN = re.compile(r"-A \S+ -s \S+ (?:-[pm] \S+ |--dports? \S+ )*-j (?:DROP|REJECT)\b")
+
+
+def parse_iptables(text):
+    policies, chains = {}, collections.defaultdict(list)
+    for line in (line for line in text.splitlines() if not BAN.match(line)):
+        words = shlex.split(line)
+        if words[:1] == ["-P"]:
+            policies[words[1]] = words[2]
+        elif words[:1] == ["-N"]:
+            chains[words[1]] = []
+        elif words[:1] == ["-A"]:
+            at = next((n for n, word in enumerate(words) if word in ("-j", "-g")), len(words))
+            chains[words[1]].append((words[2:at], words[at:at + 1], (words[at + 1:at + 2] or [""])[0], words[at + 2:]))
+    return Firewall(policies, dict(chains))
+
+
+PASSING = {"", "LOG", "NFLOG", "ULOG", "MARK", "CONNMARK", "CT", "SET", "AUDIT", "TRACE", "TCPMSS", "TOS", "DSCP"}
+
+
+def verdict(firewall, chain, packet, doubts, depth=0):
+    """Пропустит ли цепочка пакет: True, False или None — не решила. В doubts — ответы непонятных правил и "some", если пускают хоть кого-то."""
+    for conditions, jump, target, _ in firewall.chains.get(chain, ()):
+        level, spares = fits(conditions, packet)
+        if level == NO or target in PASSING:
+            continue
+        if target in ("ACCEPT", "DROP", "REJECT"):
+            passed = target == "ACCEPT"
+        elif target in firewall.chains and depth < 32:
+            passed = verdict(firewall, target, packet, doubts, depth + 1)
+        elif target == "RETURN" and level != MAYBE:
+            if level == YES:
+                return None
+            doubts.add("some")
+            continue
+        else:
+            doubts.update((True, False))
+            continue
+        if level == YES:
+            if spares and not passed:
+                doubts.add("some")
+            if passed is not None or jump == ["-g"]:
+                return passed
+        elif level == MAYBE and passed is not None:
+            doubts.add(passed)
+        elif passed:
+            doubts.add("some")
+    return None
+
+
+def exposure(firewall, chain, packet):
+    """Видно ли снаружи: open, closed, limited — только с некоторых адресов, unknown — правил мы не поняли."""
+    if not firewall:
+        return "unknown"
+    doubts = set()
+    passed = verdict(firewall, chain, packet, doubts)
+    if passed is None:
+        passed = firewall.policies.get(chain, "ACCEPT") == "ACCEPT"
+    if (not passed) in doubts:
+        return "unknown"
+    return "open" if passed else "limited" if "some" in doubts else "closed"
+
+
+def foreign_nftables(text):
+    """Есть ли запреты в таблицах nftables, которые ведёт не iptables. Их условий мы не разбираем, а блокировка отдельных адресов не в счёт."""
+    for table in re.findall(r"^table .*?(?=^table |\Z)", text, re.M | re.S):
+        head = re.match(r"table (\S+) (\S+)", table)
+        if head and "hook input" in table and not (head.group(1) in ("ip", "ip6") and head.group(2) in ("filter", "nat", "mangle", "raw", "security")):
+            if any("saddr" not in line for line in re.findall(r"^.*(?:\bdrop\b|\breject\b).*$", table, re.M)):
+                return True
+    return False
+
+
+class Network(NamedTuple):
+    """Сеть сервера глазами постороннего, по версиям IP: карта с выходом в интернет, адреса на ней, правила файрвола и порты Docker."""
+    card: dict
+    addresses: dict
+    # Какая сеть за какой картой.
+    nets: list
+    firewall: dict
+    redirects: dict
+
+
+def redirects(nat):
+    """Порты, которые Docker перенаправил в контейнеры: (протокол, адрес сервера или пусто, порт) → (адрес контейнера, порт)."""
+    found = {}
+    for conditions, _, target, rest in nat.chains.get("DOCKER", ()):
+        given = dict(zip(conditions, conditions[1:]))
+        address, _, port = "".join(rest[1:2]).rpartition(":")
+        if target == "DNAT" and given.get("--dport", "").isdigit() and port.isdigit():
+            found[given.get("-p", ""), given.get("-d", "").split("/")[0], int(given["--dport"])] = address.strip("[]"), int(port)
+    return found
+
+
+def read_network(server):
+    """Network и то, чего не узнали."""
+    card, addresses, nets, missed = {}, {4: [], 6: []}, [], []
+    routes = [line.split() for line in server.read("/proc/net/route").splitlines()[1:]]
+    for name, target, mask, _ in sorted(((r[0], r[1], r[7], int(r[6])) for r in routes if len(r) > 7), key=lambda r: r[3]):
+        if int(mask, 16):
+            address = ".".join(str(byte) for byte in bytes.fromhex(target)[::-1])
+            nets.append((ipaddress.ip_network(f"{address}/{bin(int(mask, 16)).count('1')}", strict=False), name))
+        else:
+            card.setdefault(4, name)
+    with contextlib.suppress(Skip):
+        for address in dict.fromkeys(re.findall(r"\|-- (\S+)\n\s+/32 host LOCAL", server.read("/proc/net/fib_trie"))):
+            if card_of(nets, address) == card.get(4):
+                addresses[4].append(address)
+    with contextlib.suppress(Skip):
+        for words in (line.split() for line in server.read("/proc/net/if_inet6").splitlines()):
+            address = ipaddress.ip_address(bytes.fromhex(words[0]))
+            if address.is_global:
+                nets.append((ipaddress.ip_network(address), words[5]))
+                card.setdefault(6, words[5])
+                addresses[6].append(str(address))
+    firewall, ports = {}, {}
+    for version, program in ((4, "iptables"), (6, "ip6tables")):
+        try:
+            firewall[version] = parse_iptables(server.run(program, "-t", "filter", "-S"))
+            ports[version] = redirects(parse_iptables(server.run(program, "-t", "nat", "-S")))
+        except Skip as why:
+            missed.append(why)
+    with contextlib.suppress(Skip):
+        if foreign_nftables(server.run("nft", "list", "ruleset")):
+            missed.append(Skip("error", "на сервере свои правила nftables, их мы не разбираем"))
+            firewall = {}
+    return Network(card, addresses, nets, firewall, ports), missed
+
+
+def card_of(nets, address):
+    """За какой картой адрес: у самой узкой из подходящих сетей."""
+    found = [(net.prefixlen, name) for net, name in nets if ipaddress.ip_address(address) in net]
+    return max(found)[1] if found else ""
+
+
+class Socket(NamedTuple):
+    proto: str
+    address: str
+    port: int
+    programs: list
+
+
+def listening(text):
+    """Строки ss -H -tulnp. Звёздочка вместо адреса — сразу IPv4 и IPv6."""
+    for words in (line.split(None, 6) for line in text.splitlines()):
+        address, _, port = words[4].rpartition(":") if len(words) > 4 else ("", "", "")
+        if port.isdigit():
+            programs = re.findall(r'\("(.*?)",pid=(\d+),fd=', words[6] if len(words) > 6 else "")
+            yield Socket(words[0], address.split("%")[0].strip("[]"), int(port), [(name, int(pid)) for name, pid in programs])
+
+
+SEEN = ("local", "private", "closed", "unknown", "limited", "open")
+
+
+def reach(network, version, sock, docker):
+    """Кому виден порт по этой версии IP: слово из SEEN. private — только внутренней сети, local — только самому серверу."""
+    card = network.card.get(version, "")
+    addresses = network.addresses[version]
+    if sock.address in ("*", "0.0.0.0", "::"):
+        if version == 6 and not card:
+            return "local"
+    else:
+        address = ipaddress.ip_address(sock.address)
+        if address.is_loopback:
+            return "local"
+        # Внутренний адрес на карте с интернетом бывает и у облаков: снаружи хостер меняет его на настоящий.
+        if address.is_link_local or not (address.is_global or card and card_of(network.nets, sock.address) == card):
+            return "private"
+        addresses = [sock.address]
+    firewall, ports = network.firewall.get(version), network.redirects.get(version, {})
+    target = ports.get((sock.proto, sock.address, sock.port)) or ports.get((sock.proto, "", sock.port))
+    if target:
+        bridge = card_of(network.nets, target[0]) or "docker0"
+        return exposure(firewall, "FORWARD", Packet(sock.proto, target[1], card, [target[0]], bridge, sock.port))
+    seen = exposure(firewall, "INPUT", Packet(sock.proto, sock.port, card, addresses))
+    # Docker умеет открывать порты и в обход iptables, поэтому запрету здесь не верим.
+    return "unknown" if docker and seen in ("closed", "limited") else seen
+
+
+# Правила nftables: свои и те, что пишет firewalld. Переводим их в вид iptables, чтобы разбирать одним способом.
+
+# Условие, под которое не подходит никто, подходят только некоторые, и непонятное.
+NOBODY, SOMEBODY, UNKNOWN = ["-p", "none"], ["--src-range", "-"], ["--unknown"]
+NFT_VERDICTS = {"accept": "ACCEPT", "drop": "DROP", "reject": "REJECT", "return": "RETURN"}
+# Правило со множествами превращается в несколько. Больше — уже не разбираем.
+MAX_VARIANTS = 256
+
+
+def nft_values(right, sets):
+    """Значения из условия по одному: число, имя, сеть или промежуток «от:до». Именованное множество раскрываем."""
+    if isinstance(right, str) and right[:1] == "@":
+        return nft_values(sets[right[1:]], {})
+    if isinstance(right, list):
+        return [value for item in right for value in nft_values(item, sets)]
+    if isinstance(right, dict) and "set" in right:
+        return nft_values(right["set"], sets)
+    if isinstance(right, dict) and "elem" in right:
+        return nft_values(right["elem"]["val"], sets)
+    if isinstance(right, dict) and "range" in right:
+        return ["{}:{}".format(*right["range"])]
+    if isinstance(right, dict) and "prefix" in right:
+        return ["{addr}/{len}".format(**right["prefix"])]
+    if isinstance(right, (str, int)):
+        return [str(right)]
+    raise ValueError("незнакомое значение nftables")
+
+
+def nft_condition(left, value, version):
+    """Одно условие nftables словами iptables."""
+    payload, meta, state = at(left, "payload"), at(left, "meta").get("key"), at(left, "ct").get("key")
+    field, protocol = payload.get("field"), payload.get("protocol")
+    if field in ("dport", "sport") and re.match(r"\d+(?::\d+)?$", value):
+        return ([] if protocol == "th" else ["-p", str(protocol)]) + ["--" + field + "s", value]
+    if field in ("saddr", "daddr"):
+        if protocol != ("ip" if version == 4 else "ip6"):
+            return NOBODY
+        try:
+            ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            return SOMEBODY if field == "saddr" else UNKNOWN
+        return ["-s" if field == "saddr" else "-d", value]
+    if field in ("protocol", "nexthdr") or meta == "l4proto":
+        return ["-p", {"6": "tcp", "17": "udp"}.get(value, value)]
+    if protocol in ("icmp", "icmpv6"):
+        return ["-p", protocol]
+    if meta in ("iifname", "iif", "oifname", "oif"):
+        return ["-i" if meta.startswith("i") else "-o", re.sub(r"\*$", "+", value)]
+    if meta == "pkttype":
+        return ["--pkt-type", {"host": "unicast"}.get(value, value)]
+    fib = at(left, "fib")
+    if fib.get("result") == "type" and "daddr" in fib.get("flags", ()):
+        return [] if value == "local" else NOBODY
+    if fib.get("result") in ("oif", "oifname"):
+        # Подделан ли обратный адрес. Обычный посетитель эту проверку проходит.
+        return NOBODY if value in ("False", "0") else []
+    if state in ("state", "status"):
+        return ["--ctstate", value.upper()]
+    if state == "direction":
+        return ["--ctdir", value.upper()]
+    return UNKNOWN
+
+
+def nft_match(match, version, sets):
+    """Варианты условия: пакету хватит любого из них."""
+    left, negated = match["left"], match["op"] == "!="
+    if match["op"] not in ("==", "!=", "in"):
+        return [UNKNOWN]
+    if at(left, "payload").get("field") == "saddr" and str(match["right"]).startswith("@"):
+        # Сколько бы адресов там ни было, это не все.
+        values = ["@"]
+    else:
+        values = nft_values(match["right"], sets)
+    if at(left, "meta").get("key") == "nfproto":
+        return [[] if (("ipv4" if version == 4 else "ipv6") in values) != negated else NOBODY]
+    masked = left.get("&") if isinstance(left, dict) else None
+    if masked and at(masked[0], "payload").get("field") == "flags":
+        mask = nft_values(masked[1]["|"] if isinstance(masked[1], dict) else masked[1], sets)
+        return [["-p", "tcp", *(["!"] if negated else []), "--tcp-flags", *(",".join(flags).upper() for flags in (mask, values))]]
+    conditions = [nft_condition(left, value, version) for value in values]
+    if not negated:
+        return conditions
+    if NOBODY in conditions:
+        return [NOBODY]
+    # «tcp dport != 22» — это всё-таки протокол tcp.
+    protocols = [c[:2] for c in conditions if len(c) == 4]
+    return [[*(protocols[0] if protocols else []), *(word for c in conditions for word in ("!", *c[-2:]))]] if UNKNOWN not in conditions else [UNKNOWN]
+
+
+def nft_target(statement):
+    """Чем кончается правило: -j или -g и цель. None — это не решение."""
+    (kind, value), = statement.items()
+    if kind in NFT_VERDICTS:
+        return ["-j"], NFT_VERDICTS[kind]
+    if kind in ("jump", "goto"):
+        return ["-j" if kind == "jump" else "-g"], value["target"]
+    return (["-j"], "QUEUE") if kind == "queue" else None
+
+
+def nft_rules(expressions, version, sets):
+    """Одно правило nftables — одним или несколькими правилами в виде parse_iptables."""
+    variants, jump, target = [[]], [], ""
+    for statement in expressions:
+        (kind, value), = statement.items()
+        options = [[]]
+        if kind == "match":
+            options = nft_match(value, version, sets)
+        elif kind == "vmap":
+            rules = []
+            for key, outcome in value["data"]["set"]:
+                end = nft_target(outcome)
+                for one in nft_values(key, sets) if end else ():
+                    rules += [([*before, *nft_condition(value["key"], one, version)], *end, []) for before in variants]
+            return rules
+        elif kind in ("limit", "ct count", "set", "meter"):
+            # Правило для тех, кто превысил предел, обычного посетителя не касается.
+            options = [NOBODY if '"inv": true' in json.dumps(value) else []]
+        elif kind == "xt":
+            options = [UNKNOWN]
+        elif nft_target(statement):
+            jump, target = nft_target(statement)
+        variants = [[*before, *option] for before in variants for option in options]
+        if len(variants) > MAX_VARIANTS:
+            variants = [UNKNOWN]
+    return [(conditions, jump, target, []) for conditions in variants]
+
+
+# Точки, через которые проходит входящий пакет. До PREROUTING Docker ещё не успел подменить порт.
+NFT_HOOKS = {"input": "INPUT", "forward": "FORWARD", "prerouting": "PREROUTING", "ingress": "PREROUTING"}
+
+
+def nft_firewalls(ruleset, version, covered):
+    """Каждая входная цепочка nftables — отдельным Firewall: пакет должны пропустить все. covered — таблицы iptables уже знаем."""
+    chains, sets, bases = collections.defaultdict(dict), collections.defaultdict(dict), []
+    entries = [pair for entry in ruleset for pair in entry.items()]
+    for kind, value in entries:
+        if kind == "set":
+            sets[value["family"], value["table"]][value["name"]] = value.get("elem", [])
+    for kind, value in entries:
+        family, table = at(value).get("family"), at(value).get("table")
+        if family not in ("inet", "netdev", "ip" if version == 4 else "ip6") or covered and family in ("ip", "ip6") and table in ("filter", "nat", "security"):
+            continue
+        if kind == "chain":
+            chains[family, table][value["name"]] = []
+            if value.get("hook") in NFT_HOOKS and value.get("type") == "filter":
+                bases.append((family, table, value["name"], NFT_HOOKS[value["hook"]], value.get("policy", "accept").upper()))
+        elif kind == "rule":
+            try:
+                rules = nft_rules(value.get("expr", []), version, sets[family, table])
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                rules = [(UNKNOWN, ["-j"], "QUEUE", [])]
+            chains[family, table][value["chain"]] += rules
+    return [Firewall({hook: policy}, dict(chains[family, table], **{hook: chains[family, table][name]})) for family, table, name, hook, policy in bases]
+
+
+class Outside(NamedTuple):
+    """Сервер глазами постороннего. networks — одна и та же сеть с разными наборами правил: чтобы пройти, нужны все."""
+    networks: List[Network]
+    missed: List[Skip]
+
+    def before(self, version, proto, port):
+        """Что решают правила, до которых пакет доходит раньше всех."""
+        return min((exposure(n.firewall.get(version), "PREROUTING", Packet(proto, port, n.card.get(version, ""), n.addresses[version]))
+                    for n in self.networks if n.firewall.get(version)), key=SEEN.index, default="open")
+
+    def sees(self, version, sock, docker):
+        return min((self.before(version, sock.proto, sock.port), *(reach(network, version, sock, docker) for network in self.networks)), key=SEEN.index)
+
+    def passes(self, version, proto, port):
+        """Пустит ли файрвол к самому серверу, если не считать Docker."""
+        return min((self.before(version, proto, port),
+                    *(exposure(n.firewall.get(version), "INPUT", Packet(proto, port, n.card.get(version, ""), n.addresses[version])) for n in self.networks)),
+                   key=SEEN.index)
+
+    @property
+    def has_public_address(self):
+        """Бывает и внутренний, а настоящий адрес держит роутер или облако: тогда и порты могут закрывать они."""
+        return any(ipaddress.ip_address(address).is_global for found in self.networks[0].addresses.values() for address in found)
+
+
+def outside(server):
+    def load():
+        network, missed = read_network(server)
+        firewall, reasons, ruleset = dict(network.firewall), [], []
+        try:
+            ruleset = at({"nft": load_json(server.run("nft", "-j", "list", "ruleset"))}, "nft").get("nftables")
+            if not isinstance(ruleset, list):
+                raise Skip("error", "ответ nft не разобрали")
+        except Skip as why:
+            ruleset = None
+            reasons.append(why)
+        extra, known = [], []
+        for version, program in ((4, "iptables"), (6, "ip6tables")):
+            try:
+                firewall[version] = firewall.get(version) or parse_iptables(server.run(program, "-t", "filter", "-S"))
+                known.append(version)
+            except Skip as why:
+                reasons.append(why)
+                # Правила, которые iptables не понял или ставили без него, nft покажет сам. А без обеих программ файрволу взяться неоткуда.
+                if ruleset is not None or {why.reason for why in reasons} == {"absent"}:
+                    firewall[version] = Firewall({}, {})
+            others = nft_firewalls(ruleset or [], version, version in known)
+            # Набор правил для IPv4 об IPv6 ничего не говорит, и наоборот.
+            extra += [network._replace(firewall={v: rules if v == version else Firewall({}, {}) for v in (4, 6)}) for rules in others]
+        if ruleset is None and reasons[0].reason != "absent":
+            # Запреты могли остаться там, куда мы не заглянули.
+            return Outside([network._replace(firewall=firewall), network._replace(firewall={})], [reasons[0]])
+        return Outside([network._replace(firewall=firewall), *extra], [] if len(firewall) == 2 else missed)
+    return server.once("outside", load)
+
+
+class Port(NamedTuple):
+    """Порт, который слушает сервер или который открыл Docker."""
+    proto: str
+    number: int
+    program: str
+    pid: str
+    # Ответ docker inspect, если порт ведёт в контейнер, и порт внутри него.
+    container: Optional[dict]
+    inner: int
+    # Слово из SEEN.
+    seen: str
+    # Файрвол порт закрывает, но Docker открыл его раньше.
+    around: bool
+    only_ipv6: bool
+
+    @property
+    def owner(self):
+        return "docker:" + self.container.get("Name", "").lstrip("/") if self.container else self.program
+
+    def evidence(self, *notes):
+        notes = [*notes, "в обход файрвола" if self.around else "", "только по IPv6" if self.only_ipv6 else "",
+                 "правила файрвола не разобрали" if self.seen == "unknown" else ""]
+        return Evidence("port", str(self.number) + ("/udp" if self.proto == "udp" else ""), self.owner, ", ".join(filter(None, notes)))
+
+
+def container_ports(container):
+    """Что контейнер открыл на сервере: протокол, адрес, порт и порт внутри."""
+    for inside_port, places in (at(container, "NetworkSettings").get("Ports") or {}).items():
+        number, _, proto = inside_port.partition("/")
+        for place in places or ():
+            if number.isdigit() and str(place.get("HostPort", "")).isdigit():
+                yield proto, place.get("HostIp") or "0.0.0.0", int(place["HostPort"]), int(number)
+
+
+def ports(server):
+    """Все порты сервера: и открытые, и видные только ему самому."""
+    def load():
+        view, holders, found = outside(server), {}, collections.defaultdict(set)
+        with contextlib.suppress(Skip):
+            for container in docker_containers(server):
+                for proto, address, number, inner in container_ports(container):
+                    holders[proto, number] = container, inner
+                    found[proto, number].add((address, "", ""))
+        for sock in listening(server.run("ss", "-H", "-tulnp")):
+            program, pid = min(sock.programs, key=lambda p: (p[1] == 1, p[1]), default=("", ""))
+            found[sock.proto, sock.port].add((sock.address, program, str(pid)))
+        result = []
+        for (proto, number), places in sorted(found.items(), key=lambda pair: (pair[0][1], pair[0][0])):
+            container, inner = holders.get((proto, number), (None, number))
+            by_docker = container is not None or any(program == "docker-proxy" for _, program, _ in places)
+            seen = {4: "local", 6: "local"}
+            for address, _, _ in places:
+                for version in (4, 6) if address == "*" else (6,) if ":" in address else (4,):
+                    sock = Socket(proto, address, number, [])
+                    seen[version] = max(seen[version], view.sees(version, sock, by_docker), key=SEEN.index)
+            best = max(seen.values(), key=SEEN.index)
+            around = by_docker and any(seen[v] in ("open", "limited") and view.passes(v, proto, number) == "closed" for v in seen)
+            _, program, pid = max(places, key=lambda place: (place[1] not in ("", "docker-proxy"), place[1], place[2]))
+            result.append(Port(proto, number, program, pid, container, inner, best, around, best == "open" and seen[4] in ("closed", "limited")))
+        return result
+    return server.once("ports", load)
+
+
+def exposed(server):
+    """Порты, которые открыты на всех адресах, и те, о которых не поняли."""
+    return [p for p in ports(server) if p.seen in ("open", "unknown")]
+
+
+# SSH.
+
+class User(NamedTuple):
+    name: str
+    uid: int
+    gid: str
+    home: str
+    shell: str
+
+    @property
+    def can_login(self):
+        return os.path.basename(self.shell) not in ("nologin", "false", "sync", "shutdown", "halt")
+
+
+def users(server):
+    rows = [line.split(":") for line in server.read("/etc/passwd").splitlines()]
+    return [User(r[0], int(r[2]), r[3], r[5], r[6] or "/bin/sh") for r in rows if len(r) == 7 and r[2].isdigit()]
+
+
+def groups_of(server):
+    """Группы каждого пользователя, вместе с основной."""
+    member = collections.defaultdict(set)
+    rows = [line.split(":") for line in server.read("/etc/group").splitlines()]
+    names = {r[2]: r[0] for r in rows if len(r) == 4}
+    for r in rows:
+        for name in r[3].split(",") if len(r) == 4 and r[3] else ():
+            member[name].add(r[0])
+    for user in users(server):
+        member[user.name].add(names.get(user.gid, ""))
+    return member
+
+
+def passwords(server):
+    """Есть ли у пользователя пароль: set, empty или none — вход по паролю закрыт."""
+    rows = [line.split(":") for line in server.read("/etc/shadow").splitlines()]
+    return {r[0]: "empty" if not r[1] else "none" if r[1][0] in "!*" or r[1] == "x" else "set" for r in rows if len(r) > 1}
+
+
+SSHD_DEFAULTS = {"passwordauthentication": "yes", "kbdinteractiveauthentication": "yes", "permitrootlogin": "prohibit-password", "permitemptypasswords": "no",
+                 "pubkeyauthentication": "yes", "usepam": "no", "authenticationmethods": "any"}
+SSHD_OLD = {"challengeresponseauthentication": "kbdinteractiveauthentication"}
+# Адрес из примеров: так sshd покажет, что достанется постороннему, а не соседу из блока Match Address.
+STRANGER = "203.0.113.1"
+SSHD_PROCESS = re.compile(r"sshd: (/\S+/sshd .*)\[listener\]")
+
+
+class Sshd(NamedTuple):
+    # Ключи, с которыми его запустили: они важнее файла.
+    options: tuple
+    path: str
+
+
+def is_sshd(server, pid):
+    """Настоящий ли это сервер SSH, а не программа с таким же именем."""
+    if owner_of(server, pid) != 0 or container_id(server, pid):
+        return False
+    try:
+        return bool(re.match(r"/usr/(?:local/)?(?:sbin|lib/openssh|libexec|libexec/openssh)/sshd[\w-]*(?: \(deleted\))?$", server.link(f"/proc/{pid}/exe")))
+    except Skip:
+        return not server.is_root
+
+
+def sshd(server):
+    """Работающий сервер SSH. Skip — его нет."""
+    def load():
+        for process in processes(server):
+            title = SSHD_PROCESS.match(process.args[0])
+            words = title.group(1).split() if title else list(process.args) if process.program == "sshd" else []
+            # Назваться sshd может любой, и настройки он подставил бы свои.
+            if words and is_sshd(server, process.pid):
+                options, path = [], "/etc/ssh/sshd_config"
+                for flag, value in zip(words[1:], words[2:]):
+                    if flag == "-o" and re.match(r"\w+=[\w./:-]+$", value):
+                        options.append(value)
+                    elif flag == "-p" and value.isdigit():
+                        options.append("Port=" + value)
+                    elif flag == "-f" and value.startswith("/"):
+                        path = value
+                return Sshd(tuple(options), path)
+        # В Ubuntu с 22.10 порт держит systemd, а сам sshd запускается с первым подключением.
+        if server.run("systemctl", "is-active", "ssh.socket", ok=(0, 3, 4)).strip() == "active":
+            return Sshd((), "/etc/ssh/sshd_config")
+        raise Skip("absent", "сервер SSH не запущен")
+    return server.once("sshd", load)
+
+
+def sshd_lines(server, path, criteria=(), depth=0):
+    """Строки настроек вместе с include: условия Match, под которыми строка стоит, имя и значения."""
+    if depth > 8:
+        raise Skip("error", "в настройках SSH слишком много include")
+    outer = criteria
+    for line in read_local(server, path).splitlines():
+        try:
+            words = shlex.split(re.sub(r"^(\s*\w+)\s*=\s*", r"\1 ", line), comments=True)
+        except ValueError:
+            continue
+        if not words:
+            continue
+        name, values = words[0].lower(), words[1:]
+        if name == "match":
+            criteria = (*outer, tuple(values))
+        elif name == "include":
+            for pattern in values:
+                for file in expand_path(server, os.path.join("/etc/ssh", pattern)):
+                    yield from sshd_lines(server, file, criteria, depth + 1)
+        else:
+            yield criteria, SSHD_OLD.get(name, name), values
+
+
+def in_patterns(value, patterns):
+    """Список образцов sshd: «admin,!root,dev*»."""
+    words = patterns.split(",")
+    return not any(w[0] == "!" and fnmatch.fnmatchcase(value, w[1:]) for w in words if w) and any(w[0] != "!" and fnmatch.fnmatchcase(value, w) for w in words if w)
+
+
+def matches(criteria, name, groups):
+    """Относится ли блок Match к этому пользователю, когда он входит с чужого адреса."""
+    words = [word for value in criteria for word in value.split("=", 1)]
+    if [word.lower() for word in words] == ["all"]:
+        return True
+    for kind, patterns in zip(words[::2], words[1::2]):
+        fits_group = kind.lower() == "group" and any(in_patterns(group, patterns) for group in groups)
+        fits_address = kind.lower() == "address" and any(w in ("*", "0.0.0.0/0") for w in patterns.split(","))
+        if not (kind.lower() == "user" and in_patterns(name, patterns) or fits_group or fits_address):
+            return False
+    return bool(words)
+
+
+def sshd_settings(server, name):
+    """Настройки, которые достанутся пользователю: имя → список значений. Второе — спросили у самого sshd или прочитали файлы."""
+    def load():
+        daemon = sshd(server)
+        if server.is_root and re.match(r"[\w.-]+$", name):
+            with contextlib.suppress(Skip):
+                options = [word for option in daemon.options for word in ("-o", option)]
+                who = f"user={name},host=example.com,addr={STRANGER},laddr=127.0.0.1,lport=22"
+                found = collections.defaultdict(list)
+                for line in server.run("sshd", "-T", "-f", daemon.path, *options, "-C", who).splitlines():
+                    key, _, value = line.partition(" ")
+                    found[SSHD_OLD.get(key, key)].append(value)
+                return dict(found), True
+        found, belongs = {}, groups_of(server).get(name, set())
+        lines = list(sshd_lines(server, daemon.path))
+        given = [([], *option.lower().split("=", 1)) for option in daemon.options]
+        lines = [([], key, [value]) for _, key, value in given] + lines
+        # Подошедший Match важнее общей части, а внутри каждой действует первая строка.
+        for special in (True, False):
+            mine = collections.defaultdict(list)
+            for criteria, key, values in lines:
+                if bool(criteria) == special and all(matches(c, name, belongs) for c in criteria):
+                    if key in ("port", "allowusers", "denyusers", "allowgroups", "denygroups", "listenaddress") or key not in mine:
+                        mine[key].append(" ".join(values))
+            found = dict(mine, **found)
+        return dict({key: [value] for key, value in SSHD_DEFAULTS.items()}, **found), False
+    return server.once(("sshd settings", name), load)
+
+
+def option(settings, name):
+    return (settings.get(name) or [""])[0].lower()
+
+
+def let_in(settings, user, groups):
+    """Пускают ли пользователя AllowUsers и похожие настройки: да, нет или только с некоторых адресов."""
+    def listed(names, key):
+        words = " ".join(settings.get(key, [])).split()
+        found = [word.partition("@")[2] for word in words if any(fnmatch.fnmatchcase(name, word.partition("@")[0]) for name in names)]
+        return bool(words), any(host in ("", "*") for host in found), bool(found)
+    if listed([user], "denyusers")[1] or listed(groups, "denygroups")[1]:
+        return NO
+    answer = YES
+    for names, key in (([user], "allowusers"), (groups, "allowgroups")):
+        given, everywhere, somewhere = listed(names, key)
+        if given:
+            answer = min(answer, YES if everywhere else SOME if somewhere else NO)
+    return answer
+
+
+def takes_password(settings, is_root):
+    """Хватит ли для входа одного пароля."""
+    by_password = option(settings, "passwordauthentication") == "yes"
+    by_dialog = option(settings, "kbdinteractiveauthentication") == "yes" and option(settings, "usepam") == "yes"
+    ways = [way for value in settings.get("authenticationmethods", ["any"]) for way in value.split()]
+    enough = {"any"} | ({"password"} if by_password else set()) | {"keyboard-interactive", "keyboard-interactive:pam"}
+    return (by_password or by_dialog) and bool(enough & set(ways)) and not (is_root and option(settings, "permitrootlogin") != "yes")
+
+
+def ssh_ports(server):
+    """Порты, на которых SSH слушает на самом деле."""
+    found = set()
+    with contextlib.suppress(Skip):
+        found = {p.number for p in ports(server) if p.proto == "tcp" and p.program == "sshd" and not p.container and is_sshd(server, p.pid)}
+    with contextlib.suppress(Skip):
+        if server.run("systemctl", "is-active", "ssh.socket", ok=(0, 3, 4)).strip() == "active":
+            # Порт держит systemd, и в настройках sshd может быть записан другой.
+            found |= {int(port) for port in re.findall(r"^Listen=\S*:(\d+) \(Stream\)", server.run("systemctl", "show", "ssh.socket", "-p", "Listen"), re.M)}
+    if not found:
+        found = {int(port) for value in sshd_settings(server, "root")[0].get("port", ["22"]) for port in value.split() if port.isdigit()}
+    return sorted(found)
+
+
+def ssh_is_open(server):
+    """Пускает ли файрвол к SSH посторонних. Не узнали — считаем, что пускает."""
+    try:
+        view = {p.number: p.seen for p in ports(server) if p.proto == "tcp"}
+    except Skip:
+        return True
+    return any(view.get(port, "open") in ("open", "unknown") for port in ssh_ports(server))
+
+
+SPARE_DOOR = "Запасной вход, если что-то пойдёт не так, — консоль в панели хостера: проверьте заранее, что она открывается."
+
+
+def port_flag(server):
+    """Ключ -p для ssh, если порт не обычный."""
+    numbers = ssh_ports(server) or [22]
+    return "" if 22 in numbers else f"-p {numbers[0]} "
+
+
+def second_window(server):
+    flag = ""
+    with contextlib.suppress(Skip):
+        flag = port_flag(server)
+    # Без ControlPath=none ssh войдёт через уже открытое соединение, и покажется, что всё в порядке.
+    return f"Не закрывая это окно, войти на сервер из второго: `ssh {flag}-o ControlPath=none ИМЯ@АДРЕС`"
+
+
+def key_check(server):
+    """Чем убедиться, что вход по ключу работает, прежде чем закрывать остальные."""
+    flag = port_flag(server)
+    return (f"Не закрывая это окно, открыть на своём компьютере второе и войти только по ключу: `ssh {flag}-o ControlPath=none -o PreferredAuthentications=publickey "
+            f"ИМЯ@АДРЕС`. Ключа ещё нет — создать его там же (`ssh-keygen`) и отправить на сервер: `ssh-copy-id {flag}ИМЯ@АДРЕС`. Проверить так каждого, кто заходит с паролем, "
+            "и программы, которые копируют файлы по SFTP: пароль перестанет работать у всех. Кого-то не пустило — дальше не идти, иначе он потеряет доступ к серверу.")
+
+
+def is_debian(server):
+    with contextlib.suppress(Skip):
+        return bool(re.search(r"^ID(?:_LIKE)?=.*(?:debian|ubuntu)", server.read("/etc/os-release"), re.M))
+    return True
+
+
+def set_sshd(server, *lines):
+    """Как поменять настройки SSH, чтобы они подействовали: у sshd побеждает первая строка."""
+    names, before, text = {line.split()[0].lower() for line in lines}, "", ""
+    with contextlib.suppress(Skip):
+        text = read_local(server, "/etc/ssh/sshd_config")
+    include = re.search(r"(?mi)^[ \t]*include\s+.*sshd_config\.d/\*", text)
+    if include:
+        before = text[:include.start()].lower()
+    written = " и ".join(f"`{line}`" for line in lines)
+    if include and not re.search(r"(?m)^\s*(?:match|challengeresponseauthentication|" + "|".join(names) + r")\b", before):
+        place = f"создать файл /etc/ssh/sshd_config.d/00-login.conf и записать в него {written}"
+    else:
+        place = f"в самое начало файла /etc/ssh/sshd_config записать {written}"
+    with contextlib.suppress(Skip):
+        if any(criteria and key in names for criteria, key, _ in sshd_lines(server, sshd(server).path)):
+            place += ". В блоках Match стоит свой ответ: поправить и его"
+    # -T покажет, что получилось на самом деле.
+    return (f"{place}. Проверить: `sshd -t` молчит, а `sshd -T | grep -i {lines[0].split()[0].lower()}` отвечает `{lines[0].split()[1]}`. Применить: "
+            f"`systemctl reload-or-restart {'ssh' if is_debian(server) else 'sshd'}`. {second_window(server)}, и только тогда закрыть это. {SPARE_DOOR}")
+
+
+def no_passwords(server):
+    return "Пустило всех — " + set_sshd(server, "PasswordAuthentication no", "KbdInteractiveAuthentication no")
+
+
+@check("ssh", "Вход по SSH")
+def ssh_login(server):
+    sshd(server)
+    belongs, secrets, unread = groups_of(server), {}, None
+    try:
+        secrets = passwords(server)
+    except Skip as why:
+        unread = why
+    by_password, empty, sure, on, root = [], [], True, False, option(sshd_settings(server, "root")[0], "permitrootlogin")
+    for user in users(server):
+        if not user.can_login:
+            continue
+        settings, asked = sshd_settings(server, user.name)
+        allowed = let_in(settings, user.name, belongs.get(user.name, set()))
+        if allowed == NO or not takes_password(settings, user.uid == 0):
+            continue
+        sure = sure and asked
+        if secrets.get(user.name) == "empty" and option(settings, "permitemptypasswords") == "yes":
+            empty.append((user.name, allowed == YES))
+        elif allowed == YES and secrets.get(user.name) == "set":
+            by_password.append(user.name)
+        # Пароль есть, но пускают только с названных адресов: подбирать его некому.
+        on = on or allowed == YES or not secrets
+    confidence = "sure" if sure else "likely"
+    is_open = ssh_is_open(server)
+    for name, everywhere in empty:
+        yield Finding(
+            "ssh.empty_password", "crit" if is_open and everywhere else "high", "По SSH можно войти без пароля",
+            "У пользователя пустой пароль, а настройки SSH такой пароль принимают. Войти может любой, кто знает имя.",
+            f"Прямо сейчас выполнить `passwd ИМЯ` и придумать длинный пароль. Потом запретить пустые: {set_sshd(server, 'PermitEmptyPasswords no')}", [Evidence("user", name)], confidence)
+    if by_password:
+        first = by_password[0] == "root"
+        yield Finding(
+            "ssh.root_password" if first else "ssh.password", "high" if is_open else "low",
+            "По SSH можно войти с паролем, в том числе под root" if first else "По SSH можно войти с паролем",
+            "Пароли к серверам боты подбирают круглосуточно. Подобрали пароль root или администратора — получили весь сервер. Ключ подобрать нельзя."
+            + ("" if is_open else " Сейчас файрвол пускает к SSH не всех, поэтому это не срочно."),
+            f"{key_check(server)} {no_passwords(server)}", [Evidence("user", name) for name in by_password], confidence)
+    elif on and unread:
+        yield Finding(
+            "ssh.password", "high", "По SSH можно войти с паролем",
+            "Пароли к серверам боты подбирают круглосуточно. Мы видели только настройки: если пароля нет ни у одного пользователя, подбирать нечего.",
+            f"{key_check(server)} {no_passwords(server)}", [Evidence("setting", "PasswordAuthentication")], "likely")
+    elif on and not empty:
+        yield Finding(
+            "ssh.password_allowed", "low", "Вход по паролю включён, хотя пароля ни у кого нет",
+            "Сейчас подбирать нечего. Но как только кто-то задаст себе пароль, его начнут подбирать боты.",
+            f"{key_check(server)} {no_passwords(server)}", [Evidence("setting", "PasswordAuthentication")], confidence)
+    if unread:
+        yield Skip(unread.reason, "у кого из пользователей есть пароль")
+    root_settings, asked = sshd_settings(server, "root")
+    if root in ("yes", "prohibit-password", "without-password") and let_in(root_settings, "root", belongs.get("root", set())) != NO and "root" not in by_password:
+        with contextlib.suppress(Skip):
+            if any(not only for *_, only in login_keys(server, next(user for user in users(server) if user.uid == 0))):
+                yield Finding(
+                    "ssh.root_key", "low", "Под root заходят по ключу",
+                    "Подобрать ключ нельзя. Но если его украдут с вашего компьютера, сразу получат весь сервер, а любая ошибка в команде выполняется с полными правами.",
+                    "Можно оставить так. Если хотите строже: завести пользователя с sudo и паролем, добавить ему ключ, войти под ним из второго окна и проверить `sudo -v`. "
+                    "Убедиться, что под root на сервер не заходят программы: Ansible, Coolify, выкатка из GitHub Actions. Только после этого "
+                    + set_sshd(server, "PermitRootLogin no").replace("ИМЯ@АДРЕС", "НОВОЕ_ИМЯ@АДРЕС"), [Evidence("user", "root")], "sure" if asked else "likely")
+
+
+# Кто управляет сервером.
+
+ADMIN_GROUPS = ("sudo", "wheel", "admin")
+# Кто может запустить контейнер, может и подключить к нему весь диск сервера.
+ROOT_GROUPS = ("docker", "lxd", "incus-admin")
+EMAIL = re.compile(r"([\w%+-])[\w.%+-]*@([\w-]+(?:\.[\w-]+)+)")
+
+
+SUDO_TAG = r"(?:(?:NO)?(?:PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT):\s*)"
+
+
+def sudo_rules(server):
+    """Кому sudo даёт всё: имя или %группа → нужен ли пароль. Второе — сколько строк не поняли."""
+    rules, aliases, strange, files = {}, {}, 0, ["/etc/sudoers"]
+    with contextlib.suppress(Skip):
+        files += [f"/etc/sudoers.d/{name}" for name in server.names("/etc/sudoers.d") if "." not in name and not name.endswith("~")]
+    lines = [line.strip() for file in files for line in re.sub(r"\\\n", " ", server.read(file)).splitlines()]
+    for line in lines:
+        if line.startswith("User_Alias"):
+            aliases.update((name, re.split(r"\s*,\s*", members.strip())) for name, members in re.findall(r"([A-Z][A-Z0-9_]*)\s*=\s*([^:]*)", line))
+    for line in lines:
+        if not line or re.match(r"[#@]|Defaults\b|\w+_Alias\b", line):
+            continue
+        rule = re.match(r"((?:[^\s,=]+\s*,\s*)*[^\s,=]+)\s+[^=]*?=\s*(.*)", line)
+        if not rule:
+            strange += 1
+            continue
+        as_root = True
+        password = True
+        for command in re.split(r",(?![^(]*\))", rule.group(2).partition("#")[0]):
+            runas = re.match(r"\s*\(([^:)]*)[^)]*\)", command)
+            if runas:
+                as_root = bool({"ALL", "root", "#0", ""} & set(re.split(r"\s*,\s*", runas.group(1).strip())))
+                command = command[runas.end():]
+            tags = re.findall(r"\b(NOPASSWD|PASSWD):", command)
+            password = tags[-1] == "PASSWD" if tags else password
+            if as_root and re.sub(SUDO_TAG, "", command).strip() == "ALL":
+                for who in re.split(r"\s*,\s*", rule.group(1)):
+                    for name in aliases.get(who, [who]):
+                        rules[name] = rules.get(name, True) and password
+    return rules, strange
+
+
+def fingerprint(line):
+    """Отпечаток ключа и подпись к нему, как у ssh-keygen -l, и годится ли он только для одной команды. Перед ключом бывают ограничения в кавычках, а в них и пароли: их не показываем."""
+    match = re.search(r"(?:^|\s)((?:sk-)?(?:ssh|ecdsa)-[\w@.-]+)\s+(AAAA[\w+/]+={0,2})(?:\s+(.*))?$", line)
+    if line.lstrip().startswith("#") or not match:
+        return None
+    try:
+        blob = base64.b64decode(match.group(2))
+    except ValueError:
+        return None
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    # Почта — чужие личные данные: чтобы узнать ключ, хватит первой буквы.
+    comment = EMAIL.sub(r"\1***@\2", clean(match.group(3) or "", 60))
+    return f"SHA256:{digest}", comment, "command=" in line[:match.start(1)]
+
+
+def login_keys(server, user):
+    """Ключи, по которым пускают этого пользователя."""
+    settings, _ = sshd_settings(server, user.name)
+    if option(settings, "pubkeyauthentication") == "no":
+        return []
+    patterns = " ".join(settings.get("authorizedkeysfile", [".ssh/authorized_keys .ssh/authorized_keys2"])).split()
+    found = []
+    for pattern in patterns:
+        path = os.path.join(user.home, pattern.replace("%h", user.home).replace("%u", user.name).replace("%%", "%"))
+        try:
+            text = read_local(server, path)
+        except Skip as why:
+            if why.reason == "absent":
+                continue
+            raise
+        found += filter(None, map(fingerprint, text.splitlines()))
+    return found
+
+
+def runs_programs(server):
+    """Пользователи, от имени которых работают сайты и службы, а не люди."""
+    known = {user.uid: user.name for user in users(server)}
+    return {known.get(owner_of(server, p.pid)) for p in processes(server) if not container_id(server, p.pid)
+            if p.args[0].startswith(("nginx: worker", "php-fpm: pool")) or NODE.match(p.program) or re.match(r"(?:gunicorn|uvicorn|apache2|httpd|php-fpm\S*)$", p.program)}
+
+
+@check("admins", "Кто управляет сервером")
+def administrators(server):
+    everyone, belongs = users(server), groups_of(server)
+    try:
+        secrets = passwords(server)
+    except Skip:
+        secrets = {}
+    for user in everyone:
+        if user.uid == 0 and user.name != "root":
+            alive = user.can_login and secrets.get(user.name, "set") != "none"
+            yield Finding(
+                "admins.second_root", "crit" if alive and secrets else "high", "Есть второй пользователь с правами root",
+                "Для системы он и есть root, только под другим именем. Так часто оставляют себе вход после взлома.",
+                "Выяснить, кто его завёл: вы сами, хостер или никто не знает. Если не вы и сами под ним не заходите, закрыть ему вход: `usermod -L -s /usr/sbin/nologin ИМЯ`. "
+                "Командой `userdel -r` не удалять: его папкой может быть /root. Если это взлом, надёжнее перенести данные на новый сервер.",
+                [Evidence("user", user.name)])
+    rules, unread = {}, None
+    try:
+        rules, strange = sudo_rules(server)
+        if strange:
+            unread = Skip("error", "")
+    except Skip as why:
+        unread = why
+        rules = dict.fromkeys(("%" + name for name in ADMIN_GROUPS), True) if why.reason == "no_root" else {}
+    admins = {}
+    for user in everyone:
+        mine = belongs.get(user.name, set())
+        ways = [("sudo" if rules[who] else "sudo без пароля") for who in [user.name, *("%" + group for group in sorted(mine))] if who in rules]
+        ways = (["sudo без пароля"] if "sudo без пароля" in ways else ways[:1]) + [f"группа {group}" for group in ROOT_GROUPS if group in mine]
+        if ways and user.uid:
+            admins[user.name] = ways
+    services = runs_programs(server) if admins else set()
+    exposed_admins = sorted(name for name, ways in admins.items() if (name in services or name in ("www-data", "nginx", "apache", "nobody")) and ways != ["sudo"])
+    if exposed_admins:
+        yield Finding(
+            "admins.service", "high", "Сайт работает от имени пользователя, который может всё",
+            "Если взломают сайт, взломщик без всякого пароля станет root: через sudo или через группу docker.",
+            "Завести для сайта отдельного пользователя без sudo и без группы docker и запускать сайт от него. Не убирать sudo у того, под кем заходите сами, пока не проверите "
+            "из второго окна, что у вас остался другой администратор.", [Evidence("user", name, detail=", ".join(admins[name])) for name in exposed_admins])
+    if admins:
+        yield Question("admins.known", "Вы знаете всех, у кого есть права администратора? Если кого-то нет, выясните, кто его завёл. Себя из списка не убирайте.",
+                       [Evidence("user", name, detail=", ".join(ways)) for name, ways in sorted(admins.items())])
+    keys, closed = [], []
+    for user in everyone:
+        with contextlib.suppress(Skip):
+            sshd(server)
+            try:
+                keys += [Evidence("key", " ".join(filter(None, (mark, comment))), user.name,
+                                  ", ".join(filter(None, ("" if comment else "без подписи", "только для одной команды" if only else "")))) for mark, comment, only in login_keys(server, user)]
+            except Skip as why:
+                closed.append(why)
+    if keys:
+        yield Question("admins.keys", "Вы узнаёте все ключи, по которым пускают на сервер? Свой можно сверить на своём компьютере: `ssh-keygen -lf ФАЙЛ.pub`. Незнакомый ключ — "
+                       "это чей-то постоянный вход. Его строку удаляют из authorized_keys этого пользователя, но сначала убедитесь, что это не ваш ключ и не ключ выкатки.",
+                       list(dict.fromkeys(keys)))
+    with contextlib.suppress(Skip):
+        settings = sshd_settings(server, "root")[0]
+        if any(option(settings, name) not in ("", "none") for name in ("authorizedkeyscommand", "trustedusercakeys")):
+            yield Skip("error", "часть ключей выдаёт не файл authorized_keys, а программа или свой центр сертификации")
+    if unread:
+        yield Skip(unread.reason, "настройки sudo")
+    for why in dict.fromkeys(why.reason for why in closed):
+        yield Skip(why, f"файлов authorized_keys не прочитали: {sum(c.reason == why for c in closed)}")
+
+
+# Порты.
+
+class Service(NamedTuple):
+    title: str
+    # db — данные, panel — управление, docker — сам Docker.
+    kind: str
+    # Имена программ и образов. Порт — для тех, кого по имени не узнать.
+    names: str
+    ports: tuple = ()
+
+
+SERVICES = [Service(*row) for row in (
+    ("PostgreSQL", "db", r"postgres|postmaster|postgresql|postgis|timescaledb\S*|pgvector|supabase-postgres|pgbouncer", (5432,)),
+    ("MySQL", "db", r"mysqld?|mariadbd?|percona(?:-server)?|mysql-server", (3306,)),
+    ("Redis", "db", r"redis(?:-server|-stack(?:-server)?)?|valkey(?:-server)?|keydb(?:-server)?|dragonfly", (6379, 6380)),
+    ("MongoDB", "db", r"mongo[ds]?|mongodb(?:-community-server)?", (27017,)),
+    ("Memcached", "db", r"memcached", (11211,)),
+    ("Elasticsearch", "db", r"elasticsearch|opensearch", (9200, 9300)),
+    ("ClickHouse", "db", r"clickhouse(?:-serv(?:er)?)?", (8123,)),
+    ("CouchDB", "db", r"couchdb", (5984,)),
+    ("InfluxDB", "db", r"influxd(?:b)?", (8086,)),
+    ("Neo4j", "db", r"neo4j", (7474, 7687)),
+    ("etcd", "db", r"etcd", (2379,)),
+    ("RabbitMQ", "db", r"rabbitmq", (5672, 15672)),
+    ("Qdrant", "db", r"qdrant", (6333,)),
+    ("Docker API", "docker", r"dockerd|docker-socket-proxy", (2375,)),
+    ("Portainer", "panel", r"portainer(?:-ce|-ee)?", (9443,)),
+    ("phpMyAdmin", "panel", r"phpmyadmin", ()),
+    ("Adminer", "panel", r"adminer", ()),
+    ("pgAdmin", "panel", r"pgadmin4?", ()),
+    ("mongo-express", "panel", r"mongo-express", ()),
+    ("Redis Commander", "panel", r"redis-commander|redisinsight", ()),
+    ("Dozzle", "panel", r"dozzle", ()),
+    ("Netdata", "panel", r"netdata", (19999,)),
+    ("Prometheus", "panel", r"prometheus", (9090,)),
+    ("Jupyter", "panel", r"jupyter\S*", (8888,)),
+)]
+
+
+def image_of(container):
+    """Имя образа без адреса реестра и версии. Владелец — частью имени: supabase/postgres."""
+    return at(container, "Config").get("Image", "").partition("@")[0].rpartition("/")[2].partition(":")[0].lower()
+
+
+def service_of(port):
+    """Что за база или панель на этом порту. None — обычная программа."""
+    name = image_of(port.container) if port.container else port.program
+    known = next((s for s in SERVICES if re.match(rf"(?:{s.names})$", name)), None)
+    if known:
+        # У образа с базой наружу бывает выставлено и другое.
+        return known if not (port.container and known.kind == "db" and known.ports) or port.inner in known.ports else None
+    # По одному номеру узнаём только базы: на остальных бывает что угодно.
+    if not port.container and port.program not in ("", "java", "beam.smp", "docker-proxy"):
+        return None
+    return next((s for s in SERVICES if s.kind == "db" and port.inner in s.ports), None)
+
+
+def without_password(server, port, service):
+    """Точно ли пускает без пароля. None — отсюда не видно."""
+    words, env = [], {}
+    if port.container:
+        config = at(port.container, "Config")
+        words = [*(config.get("Entrypoint") or []), *(config.get("Cmd") or [])]
+        env = dict(pair.partition("=")[::2] for pair in config.get("Env") or [])
+        image = config.get("Image", "").partition("@")[0].partition(":")[0]
+        official = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", image) in ("postgres", "mysql", "mariadb", "redis", "valkey/valkey", "mongo", "memcached", "elasticsearch")
+    else:
+        official = False
+        for process in processes(server):
+            if process.pid == port.pid:
+                words = list(process.args)
+    line = " ".join(words)
+    if service.title == "Docker API":
+        if port.program != "dockerd":
+            return None
+        settings = ""
+        with contextlib.suppress(Skip):
+            settings = server.read("/etc/docker/daemon.json")
+        return not re.search(r"--tlsverify\b(?!=false)", line) and at(load_json(settings)).get("tlsverify") is not True
+    if service.title == "Redis" and port.container:
+        return official and not re.search(r"requirepass|aclfile|\.conf\b|protected-mode\s+yes|\$", line) or None
+    if service.title == "MongoDB" and port.container:
+        given = any(name.startswith("MONGO_INITDB_ROOT_USERNAME") for name in env)
+        return official and not given and not re.search(r"--auth\b|--keyFile|--config|-f\b|\.conf\b|\$", line) or None
+    if service.title == "Memcached":
+        return bool(words) and not re.search(r"(?:^|\s)-\w*S|--enable-sasl|--auth-file|(?:^|\s)-Y", line) or None
+    if service.title == "PostgreSQL":
+        return env.get("POSTGRES_HOST_AUTH_METHOD") == "trust" or None
+    if service.title == "MySQL":
+        if any(re.match(r"(?:MYSQL|MARIADB)_(?:RANDOM_)?ROOT_PASSWORD", name) and value for name, value in env.items()):
+            return None
+        return any(env.get(name) and env[name] not in ("0", "no", "false") for name in ("MYSQL_ALLOW_EMPTY_PASSWORD", "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD")) or None
+    if service.title == "Elasticsearch":
+        return env.get("xpack.security.enabled") == "false" or None
+    return None
+
+
+HOSTER = "Мы смотрели с самого сервера. Файрвол в панели хостера отсюда не виден: если порт закрыт там, снаружи его не достать."
+RECREATE = ("Сначала — копия данных контейнера: при пересоздании всё, что лежит в нём самом, пропадёт. Где данные, покажет `docker inspect -f '{{json .Mounts}}' ИМЯ`. "
+            "Если там пусто или у тома вместо имени длинный номер, без копии не продолжать: база окажется пустой.")
+BIND_DOCKER = (f"{RECREATE} Потом в docker-compose.yml дописать к порту адрес самого сервера: вместо `5432:5432` — `127.0.0.1:5432:5432`, только со своими номерами, "
+               "и выполнить `docker compose up -d`. Запускали без него — то же самое в `docker run -p`. Контейнерам из того же docker-compose.yml порт на сервере не нужен: "
+               "они видят друг друга по имени.")
+BIND_PROGRAM = ("Сначала посмотреть, кто сейчас подключён: `ss -tnp`. В настройках программы оставить адрес 127.0.0.1 и перезапустить её. У PostgreSQL это `listen_addresses`, "
+                "у MySQL — `bind-address`, у Redis — `bind`, у MongoDB — `bindIp`. Если к ней ходят контейнеры Docker, добавить и адрес его моста, обычно 172.17.0.1: "
+                "иначе они её потеряют.")
+WHO_USES = ("Другой ваш сервер, ваш компьютер и контейнеры из других проектов тоже потеряют этот порт: для них открыть его только с их адреса или ходить через туннель "
+            "`ssh -L`.")
+
+
+# Порты, которые открыты на любом сервере: DHCP, время, имена в своей сети.
+USUAL_UDP = {67, 68, 123, 323, 546, 547, 5353, 5355}
+
+
+def site_ports(server):
+    """Порты самого сервера, на которые nginx передаёт посетителей."""
+    found = set()
+    with contextlib.suppress(Skip):
+        for d in everything(web(server).tree):
+            target = re.match(r"(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)", d.args[0]) if d.args and d.name in ("proxy_pass", "server") else None
+            if target:
+                found.add(int(target.group(1)))
+    return found
+
+
+@check("ports", "Открытые порты")
+def open_ports(server):
+    if not server.is_root:
+        raise Skip("no_root", "кто слушает порты и что закрывает файрвол")
+    view, seen = outside(server), exposed(server)
+    yield from view.missed
+    ssh, behind_nginx, told, rest = [], site_ports(server), set(), []
+    with contextlib.suppress(Skip):
+        ssh = ssh_ports(server)
+    around = []
+    for port in seen:
+        service = service_of(port)
+        if not service or port.proto == "udp" and service.title != "Memcached":
+            continue
+        told.add((port.proto, port.number))
+        sure = port.seen == "open"
+        no_password = without_password(server, port, service)
+        if service.kind == "docker" and no_password is False:
+            # Без сертификата клиента не войти.
+            rest.append(port.evidence("Docker API, вход по сертификату"))
+            continue
+        fix = f"{BIND_DOCKER if port.container else BIND_PROGRAM} {WHO_USES}"
+        if port.container:
+            fix += " Команда `ufw deny` здесь не поможет: порты контейнеров Docker открывает раньше ufw."
+        level = "crit" if no_password and sure and view.has_public_address else "high"
+        confidence = "sure" if sure and view.has_public_address else "likely"
+        if service.kind == "docker":
+            yield Finding(
+                "port.docker_api", level, "Управление Docker открыто на всех адресах",
+                f"Кто подключится к этому порту, сможет запускать контейнеры с доступом ко всему диску, то есть получит сервер целиком. Такие порты ищут автоматически. {HOSTER}",
+                "Сначала включить контейнерам автозапуск: `docker update --restart unless-stopped ИМЯ`. Перезапуск Docker их остановит, и без этого они не вернутся. Потом убрать адрес "
+                "`tcp://` из запуска dockerd: он в /etc/docker/daemon.json (`hosts`) или в `systemctl cat docker`. Проверить файл: `dockerd --validate`. "
+                "Если Docker нужен с другого компьютера, подключаться по SSH: `docker -H ssh://АДРЕС ps`. Для docker-socket-proxy убрать `ports` из docker-compose.yml.",
+                [port.evidence(service.title)], confidence)
+        elif service.kind == "panel":
+            yield Finding(
+                "port.panel_open", "high", "Служебная панель открыта на всех адресах",
+                f"Через неё видны базы, контейнеры или журналы. Есть ли на ней надёжный пароль, отсюда не видно, а у части таких панелей его нет совсем. {HOSTER}",
+                (RECREATE + " Потом в docker-compose.yml вместо `8080:80` написать `127.0.0.1:8080:80`, только со своими номерами, и выполнить `docker compose up -d`." if port.container else
+                 "Оставить в её настройках только адрес 127.0.0.1.")
+                + " Открывать панель через туннель: `ssh -L 8080:127.0.0.1:8080 ИМЯ@АДРЕС` и в браузере http://127.0.0.1:8080. Другой путь — закрыть её паролем и HTTPS через nginx.",
+                [port.evidence(service.title)], "likely")
+        elif no_password:
+            yield Finding(
+                "port.db_no_password", level, "База без пароля открыта на всех адресах",
+                f"Прочитать, изменить и стереть данные может любой, кто найдёт порт, а такие порты ищут автоматически. Часто данные стирают и требуют выкуп. {HOSTER}",
+                f"{fix} После этого задать пароль. Если база была открыта, считать, что данные уже скопировали, и сменить пароли и ключи, которые в ней лежали.",
+                [port.evidence(service.title)], confidence)
+        else:
+            yield Finding(
+                "port.db_open", "high", "База открыта на всех адресах",
+                f"Боты находят такие базы за часы и подбирают пароль, а дыра в самой базе пустит и без него. Есть ли пароль и насколько он сложный, отсюда не видно. {HOSTER}",
+                fix, [port.evidence(service.title)], confidence)
+    for port in seen:
+        usual = port.number in USUAL_UDP or port.number == 443 if port.proto == "udp" else port.number in (80, 443) or not port.container and port.number in ssh
+        if usual or (port.proto, port.number) in told:
+            continue
+        if port.number in behind_nginx and port.seen == "open":
+            yield Finding(
+                "port.app_direct", "low", "Приложение открыто и мимо nginx",
+                "Посетители приходят через nginx, но порт приложения открыт и сам по себе. По нему заходят без HTTPS и мимо ограничений, которые настроены в nginx.",
+                (RECREATE + " Потом в docker-compose.yml вместо `3000:3000` написать `127.0.0.1:3000:3000`, только со своими номерами, и выполнить `docker compose up -d`."
+                 if port.container else "Запустить приложение на адресе 127.0.0.1: обычно это переменная `HOST` или ключ `--host`.")
+                + " Сайт продолжит работать: nginx обращается к приложению внутри сервера.", [port.evidence()])
+        elif port.around and port.seen == "open":
+            around.append(port.evidence())
+        else:
+            rest.append(port.evidence())
+    if around:
+        yield Finding(
+            "port.docker_bypass", "high", "Docker открыл порты в обход файрвола",
+            "Файрвол включён и эти порты закрывает, но Docker пропускает к своим контейнерам раньше, чем до файрвола дойдёт очередь. `ufw status` об этом не говорит. "
+            f"{HOSTER}",
+            f"Если это сайт и порт нужен посетителям, оставить как есть. Если он нужен только самому серверу или nginx, закрыть. {RECREATE} Потом в docker-compose.yml вместо "
+            "`3000:3000` написать `127.0.0.1:3000:3000`, только со своими номерами, и выполнить `docker compose up -d` (или то же в `docker run -p`). "
+            "Если нужен только некоторым адресам, правила пишут в цепочку DOCKER-USER, а не в ufw.", around)
+    if rest:
+        yield Question("port.known", "Вы открывали эти порты сами? Они открыты на всех адресах. Если это ваш сайт, VPN или игра, всё в порядке. Если порт нужен только самому серверу, "
+                       "настройте программу на адрес 127.0.0.1. Незнакомую программу сначала выясните: `ss -tulnp` и `ps -fp НОМЕР`.", rest)
+
+
+def ufw_works(server):
+    with contextlib.suppress(Skip):
+        return bool(re.search(r"^ENABLED=yes", server.read("/etc/ufw/ufw.conf"), re.M))
+    return False
+
+
+def turn_on_firewall(server, ssh, extra):
+    """Как закрыть лишнее и не остаться без сервера. Всё, что надо разрешить, — раньше, чем включить."""
+    debian, active, docker = is_debian(server), ufw_works(server), False
+    with contextlib.suppress(Skip):
+        docker = bool(docker_containers(server))
+    allow = "`ufw allow {}/tcp`" if active or debian else "`firewall-offline-cmd --add-port={}/tcp`"
+    if ssh:
+        first = (f"разрешить {'порт' if len(ssh) == 1 else 'порты'} SSH этого сервера: {' '.join(allow.format(port) for port in ssh)}. "
+                 "Сверить с портом, по которому заходите вы: если он другой, остановиться и выяснить почему")
+    else:
+        first = f"разрешить порт, по которому вы заходите на сервер: {allow.format('ПОРТ')}. Работающего SSH мы не нашли, узнать порт можно из `ss -tlnp`"
+    vpn = ("Среди портов есть VPN или другая программа на UDP. Если это VPN, сначала настроить для него пересылку, иначе у клиентов пропадёт интернет: "
+           + ("`ufw route allow in on ИНТЕРФЕЙС`. " if active or debian else "`firewall-offline-cmd --add-masquerade`. ")
+           if any(p.proto == "udp" or p.program == "openvpn" for p in extra) else "")
+    needed = "остальное нужное снаружи — из списка выше, но не базы и не панели. "
+    with contextlib.suppress(Skip):
+        if not active and debian and "rules.v4" in server.names("/etc/iptables"):
+            return ("Правила здесь хранит iptables-persistent, поэтому ufw не ставить: он его удалит, и ваши правила пропадут после перезагрузки. Править /etc/iptables/rules.v4 и "
+                    f"rules.v6: первым разрешить порт SSH ({', '.join(map(str, ssh)) or 'по которому заходите'}), потом 80, 443 и остальное нужное, и только последним запретить "
+                    f"прочее. Лучше попросить того, кто это настраивал. {SPARE_DOOR}")
+    if active or debian:
+        inner = ("Если контейнеры ходят к базе на самом сервере, разрешить и это: `ufw allow from 172.16.0.0/12 to any port 5432 proto tcp`, со своим портом. " if docker else "")
+        last = ("Проверить `ufw show added` и закрыть остальное: `ufw default deny incoming`. " if active else
+                "Проверить `ufw show added`: если порта SSH там нет, включать нельзя, вход на сервер пропадёт. Включить: `ufw enable`. ")
+        steps = (f"{'Сначала' if active else 'Поставить ufw, если его нет: `apt install ufw`. До включения'} {first}. Потом всё, что должно быть видно снаружи: "
+                 f"для сайта `ufw allow 80,443/tcp`, {needed}{inner}{vpn}{last}")
+    else:
+        inner = ("После запуска перезапустить Docker (`systemctl restart docker`), иначе у контейнеров пропадёт сеть. До этого включить им автозапуск: "
+                 "`docker update --restart unless-stopped ИМЯ`. " if docker else "")
+        steps = (f"Поставить firewalld, если его нет: `dnf install firewalld`. До запуска {first}. Потом всё, что должно быть видно снаружи: для сайта "
+                 f"`firewall-offline-cmd --add-service=http --add-service=https`, {needed}{vpn}Запустить: `systemctl enable --now firewalld`. {inner}")
+    return f"{steps}{second_window(server)}. {SPARE_DOOR}" + (" Порты контейнеров Docker так не закрыть: для них в docker-compose.yml пишут `127.0.0.1:` перед номером." if docker else "")
+
+
+@check("firewall", "Файрвол")
+def firewall_state(server):
+    if not server.is_root:
+        raise Skip("no_root", "правила файрвола")
+    view = outside(server)
+    yield from view.missed
+    # Порт 1 никто не открывает: если пускают и туда, файрвол не закрывает ничего.
+    state = {v: view.passes(v, "tcp", 1) for v in (4, 6) if v == 4 or view.networks[0].card.get(6)}
+    if state[4] == "unknown" or "unknown" in state.values() and "open" not in state.values():
+        raise Skip("error", "правила файрвола не разобрали")
+    if "open" not in state.values():
+        return
+    ssh = []
+    with contextlib.suppress(Skip):
+        ssh = ssh_ports(server)
+    seen = [p for p in exposed(server) if p.proto == "tcp" or p.number not in USUAL_UDP]
+    extra = [p for p in seen if (p.number != 443 if p.proto == "udp" else p.number not in (*ssh, 80, 443))]
+    if state[4] != "open":
+        allowed = " ".join(f"`ufw allow {port}/tcp`" for port in ssh) or "`ufw allow ПОРТ/tcp` для порта SSH"
+        yield Finding(
+            "firewall.ipv6", "high" if any(p.only_ipv6 for p in extra) else "low", "Файрвол не закрывает IPv6",
+            "По IPv4 лишнее закрыто, а по IPv6 к серверу пускают всех. У многих серверов есть оба адреса.",
+            f"В /etc/default/ufw поставить `IPV6=yes`. Прежние разрешения на IPv6 сами не перейдут, поэтому до перезагрузки правил выполнить их заново, первым — порт SSH: {allowed}. "
+            "Потом `ufw allow 80,443/tcp` для сайта и остальные из `ufw show added`. Ответ `problem running` здесь не страшен: правило записано. Применить: `ufw reload`. В `ufw status` у порта SSH должна появиться строка с пометкой (v6), "
+            f"иначе вернуть `IPV6=no`. {second_window(server)}. {SPARE_DOOR}" if ufw_works(server) else
+            "Закрыть IPv6 той же программой, которая закрывает IPv4: найти в её настройках раздел IPv6. Первым разрешить порт SSH"
+            f"{' (' + ', '.join(map(str, ssh)) + ')' if ssh else ''}, потом 80 и 443 для сайта и ICMPv6, без которого IPv6 не работает, и только последним запретить остальное. "
+            f"{second_window(server)}. {SPARE_DOOR}", [Evidence("firewall", "IPv6")])
+        return
+    risky = any(p.seen == "open" and not p.container for p in extra)
+    yield Finding(
+        "firewall.open", "high" if risky else "low", "Файрвол включён, но пускает всех" if ufw_works(server) else "На сервере нет файрвола",
+        ("Всё, что запустите вы или ваш ИИ-агент, сразу открыто на всех адресах: база, панель, приложение на время проверки. " if risky else
+         "Сейчас лишнего наружу не открыто. Но любая программа, которую вы запустите завтра, будет видна всем. ")
+        + "Файрвол в панели хостера отсюда не виден: если он настроен, этот пункт можно пропустить.",
+        turn_on_firewall(server, ssh, extra),
+        [Evidence("port", str(p.number) + ("/udp" if p.proto == "udp" else ""), p.owner) for p in seen] or [Evidence("firewall", "входящие соединения")])
+
+
+GUARDS = {"crowdsec", "sshguard", "denyhosts", "denyhosts.py"}
+
+
+@check("bruteforce", "Защита от подбора паролей")
+def bruteforce(server):
+    sshd(server)
+    root = sshd_settings(server, "root")[0]
+    if not any(takes_password(sshd_settings(server, u.name)[0], u.uid == 0) for u in users(server) if u.can_login):
+        return
+    if not server.is_root:
+        raise Skip("no_root", "есть ли у кого-то пароль и следит ли fail2ban за SSH")
+    if "set" not in passwords(server).values() or not ssh_is_open(server) or option(root, "maxauthtries") == "0":
+        return
+    names = {os.path.basename(word) for p in processes(server) for word in p.args[:2] if not container_id(server, p.pid)}
+    if names & GUARDS:
+        return
+    numbers = ssh_ports(server)
+    numbered = (f" SSH здесь работает не только на обычном порту, поэтому в тот же раздел дописать `port = {','.join(map(str, numbers))}`: иначе fail2ban закроет не тот."
+                if numbers != [22] else "")
+    settings = ("Создать /etc/fail2ban/jail.d/sshd.local с разделом `[sshd]` и строками `enabled = true` и `backend = systemd`." + numbered
+                + " Туда же `ignoreip = 127.0.0.1/8 ВАШ_АДРЕС`, если ваш адрес постоянный: так вы не закроете вход самому себе, когда ошибётесь в пароле. "
+                "Применить: `systemctl enable --now fail2ban` и `systemctl restart fail2ban`, проверить: `fail2ban-client status sshd`.")
+    risk = "Боты могут пробовать пароли сколько угодно раз. Надёжнее всего выключить вход по паролю совсем: тогда эта защита не нужна."
+    if "fail2ban-server" not in names:
+        yield Finding("ssh.no_guard", "low", "Никто не мешает подбирать пароль к SSH", risk,
+                      ("Поставить fail2ban: `apt install fail2ban python3-systemd`. " if is_debian(server) else "Поставить fail2ban из EPEL: `dnf install epel-release` и `dnf install fail2ban`. ")
+                      + settings, [Evidence("service", "fail2ban", detail="не работает")])
+        return
+    jails = re.search(r"Jail list:\s*(.*)", server.run("fail2ban-client", "status"))
+    if not any("ssh" in jail for jail in (jails.group(1) if jails else "").split(",")):
+        yield Finding("ssh.guard_blind", "low", "fail2ban работает, но за SSH не следит", risk, settings, [Evidence("service", "fail2ban", detail="нет раздела sshd")])
+
+
+# Docker.
+
+# Без доступа к Docker они не работают.
+DOCKER_TOOLS = re.compile(r"(?:traefik|portainer(?:-ce|-ee|_agent)?|agent|watchtower|nginx-proxy|docker-gen|acme-companion|dozzle|autoheal|diun|coolify\S*|dokploy|netdata|cadvisor|"
+                          r"docker-socket-proxy|socket-proxy|caddy-docker-proxy|ouroboros|gitlab-runner|act_runner|woodpecker-agent|homepage|glances|promtail|vector|beszel-agent|"
+                          r"dockge|sentinel|jenkins\S*|all-in-one|alloy|telegraf|crowdsec|uptime-kuma|yacht|lazydocker|komodo\S*|periphery)$")
+SOCKET = re.compile(r"(?:/docker\.sock|^(?:/var)?/run/?)$")
+LOG_HIGH = 1024 ** 3
+
+
+@check("containers", "Контейнеры Docker")
+def containers_setup(server):
+    running = [c for c in docker_containers(server) if at(c, "State").get("Running")]
+    # Контейнеры Kubernetes и Swarm запускают, перезапускают и ограничивают они сами.
+    own = [c for c in running if not any(name.startswith(("com.docker.swarm.", "io.kubernetes.")) for name in at(c, "Config").get("Labels") or {})]
+
+    def named(chosen, **details):
+        return [Evidence("container", c.get("Name", "").lstrip("/"), detail=details.get("detail", "")) for c in chosen]
+
+    privileged = [c for c in own if at(c, "HostConfig").get("Privileged")]
+    if privileged:
+        yield Finding(
+            "docker.privileged", "high", "Контейнеры с полным доступом к серверу",
+            "Они запущены с `privileged`: кто взломает программу внутри, получит весь сервер.",
+            "Некоторым программам этот режим нужен (сборка образов, VPN, наблюдение за сервером): их оставить, но панель наружу не открывать. Обычному приложению не нужен. "
+            f"{RECREATE} Потом убрать `privileged: true` из docker-compose.yml и выполнить `docker compose up -d`. Нужна отдельная возможность — выдать только её через `cap_add`.", named(privileged))
+    with_socket = [c for c in own if c not in privileged and any(SOCKET.search(str(m.get("Source", ""))) for m in c.get("Mounts") or [])]
+    for level, chosen in (("high", [c for c in with_socket if not DOCKER_TOOLS.match(image_of(c))]), ("low", [c for c in with_socket if DOCKER_TOOLS.match(image_of(c))])):
+        if chosen:
+            yield Finding(
+                "docker.socket", level, "Контейнеры, которые управляют всем Docker",
+                "Внутрь передан docker.sock. Через него можно запустить контейнер с доступом ко всему диску, поэтому взлом такой программы — это взлом сервера.",
+                "Если это панель, сборщик или наблюдение за контейнерами, он ей нужен: оставить и не открывать всем. Обычному приложению не нужен. " + RECREATE
+                + " Потом убрать docker.sock из `volumes` в docker-compose.yml и выполнить `docker compose up -d`." if level == "high" else
+                "Этой программе он нужен для работы, убирать нельзя. Следить, чтобы её панель не была открыта всем, и обновлять. Строже — поставить между ними docker-socket-proxy. "
+                "Пометка `:ro` не защищает: команды Docker принимает и так.", named(chosen))
+    fragile = [c for c in own if at(c, "HostConfig", "RestartPolicy").get("Name") in (None, "", "no") and not at(c, "HostConfig").get("AutoRemove")
+               and str((at(c, "Config").get("Labels") or {}).get("com.docker.compose.oneoff")).lower() != "true"]
+    if fragile:
+        yield Finding(
+            "docker.no_restart", "high", "Контейнеры, которые не поднимутся сами",
+            "После перезагрузки сервера или сбоя такой контейнер останется выключенным, и сайт не заработает, пока его не запустят руками.",
+            "Включить сразу, без перезапуска: `docker update --restart unless-stopped ИМЯ`. И дописать `restart: unless-stopped` в docker-compose.yml, иначе при следующем обновлении "
+            "настройка пропадёт. Если контейнер запускает служба systemd, ничего не менять.", named(fragile))
+    endless = [c for c in own if at(c, "HostConfig", "LogConfig").get("Type") == "json-file" and not (at(c, "HostConfig", "LogConfig").get("Config") or {}).get("max-size")]
+    heavy = {}
+    for c in endless:
+        with contextlib.suppress(Skip):
+            size = server.stat(c.get("LogPath") or "/").st_size
+            if size >= LOG_HIGH:
+                heavy[c.get("Id")] = size
+    if endless:
+        endless.sort(key=lambda c: -heavy.get(c.get("Id"), 0))
+        yield Finding(
+            "docker.logs", "high" if heavy else "low", "Журналы контейнеров растут без предела",
+            "Docker сам их не обрезает. Со временем они займут весь диск, и тогда остановятся база и сайт.",
+            f"{RECREATE} Потом в docker-compose.yml каждой службе дописать `logging:` с `driver: json-file` и `options:` — `max-size: \"10m\"`, `max-file: \"3\"` — и выполнить "
+            "`docker compose up -d`. Старый журнал при этом исчезнет.",
+            [Evidence("container", c.get("Name", "").lstrip("/"), detail=f"журнал {amount(heavy[c.get('Id')])}" if c.get("Id") in heavy else "") for c in endless])
+
+
+# Обновления.
+
+APT_INST = re.compile(r"^Inst (\S+)(?: \[([^\]]*)\])? \((\S+) ([^)]*)\)", re.M)
+REBOOT_DAYS = 30
+# До какого дня система бесплатно получает исправления безопасности.
+SUPPORTED = {("ubuntu", "18.04"): "2023-05-31", ("ubuntu", "20.04"): "2025-05-31", ("ubuntu", "22.04"): "2027-04-30", ("ubuntu", "24.04"): "2029-04-30",
+             ("ubuntu", "24.10"): "2025-07-10", ("ubuntu", "25.04"): "2026-01-15", ("debian", "10"): "2024-06-30", ("debian", "11"): "2026-08-31", ("debian", "12"): "2028-06-30"}
+LISTS_DAYS = 14
+
+
+def waiting_updates(server):
+    """Сколько обновлений безопасности ещё не поставили."""
+    try:
+        # Без ключей apt пишет на диск: собранный кэш пакетов и журнал расчёта. Кэш всё равно соберёт, но в памяти.
+        plan = server.run("apt-get", "-s", "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Log::Planner=", "-o", "Dir::Log::Solver=",
+                          "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade", seconds=25)
+        return sum("-security" in source.lower() for _, _, _, source in APT_INST.findall(plan))
+    except Skip:
+        # apt из Ubuntu 22.04 не обходится без временных файлов. Но система и сама ведёт счёт: его показывают при входе по SSH.
+        with contextlib.suppress(Skip):
+            text = server.read("/var/lib/update-notifier/updates-available")
+            count = re.search(r"^(\d+) of these updates (?:is a|are) (?:standard )?security update", text, re.M)
+            if count or re.search(r"^\d+ updates? can be ", text, re.M):
+                return int(count.group(1)) if count else 0
+        raise
+
+
+@check("updates", "Обновления безопасности")
+def security_updates(server):
+    release = {}
+    with contextlib.suppress(Skip):
+        release = dict(re.findall(r'^(ID|VERSION_ID)="?([\w.]+)', server.read("/etc/os-release"), re.M))
+    last = SUPPORTED.get((release.get("ID"), release.get("VERSION_ID")))
+    paid = False
+    with contextlib.suppress(Skip):
+        # Платная или бесплатная подписка Ubuntu Pro продлевает срок.
+        paid = "machine-token.json" in server.names("/var/lib/ubuntu-advantage/private")
+    if last and not paid and time.strftime("%Y-%m-%d", time.gmtime()) > last:
+        yield Finding(
+            "updates.old_system", "high", "Система больше не получает исправления безопасности",
+            "Новые дыры в ней уже не закрывают, даже если обновления включены.",
+            "Надёжнее всего взять новый сервер со свежей системой, перенести на него сайты и данные, проверить и только потом выключить старый. Обновлять систему на месте можно, "
+            "но сначала сделать снимок сервера в панели хостера и копии баз. Для Ubuntu есть и третий путь: подписка Ubuntu Pro, для себя она бесплатна на пяти серверах.",
+            [Evidence("system", f"{release['ID']} {release['VERSION_ID']}", detail=f"поддержка кончилась {last}")])
+    with contextlib.suppress(Skip):
+        days = int((time.time() - server.stat("/run/reboot-required").st_mtime) // DAY)
+        yield Finding(
+            "updates.reboot", "high" if days >= REBOOT_DAYS else "low", "Сервер ждёт перезагрузки",
+            "Обновления уже стоят, но ядро и часть программ работают старые, с известными дырами.",
+            "Выбрать спокойное время и сначала проверить, что всё поднимется само: у контейнеров включён автозапуск (`docker update --restart unless-stopped ИМЯ`), службы включены (`systemctl is-enabled ИМЯ`), консоль в панели хостера "
+            "открывается. Потом `reboot`.", [Evidence("file", "/run/reboot-required", detail=f"дней ждёт: {days}")])
+    settings = server.run("apt-config", "shell", "LISTS", "APT::Periodic::Update-Package-Lists", "SETUP", "APT::Periodic::Unattended-Upgrade")
+    automatic = len(re.findall(r"^(?:LISTS|SETUP)='[1-9]", settings, re.M)) == 2
+    with contextlib.suppress(Skip):
+        automatic = automatic and "install ok installed" in server.run("dpkg-query", "-W", "-f=${Status}", "unattended-upgrades", ok=(0, 1))
+    age = None
+    for path in ("/var/lib/apt/periodic/update-success-stamp", "/var/lib/apt/lists/partial"):
+        with contextlib.suppress(Skip):
+            if age is None and any(name.endswith("Release") for name in server.names("/var/lib/apt/lists")):
+                age = int((time.time() - server.stat(path).st_mtime) // DAY)
+    waiting, state = 0, "списки пакетов ни разу не скачивали"
+    if age is not None:
+        try:
+            waiting = waiting_updates(server)
+            state = f"ждут: {waiting}"
+        except Skip as why:
+            state = "сколько ждут, не узнали"
+            yield Skip(why.reason, "сколько обновлений безопасности ждут")
+    install = ("в спокойное время `apt update` и `apt upgrade`. Вопрос про изменённый файл настроек — оставить свой вариант. Если обновится Docker, контейнеры остановятся, и вернутся "
+               "только те, у кого включён автозапуск: до обновления выполнить `docker update --restart unless-stopped ИМЯ`.")
+    if not automatic:
+        yield Finding(
+            "updates.manual", "high" if waiting or age is None or age > LISTS_DAYS else "low", "Обновления безопасности не ставятся сами",
+            "О новых дырах в программах узнают все сразу, и боты пробуют их в первые же дни. Без автоматических обновлений сервер остаётся с ними, пока о нём не вспомнят.",
+            f"Поставить то, что накопилось: {install} Потом включить автоматические: `apt install unattended-upgrades` и `dpkg-reconfigure -plow unattended-upgrades`, ответить «да». "
+            "Сам сервер при этом не перезагружается.",
+            [Evidence("packages", "обновления безопасности", detail=state)])
+    elif waiting and age is not None and age > LISTS_DAYS:
+        yield Finding(
+            "updates.stuck", "high", "Автоматические обновления включены, но не работают",
+            "Обновления безопасности накапливаются, а сервер остаётся с известными дырами.",
+            f"Посмотреть причину: `journalctl -u apt-daily-upgrade -n 50`. Поставить накопившееся руками: {install}",
+            [Evidence("packages", "обновления безопасности", detail=f"{state}, списки обновляли дней назад: {age}")])
 
 
 def main(argv=None):

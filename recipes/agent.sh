@@ -1166,6 +1166,18 @@ refuse() {
 	send_result "$id" failed "$why"
 }
 
+# policy_allows ID ПОДРОБНОСТИ ВИД [ЗНАЧЕНИЕ_1] [ЗНАЧЕНИЕ_2] — можно ли выполнить команду (strict.py); если нет,
+# отвечает дашборду сам. Сбой проверки — тоже отказ: лучше не выполнить команду, чем выполнить лишнюю.
+policy_allows() {
+	local id=$1 details=$2 why
+	shift 2
+	why=$(python3 "$RECIPES_DIR/strict.py" check "$@" 2>&1) && return 0
+	audit refused "$id" "$1" "$details"
+	refuse "$id" "$1" "${why:-не удалось проверить настройки строгого режима}"
+	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
+	return 1
+}
+
 # long_running — идёт ли фоновая долгая команда. По таблице заданий bash, а не kill -0: номер
 # завершившегося процесса мог уже достаться другому. jobs — в файл, а не через $(…): в подоболочке
 # таблица заданий не та же.
@@ -1311,7 +1323,7 @@ stop_current() {
 
 handle() {
 	# CMD_KIND видит send_result: local, чтобы ключи, принятые посреди другой команды, не подменили её вид.
-	local f=() why details app="" flusher="" CMD_KIND=unknown
+	local f=() details app="" flusher="" CMD_KIND=unknown
 	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
 	mapfile -d '' -t f < <(python3 -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP" <"$1")
 	rm -f "$1"
@@ -1335,17 +1347,20 @@ handle() {
 	ai_session) details="action=${f[3]} session=${f[4]:-} project=${f[5]:-} tool=${f[6]:-} model=${f[7]:-} run=${f[8]:-}" ;;
 	*) details="" ;;
 	esac
-	# Сбой проверки — тоже отказ: в строгом режиме лучше не выполнить команду, чем выполнить лишнюю. Код
-	# входа в Claude в аргументы не идёт: их видят все пользователи сервера.
+	# Код входа в Claude в аргументы не идёт: их видят все пользователи сервера.
 	local policy=("${f[2]}" "${f[3]:-}" "${f[4]:-}")
 	[[ ${f[2]} == ai_login ]] && policy=(ai_login)
-	if ! why=$(python3 "$RECIPES_DIR/strict.py" check "${policy[@]}" 2>&1); then
-		audit refused "${f[1]}" "${f[2]}" "$details"
-		refuse "${f[1]}" "${f[2]}" "${why:-не удалось проверить настройки строгого режима}"
-		rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
-		return
-	fi
+	policy_allows "${f[1]}" "$details" "${policy[@]}" || return 0
 	audit accepted "${f[1]}" "${f[2]}" "$details"
+	case ${f[2]} in
+	data_move) app=${f[4]} ;;
+	deploy | restart | remove) app=${f[3]} ;;
+	esac
+	if must_wait_long "${f[2]}" "$app"; then
+		wait_long "${f[1]}"
+		# Ожидание бывает долгим: строгий режим могли включить уже после первой проверки.
+		policy_allows "${f[1]}" "$details" "${policy[@]}" || return 0
+	fi
 	# Переменные из дашборда могут увести данные приложения на чужой сервер, а ключ для них публичный:
 	# в строгом режиме значения задаются только на сервере, в shared/user.env.
 	if strict_mode; then
@@ -1355,11 +1370,6 @@ handle() {
 		restart) f[4]=0 ;;
 		esac
 	fi
-	case ${f[2]} in
-	data_move) app=${f[4]} ;;
-	deploy | restart | remove) app=${f[3]} ;;
-	esac
-	must_wait_long "${f[2]}" "$app" && wait_long "${f[1]}"
 	[[ -n $LONG_PID ]] && local CMD_LOG=$SIDE_LOG
 	if results_pending; then
 		results_flusher &

@@ -2,6 +2,7 @@
 
 Запреты проверяются на самом сервере, поэтому тесты идут от лица недобросовестного дашборда.
 """
+import ast
 import json
 import os
 import re
@@ -9,13 +10,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 RECIPES = os.path.join(os.path.dirname(__file__), "..", "recipes")
 sys.path.insert(0, RECIPES)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import strict  # noqa: E402
-from test_agent import HANDLE_FUNCS, agent_funcs, agent_globals  # noqa: E402
+from test_agent import HANDLE_FUNCS, PARSE_PY, agent_funcs, agent_globals  # noqa: E402
 
 CID = "0192e000-0000-7000-8000-000000000001"
 
@@ -43,7 +45,7 @@ class RefusalTest(unittest.TestCase):
             self.assertIsNone(self.refuse(kind, "shop", "other/repo", is_strict=False), kind)
 
     def test_access_to_the_server_is_closed(self):
-        for kind in ("update", "ssh_keys", "ssh_password", "db_query", "data_move", "os_upgrade", "ai_setup", "ai_login"):
+        for kind in ("update", "ssh_keys", "ssh_password", "db_query", "data_move", "os_upgrade", "ai_setup", "ai_login", "ai_session"):
             self.assertIn("строгий режим", self.refuse(kind), kind)
         self.assertIn("строгий режим запрещает запросы к базе из дашборда на этом сервере.", self.refuse("db_query"))
 
@@ -63,6 +65,50 @@ class RefusalTest(unittest.TestCase):
 
     def test_restart_is_allowed(self):
         self.assertIsNone(self.refuse("restart", "shop", "1"))
+
+    def test_unknown_kind_is_refused(self):
+        for kind in ("", " ", "deploy ", "deploy\n", "Deploy", "ssh-keys", "ssh_keys_remove", "app_logs", "*", "-h", "деплой", "\udcff", "x" * 5000):
+            why = self.refuse(kind, "shop", "owner/shop")
+            self.assertIn("незнакома", why or "", repr(kind))
+            self.assertTrue(why.isprintable(), repr(kind))
+            self.assertLess(len(why), 300, repr(kind))
+            self.assertIsNone(self.refuse(kind, "shop", "owner/shop", is_strict=False), repr(kind))
+
+
+def parsed_kinds(source):
+    """Виды команд в разборе агента: какие он узнаёт у дашборда и какие отдаёт дальше, в проверку политики."""
+    known, passed = set(), set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "kind":
+            for value in node.comparators:
+                known |= {ast.literal_eval(value)} if isinstance(value, ast.Constant) else set(ast.literal_eval(value))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "emit" \
+                and ast.literal_eval(node.args[0]) == "ok":
+            passed.add(ast.literal_eval(node.args[2]))
+    return known, passed
+
+
+class KindsTableTest(unittest.TestCase):
+    """Новая команда агента обязана явно попасть в политику: в REFUSED или в ALLOWED."""
+
+    # Проверка политики видит эту команду как ssh_keys: так её отдаёт разбор.
+    ALIASES = {"ssh_keys_remove": "ssh_keys"}
+
+    def test_every_agent_command_is_in_the_table(self):
+        known, passed = parsed_kinds(PARSE_PY)
+        self.assertIn("deploy", known, "разбор команд в agent.sh изменился: тест его больше не понимает")
+        table = {*strict.REFUSED, *strict.ALLOWED}
+        self.assertEqual(passed, table, "виды команд в agent.sh и strict.py разошлись")
+        self.assertEqual({self.ALIASES.get(kind, kind) for kind in known}, table, "виды команд в agent.sh и strict.py разошлись")
+
+    def test_kind_is_either_refused_or_allowed(self):
+        self.assertEqual(set(strict.REFUSED) & set(strict.ALLOWED), set())
+
+    def test_forgotten_kind_is_noticed(self):
+        new = 'if kind == "app_logs":\n    emit("ok", cid, "app_logs")\n'
+        known, passed = parsed_kinds(PARSE_PY.replace('if kind == "remove":', new + 'if kind == "remove":', 1))
+        self.assertIn("app_logs", known)
+        self.assertIn("app_logs", passed)
 
 
 class PolicyFileTest(unittest.TestCase):
@@ -87,6 +133,89 @@ class PolicyFileTest(unittest.TestCase):
             with open(self.path, "w") as f:
                 f.write(line)
             self.assertEqual(strict.read_policy(self.path)[0], want, line)
+
+
+    def test_mode_is_clear_only_as_written_by_strict_py(self):
+        self.assertTrue(strict.mode_is_clear(self.path), "файла нет — обычный режим")
+        for on in (True, False):
+            strict.write_policy(on, ["a/a"], self.path)
+            self.assertTrue(strict.mode_is_clear(self.path))
+        for line in (b"AIRLOK_MODE=strict\r", b" AIRLOK_MODE=strict", b"AIRLOK_MODE=strict ", b"AIRLOK_MODE = strict", b'AIRLOK_MODE="strict"',
+                     b"AIRLOK_MODE=Strict", b"export AIRLOK_MODE=strict", b"AIRLOK_MODE=strict # x", b"\xef\xbb\xbfAIRLOK_MODE=strict",
+                     b"AIRLOK_MODE=strict\0", b"AIRLOK_MODE=", b"AIRLOK_MODE=strict\nAIRLOK_MODE=normal", b"# AIRLOK_MODE=strict", b""):
+            with open(self.path, "wb") as f:
+                f.write(line + b"\nALLOW_REPO=a/a\n")
+            self.assertFalse(strict.mode_is_clear(self.path), line)
+
+    def test_shell_agrees_when_the_mode_is_clear(self):
+        script = 'source "$1"; POLICY_CONF=$2; strict_mode'
+        for on in (True, False):
+            strict.write_policy(on, ["a/a"], self.path)
+            shell = subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh"), self.path]).returncode == 0
+            self.assertEqual(shell, on)
+
+
+class DashboardWindowsTest(unittest.TestCase):
+    """Окна ИИ, открытые до включения режима, не должны пережить включение."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = os.path.realpath(tmp.name)
+        patch = mock.patch.object(strict, "RECIPES", self.dir)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_only_agent_windows_are_found(self):
+        term = os.path.join(self.dir, "aiterm.py")
+        commands = {"1": ["python3", term, "relay", "id", "shop"], "2": ["python3", os.path.join(self.dir, "aichat.py"), "relay", "id"],
+                    "3": ["python3", term, "start", "relay", "claude"], "4": ["python3", "/home/user/aiterm.py", "relay", "id"],
+                    "5": ["vim", term], "6": [], "self": ["python3", term, "relay"]}
+        for pid, args in commands.items():
+            os.makedirs(os.path.join(self.dir, "proc", pid))
+            with open(os.path.join(self.dir, "proc", pid, "cmdline"), "wb") as f:
+                f.write(b"".join(a.encode() + b"\0" for a in args))
+        self.assertEqual(sorted(strict.dashboard_windows(os.path.join(self.dir, "proc"))), [1, 2])
+
+    def test_every_window_of_the_agent_is_known(self):
+        with open(os.path.join(RECIPES, "agent.sh"), encoding="utf-8") as f:
+            opened = set(re.findall(r'/(\w+\.py)" relay ', f.read()))
+        self.assertEqual(opened, set(strict.WINDOWS), "агент открывает дашборду окно, которое enable не закроет")
+
+    def test_window_opened_a_moment_later_is_closed(self):
+        scans = [[], [], [7], []]
+        with mock.patch.object(strict, "dashboard_windows", side_effect=lambda: scans.pop(0) if scans else []), \
+                mock.patch.object(strict.time, "sleep"), mock.patch.object(strict.os, "kill") as kill:
+            self.assertEqual(strict.close_dashboard_windows(), 1)
+        kill.assert_called_once_with(7, strict.signal.SIGTERM)
+
+    def spawn(self, name, *args, ignore_term=False):
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as f:
+            f.write("import signal, time\n" + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "") + "print('ready', flush=True)\ntime.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, path, *args], stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        p.stdout.readline()
+        return p
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "нужен /proc, как на сервере")
+    def test_windows_are_closed_and_other_processes_live(self):
+        window, stubborn = self.spawn("aiterm.py", "relay", "id", "shop"), self.spawn("aichat.py", "relay", "id", ignore_term=True)
+        other = self.spawn("aiauto.py", "tick")
+        self.assertEqual(strict.close_dashboard_windows(), 2)
+        self.assertIsNotNone(window.wait(5))
+        self.assertIsNotNone(stubborn.wait(5))
+        self.assertIsNone(other.poll())
+
+    def test_enable_closes_windows_after_the_policy_is_written(self):
+        path = os.path.join(self.dir, "airlok", "policy.env")
+        seen = []
+        with mock.patch.object(strict, "service"), mock.patch.object(strict, "device_keys", return_value=[]), mock.patch("builtins.print"), \
+                mock.patch.object(strict, "close_dashboard_windows", side_effect=lambda: seen.append(strict.read_policy(path)[0]) or 0):
+            strict.enable(["--allow-repo", "owner/shop"], path)
+        self.assertEqual(seen, [True])
 
 
 class InBranchTest(unittest.TestCase):
@@ -184,7 +313,7 @@ class HandleTest(unittest.TestCase):
             f'ENV_JSON={self.tmp.name!r}/env.json DBQ_JSON={self.tmp.name!r}/q.json KEYS_JSON={self.tmp.name!r}/k.json',
             'send_result() { echo "result $1 $2 $3"; }',
             'dashboard_fetch() { { echo "db-result $2"; cat "${4#@}"; echo; } >&2; }',
-            *[f'run_{n}() {{ echo "RUN {n} $*"; }}' for n in ("update", "restart", "remove", "db_query", "ssh_keys", "ssh_password", "data_move", "os_reboot", "os_upgrade", "ai_setup", "ai_login", "deploy")],
+            *[f'run_{n}() {{ echo "RUN {n} $*"; }}' for n in ("update", "restart", "remove", "db_query", "ssh_keys", "ssh_password", "data_move", "os_reboot", "os_upgrade", "ai_setup", "ai_login", "ai_session", "deploy")],
             parse, funcs,
             # Выкатка и перенос данных идут в фоне: дождаться их вывода.
             'handle "$2"; wait_long',
@@ -242,6 +371,25 @@ class HandleTest(unittest.TestCase):
         with open(self.audit, encoding="utf-8") as f:
             self.assertNotIn("SeCrEtCoDe", f.read(), "код входа в журнал команд не попадает")
 
+    def test_kind_missing_from_the_table_is_not_run(self):
+        """Разбор уже знает новую команду, а в strict.py её забыли: по умолчанию handle запустил бы публикацию."""
+        known = self.script
+        self.script = known.replace('if kind == "update":', 'if kind == "app_logs":\n    emit("ok", cid, "app_logs", "shop")\nif kind == "update":', 1)
+        self.assertNotEqual(self.script, known)
+        self.enable("owner/shop")
+        out = self.handle({"kind": "app_logs"})
+        self.assertNotIn("RUN ", out)
+        self.assertIn(f"result {CID} failed", out)
+        self.assertIn("незнакома", out)
+
+    def test_ai_session_gets_an_answer_on_its_own_route(self):
+        cmd = {"kind": "ai_session", "ai_session": {"action": "attach", "session": "shop"}}
+        self.assertIn("RUN ai_session", self.handle(cmd))
+        self.enable("owner/shop")
+        out = self.handle(cmd)
+        self.assertNotIn("RUN ", out)
+        self.assertIn(f"db-result /agent/v1/ai-sessions/{CID}/result", out)
+
     def test_strict_deploy(self):
         self.enable("owner/shop")
         self.assertIn(f"RUN deploy {CID} shop owner/shop", self.handle(self.deploy()))
@@ -283,6 +431,48 @@ class HandleTest(unittest.TestCase):
         self.handle({"kind": "update"})
         self.assertTrue(os.path.exists(self.audit + ".1"))
         self.assertLess(os.path.getsize(self.audit), 1000)
+
+    def test_mode_enabled_while_the_command_waits(self):
+        """Команду приняли в обычном режиме, а пока она ждала долгую, человек включил строгий."""
+        ready = self.script
+        wait = f"(sleep 0.5; mv {self.policy}.new {self.policy}) & LONG_PID=$! LONG_ID=long LONG_APP=other LONG_KIND=deploy\n"
+        env = [{"name": "DATABASE_URL", "value": "v1:QUJD"}]
+        for cmd, runs in (({"kind": "update"}, None), (self.deploy("attacker/repo"), None), (self.deploy(env=env), r"RUN deploy .* 0\s*$")):
+            strict.write_policy(False, [], self.policy)
+            strict.write_policy(True, ["owner/shop"], self.policy + ".new")
+            self.script = ready.replace('handle "$2"; wait_long', wait + 'handle "$2"; wait_long')
+            out = self.handle(cmd)
+            self.assertIn("ждёт конца команды long", out)
+            if runs:
+                self.assertRegex(out, runs, "переменные из дашборда после включения режима не принимаются")
+                continue
+            self.assertNotIn("RUN ", out, cmd)
+            self.assertIn(f"result {CID} failed", out)
+            with open(self.audit, encoding="utf-8") as f:
+                self.assertIn(f"refused {CID} {cmd['kind']}", f.read().splitlines()[-1])
+
+    def test_unclear_mode_refuses_everything(self):
+        env = [{"name": "DATABASE_URL", "value": "v1:QUJD"}]
+        for text in ("AIRLOK_MODE=strict\r\nALLOW_REPO=owner/shop\r\n", "AIRLOK_MODE=Strict\nALLOW_REPO=owner/shop\n"):
+            with open(self.policy, "w", newline="") as f:
+                f.write(text)
+            for cmd in ({"kind": "update"}, self.deploy(), self.deploy(env=env), {"kind": "restart", "restart": {"app": "shop"}}):
+                out = self.handle(cmd)
+                self.assertNotIn("RUN ", out, cmd)
+                self.assertIn("strict.py enable", out, cmd)
+
+    def test_allow_does_not_guess_an_unclear_mode(self):
+        path = os.path.join(self.tmp.name, "strict.py")
+        with open(path, encoding="utf-8") as f:
+            source = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(source.replace("os.geteuid() != 0", "False"))
+        with open(self.policy, "w", encoding="utf-8") as f:
+            f.write('AIRLOK_MODE="strict"\n')
+        out = subprocess.run([sys.executable, path, "allow", "owner/shop"], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1, out.stdout)
+        with open(self.policy, encoding="utf-8") as f:
+            self.assertEqual(f.read(), 'AIRLOK_MODE="strict"\n', "режим не угадываем и файл не трогаем")
 
     def test_broken_policy_check_refuses(self):
         self.enable("owner/shop")

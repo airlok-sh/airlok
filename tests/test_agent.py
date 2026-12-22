@@ -981,7 +981,7 @@ def agent_globals(run_dir):
 
 
 STOP_MESSAGE_LINE = re.search(r"^STOP_MESSAGE=.*$", SOURCE, re.M).group(0)
-HANDLE_FUNCS = ("handle", "drop_result", "results_pending", "results_flusher", "jitter", "long_running", "reap_long",
+HANDLE_FUNCS = ("handle", "policy_allows", "drop_result", "results_pending", "results_flusher", "jitter", "long_running", "reap_long",
                 "wait_long", "must_wait_long", "long_job", "stop_recipe", "recipe_wait", "start_long", "stop_agent", "stop_current",
                 "sent_already", "sent_trim", "job_pending", "resume_later")
 

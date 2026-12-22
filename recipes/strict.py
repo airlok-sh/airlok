@@ -17,10 +17,15 @@
 import os
 import pwd
 import re
+import signal
 import subprocess
 import sys
+import time
 
 POLICY = "/etc/airlok/policy.env"
+RECIPES = os.path.dirname(os.path.realpath(__file__))
+# Окна, которые дашборд держит открытыми на сервере часами: терминал, чат, файлы и вывод автоматизации.
+WINDOWS = ("aiterm.py", "aichat.py", "aifiles.py", "aiauto.py")
 REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Как в агенте: другого вида он команду публикации не примет.
 GIT_URL = re.compile(r"^https://[a-z0-9.-]+(/[A-Za-z0-9_][A-Za-z0-9_.~-]*){2,8}\.git$")
@@ -36,7 +41,14 @@ REFUSED = {
     "ai_login": "вход в Claude из дашборда",
     "ai_session": "сессии ИИ-агента из дашборда",
 }
+# У deploy и remove есть условия, они в refusal. Вида, которого нет ни здесь, ни в REFUSED, строгий режим
+# не пропускает: забытая запись должна закрывать новую команду, а не открывать её взломанному дашборду.
+ALLOWED = ("deploy", "restart", "remove")
 HINT = "Настройки строгого режима меняются только на самом сервере: sudo /opt/airlok/recipes/strict.py show"
+
+
+UNCLEAR = (f"режим в {POLICY} записан непонятно: похоже, файл правили вручную. Пока он такой, агент не выполняет команды "
+           "дашборда. Запишите режим заново на самом сервере: sudo /opt/airlok/recipes/strict.py enable или disable")
 
 
 class PolicyError(Exception):
@@ -74,6 +86,18 @@ def read_policy(path=POLICY):
     return strict, repos
 
 
+def mode_is_clear(path=POLICY):
+    """Записан ли режим точно так, как его пишет write_policy. Рецепты на bash сравнивают строку буквально
+    (strict_mode в lib.sh), а «Strict» или кавычки молча дали бы обычный режим вместо строгого."""
+    try:
+        with open(path, "rb") as f:
+            lines = f.read().split(b"\n")
+    except FileNotFoundError:
+        return True
+    modes = [line for line in lines if b"AIRLOK_MODE" in line and not line.lstrip().startswith(b"#")]
+    return modes in ([b"AIRLOK_MODE=strict"], [b"AIRLOK_MODE=normal"])
+
+
 def write_policy(strict, repos, path=POLICY):
     os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
     lines = ["# Строгий режим агента Airlok. Менять через recipes/strict.py, дашборд этот файл не трогает.",
@@ -93,6 +117,10 @@ def refusal(strict, repos, kind, first="", second=""):
         return None
     if kind in REFUSED:
         return f"строгий режим запрещает {REFUSED[kind]} на этом сервере. {HINT}"
+    if kind not in ALLOWED:
+        # repr: вид приходит снаружи, а причина попадает в терминал, журнал и дашборд.
+        return (f"строгий режим: команда {repr(kind)[:60]} этому серверу незнакома, поэтому он её не выполнил. "
+                "Посмотреть, есть ли новая версия агента, можно на самом сервере: sudo /opt/airlok/recipes/update.sh")
     if kind == "remove" and second == "1":
         return f"строгий режим: удалять приложение вместе с данными из дашборда нельзя. {HINT}"
     if kind == "deploy":
@@ -120,11 +148,47 @@ def device_keys():
     return found
 
 
+def dashboard_windows(proc="/proc"):
+    """Процессы открытых из дашборда окон ИИ: агент запускает их как python3 …/recipes/aiterm.py relay …"""
+    found = []
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                args = [os.fsdecode(a) for a in f.read().split(b"\0")]
+        except OSError:
+            continue
+        if len(args) > 2 and args[2] == "relay" and os.path.basename(args[1]) in WINDOWS \
+                and os.path.realpath(os.path.dirname(args[1])) == RECIPES:
+            found.append(int(pid))
+    return found
+
+
+def close_dashboard_windows():
+    """Закрывает окна ИИ и возвращает, сколько их было. Сами сессии остаются на сервере."""
+    closed = set()
+    for attempt in range(10):
+        pids = dashboard_windows()
+        # Первые две секунды смотрим и впустую: агент мог проверить политику за миг до её записи.
+        if attempt > 3 and not pids:
+            break
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL if pid in closed else signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            closed.add(pid)
+        time.sleep(0.5)
+    return len(closed)
+
+
 def service(*args):
     subprocess.run(["systemctl", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
 def show(path=POLICY):
+    if not mode_is_clear(path):
+        print(f"Внимание: {UNCLEAR}")
+        return
     strict, repos = read_policy(path)
     print(f"Режим: {'строгий' if strict else 'обычный'}")
     if not strict:
@@ -142,10 +206,13 @@ def enable(args, path=POLICY):
         repos.append(normalize(args[1]))
         args = args[2:]
     write_policy(True, repos, path)
+    windows = close_dashboard_windows()
     # Логи приложений бывают с секретами, а опись ключей дашборду больше незачем.
     service("disable", "--now", "airlok-logs.service")
     service("start", "--no-block", "airlok-healthcheck.service")
     show(path)
+    if windows:
+        print(f"Закрыты окна ИИ, открытые из дашборда: {windows}. Сами сессии остались на сервере")
     for key_file in device_keys():
         print(f"Внимание: в {key_file} остались ключи, положенные через дашборд. Если они не ваши, уберите их: "
               f"sudo sed -i '/airlok-device:/d' {key_file}")
@@ -165,7 +232,7 @@ def main():
     command = args[0] if args else ""
     if command == "check":
         strict, repos = read_policy()
-        why = refusal(strict, repos, *args[1:4])
+        why = refusal(strict, repos, *args[1:4]) if mode_is_clear() else UNCLEAR
         if why:
             print(why)
             sys.exit(1)
@@ -185,6 +252,8 @@ def main():
         else:
             if len(args) != 2:
                 raise PolicyError(f"использование: strict.py {command} РЕПОЗИТОРИЙ")
+            if not mode_is_clear():
+                raise PolicyError(UNCLEAR)
             strict, repos = read_policy()
             repo = normalize(args[1])
             repos = [*repos, repo] if command == "allow" else [r for r in repos if r != repo]

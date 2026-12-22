@@ -738,6 +738,130 @@ class UploadsGroupTest(unittest.TestCase):
         self.assertEqual((after.st_gid, after.st_mode), (parent.st_gid, parent.st_mode), "каталог по ссылке не тронут")
 
 
+class AfterNewerTest(AptCase):
+    """Сервер вернули с более новой версии агента: её следы убраны, остальное не тронуто."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.dirname(self.bin)
+        self.units, self.recipes, self.unfinished = (os.path.join(self.root, d) for d in ("systemd", "recipes", "unfinished"))
+        for path in (self.units, self.recipes):
+            os.makedirs(path)
+        self.command = os.path.join(self.root, "airlok-backup")
+        self.ctl = os.path.join(self.root, "airlokctl")
+        self.policy = os.path.join(self.root, "policy.env")
+        self.recover = os.path.join(self.units, "airlok-recover@.service")
+        self.fake("systemctl", "")
+        self.fake("flock", 'exit "${BUSY:-0}"')
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def text(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def files(self):
+        return {path: os.readlink(path) if os.path.islink(path) else self.text(path)
+                for folder, _, names in os.walk(self.root) for path in (os.path.join(folder, n) for n in names)
+                if not path.startswith((self.bin, self.calls, os.path.join(self.root, "run")))}
+
+    def returned_from_newer(self):
+        os.symlink(os.path.join(self.recipes, "app-backup.sh"), self.command)
+        os.symlink(os.path.join(self.recipes, "airlokctl.py"), self.ctl)
+        self.write(self.recover, "[Service]\nExecStart=app-data.sh recover %i\n")
+        self.write(os.path.join(self.units, "airlok-backup@.service"), f"[Service]\nExecStart={self.command} %i --nightly\n")
+
+    def after_newer(self, **env):
+        with open(LIB, encoding="utf-8") as f:
+            lib = f.read()
+        funcs = re.search(r"^backup_command\(\) \{\n.*?\n\}\n", lib, re.M | re.S).group(0) + \
+            func("after_newer", "dead_link", "unfinished_data", "lost_rules")
+        funcs = funcs.replace("/etc/systemd/system", self.units).replace("/run/airlok-deploy-", os.path.join(self.root, "run-"))
+        script = ('source "$1"; eval "$2"; %s; RECIPES_DIR=$3 BACKUP_COMMAND=$4 NEWER_CTL=$5 NEWER_RECOVER_UNIT=$6 '
+                  'NEWER_UNFINISHED_DIR=$7 POLICY_CONF=$8; after_newer; echo done' % PORTABLE_WRITE)
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, funcs, self.recipes, self.command, self.ctl, self.recover,
+                              self.unfinished, self.policy], capture_output=True, text=True,
+                             env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        self.assertTrue(out.stdout.endswith("done\n"))
+        return out.stdout.removesuffix("done\n")
+
+    def test_traces_of_newer_version_are_removed_once(self):
+        self.returned_from_newer()
+        self.after_newer()
+        self.assertFalse(os.path.islink(self.command))
+        self.assertIn("pg_dump -U app app", self.text(self.command))
+        self.assertEqual(os.listdir(self.recipes), [], "команда не записалась сквозь ссылку в клон")
+        self.assertIn("ExecStart=/usr/local/sbin/airlok-backup %i\n", self.text(os.path.join(self.units, "airlok-backup@.service")))
+        self.assertFalse(os.path.lexists(self.recover))
+        self.assertFalse(os.path.lexists(self.ctl))
+        calls = self.called()
+        self.assertIn("systemctl disable --quiet airlok-recover@_all.service", calls)
+        self.assertIn("systemctl daemon-reload", calls)
+
+        before = self.files()
+        os.remove(self.calls)
+        self.assertEqual(self.after_newer(), "")
+        self.assertFalse(os.path.exists(self.calls), "повторный запуск ничего не вызывает")
+        self.assertEqual(self.files(), before)
+
+    def test_server_without_newer_version_is_not_touched(self):
+        self.write(self.command, "#!/bin/sh\n# правил человек\n")
+        os.symlink("/opt/other/airlokctl", self.ctl)
+        self.write(self.policy, "AIRLOK_MODE=strict\nALLOW_REPO=ivan/shop\n")
+        before = self.files()
+        self.assertEqual(self.after_newer(), "")
+        self.assertEqual(self.files(), before)
+        self.assertFalse(os.path.exists(self.calls))
+
+    def test_live_links_stay(self):
+        self.returned_from_newer()
+        for name in ("app-backup.sh", "airlokctl.py"):
+            self.write(os.path.join(self.recipes, name), "#!/bin/sh\n")
+        self.after_newer()
+        self.assertTrue(os.path.islink(self.command))
+        self.assertTrue(os.path.islink(self.ctl))
+
+    def test_unfinished_data_is_reported_and_put_aside(self):
+        for app, phase in (("a-shop", "unpacking"), ("b-shop", "paused"), ("c-shop", "replacing"), ("d-shop", "start")):
+            self.write(os.path.join(self.unfinished, app), f"phase={phase}\n")
+        self.write(os.path.join(self.unfinished, "c-shop.xid"), "745\n")
+        lines = self.after_newer().splitlines()
+        self.assertEqual(len(lines), 4)
+        for line, app, advice in zip(lines, ("a-shop", "b-shop", "c-shop", "d-shop"),
+                                     ("они прежние", "b-shop/compose.yml unpause", "c-shop/shared/.restore", "app-restart.sh d-shop")):
+            self.assertIn(f"{app}: ", line)
+            self.assertIn(advice, line)
+        self.assertEqual(sorted(os.listdir(self.unfinished)),
+                         ["a-shop.left", "b-shop.left", "c-shop.left", "c-shop.xid", "d-shop.left"])
+        self.assertEqual(self.after_newer(), "")
+
+    def test_running_copy_is_not_disturbed(self):
+        self.write(os.path.join(self.unfinished, "shop"), "phase=paused\n")
+        self.assertIn("shop: с данными приложения кто-то работает", self.after_newer(BUSY="1"))
+        self.assertEqual(os.listdir(self.unfinished), ["shop"])
+
+    def test_rules_this_version_does_not_know_are_named(self):
+        publish, domain, restart, remove = ("публиковать разрешённые репозитории", "менять домены приложений",
+                                            "перезапускать приложения", "удалять приложения без данных")
+        for text, lost in (
+                ("AIRLOK_MODE=strict\nPROFILE=custom\nACTION_deploy=allow\nACTION_domain=deny\nACTION_restart=ask\nACTION_remove=allow\n"
+                 "ACTION_db_query=deny\n", (domain, restart)),
+                ("AIRLOK_MODE=strict\nPROFILE=custom\n", (publish, domain, restart, remove)),
+                ("AIRLOK_MODE=strict\nPROFILE=confirm\n", (domain, remove)),
+                ("AIRLOK_MODE=strict\nPROFILE=closed\n", ()),
+                ("AIRLOK_MODE=normal\nPROFILE=custom\nACTION_domain=deny\n", ())):
+            with self.subTest(text):
+                self.write(self.policy, text)
+                out = self.after_newer()
+                self.assertEqual([t for t in (publish, domain, restart, remove) if t in out], list(lost))
+                self.assertEqual(bool(out), bool(lost))
+                self.assertEqual(self.text(self.policy), text)
+
+
 class SSHHardeningTest(AptCase):
     def setUp(self):
         super().setUp()

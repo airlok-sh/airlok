@@ -296,6 +296,60 @@ write_if_changed() {
 	return 0
 }
 
+BACKUP_COMMAND=/usr/local/sbin/airlok-backup
+
+# backup_command — команда копии данных и её таймер, общие для всех приложений сервера.
+backup_command() {
+	local changed=no
+	write_if_changed "$BACKUP_COMMAND" 0755 <<'EOF' || true
+#!/usr/bin/env bash
+# Копия данных приложения: airlok-backup ИМЯ — дамп базы и архив постоянной папки /data.
+# Хранит по 7 последних копий каждого.
+set -euo pipefail
+dir=/srv/apps/$1
+stamp=$(date +%Y%m%d-%H%M%S)
+compose=(docker compose -f "$dir/compose.yml" --project-directory "$dir")
+umask 077
+if grep -q '^  db:' "$dir/compose.yml"; then
+	out=$dir/shared/backups/$stamp.sql.gz
+	"${compose[@]}" exec -T db pg_dump -U app app </dev/null | gzip >"$out.tmp"
+	mv "$out.tmp" "$out"
+	ls -1t "$dir"/shared/backups/*.sql.gz | tail -n +8 | xargs -r rm -f
+fi
+if grep -q '/shared/data:/data' "$dir/compose.yml"; then
+	out=$dir/shared/backups/$stamp.data.tar.gz
+	# На время архива приложение замирает: иначе файл SQLite попал бы в копию посреди записи.
+	"${compose[@]}" pause app </dev/null >/dev/null 2>&1 || true
+	trap '"${compose[@]}" unpause app </dev/null >/dev/null 2>&1 || true' EXIT
+	tar -czf "$out.tmp" -C "$dir/shared/data" .
+	mv "$out.tmp" "$out"
+	ls -1t "$dir"/shared/backups/*.data.tar.gz | tail -n +8 | xargs -r rm -f
+fi
+EOF
+	write_if_changed /etc/systemd/system/airlok-backup@.service 0644 <<'EOF' && changed=yes
+[Unit]
+Description=Копия данных %i
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/airlok-backup %i
+EOF
+	write_if_changed /etc/systemd/system/airlok-backup@.timer 0644 <<'EOF' && changed=yes
+[Unit]
+Description=Ежедневная копия данных %i
+
+[Timer]
+OnCalendar=*-*-* 03:30
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+	[[ $changed == no ]] || systemctl daemon-reload
+}
+
 # Общий замок сервера на правку сайтов nginx и вызовы certbot: публикация одного приложения и удаление
 # другого идут разом, а nginx -t проверяет все сайты сразу и увидел бы чужой недопроверенный конфиг.
 # Замок берут последним, когда замок приложения и очередь публикаций уже взяты, и держат только на

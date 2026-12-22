@@ -1022,54 +1022,7 @@ compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_D
 backup_setup() {
 	((DB_ENABLED || DATA_ENABLED)) || return 0
 	step "Бэкапы"
-	write_if_changed /usr/local/sbin/airlok-backup 0755 <<'EOF' || true
-#!/usr/bin/env bash
-# Копия данных приложения: airlok-backup ИМЯ — дамп базы и архив постоянной папки /data.
-# Хранит по 7 последних копий каждого.
-set -euo pipefail
-dir=/srv/apps/$1
-stamp=$(date +%Y%m%d-%H%M%S)
-compose=(docker compose -f "$dir/compose.yml" --project-directory "$dir")
-umask 077
-if grep -q '^  db:' "$dir/compose.yml"; then
-	out=$dir/shared/backups/$stamp.sql.gz
-	"${compose[@]}" exec -T db pg_dump -U app app </dev/null | gzip >"$out.tmp"
-	mv "$out.tmp" "$out"
-	ls -1t "$dir"/shared/backups/*.sql.gz | tail -n +8 | xargs -r rm -f
-fi
-if grep -q '/shared/data:/data' "$dir/compose.yml"; then
-	out=$dir/shared/backups/$stamp.data.tar.gz
-	# На время архива приложение замирает: иначе файл SQLite попал бы в копию посреди записи.
-	"${compose[@]}" pause app </dev/null >/dev/null 2>&1 || true
-	trap '"${compose[@]}" unpause app </dev/null >/dev/null 2>&1 || true' EXIT
-	tar -czf "$out.tmp" -C "$dir/shared/data" .
-	mv "$out.tmp" "$out"
-	ls -1t "$dir"/shared/backups/*.data.tar.gz | tail -n +8 | xargs -r rm -f
-fi
-EOF
-	local changed=no
-	write_if_changed /etc/systemd/system/airlok-backup@.service 0644 <<'EOF' && changed=yes
-[Unit]
-Description=Копия данных %i
-After=docker.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/airlok-backup %i
-EOF
-	write_if_changed /etc/systemd/system/airlok-backup@.timer 0644 <<'EOF' && changed=yes
-[Unit]
-Description=Ежедневная копия данных %i
-
-[Timer]
-OnCalendar=*-*-* 03:30
-RandomizedDelaySec=30m
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-	[[ $changed == yes ]] && systemctl daemon-reload
+	backup_command
 	systemctl enable --now "airlok-backup@${APP_NAME}.timer" >/dev/null 2>&1
 	ok "ежедневная копия в ${APP_DIR}/shared/backups, хранится 7 копий"
 	note "копии лежат на этом же сервере: если пропадёт сервер, пропадут и они"

@@ -31,6 +31,10 @@ APT_LOCK_WAIT=${AIRLOK_APT_LOCK_WAIT:-600}
 # ставит и install.sh, когда ставит git, и ежедневное обновление списков самой Ubuntu.
 APT_STAMPS=(/var/lib/airlok/apt-lists.stamp /var/lib/apt/periodic/update-success-stamp)
 APT_FRESH_MINUTES=10
+# Что ставит на сервер более новая версия агента: эту сервер мог получить, вернувшись с неё (after_newer).
+NEWER_CTL=/usr/local/bin/airlokctl
+NEWER_RECOVER_UNIT=/etc/systemd/system/airlok-recover@.service
+NEWER_UNFINISHED_DIR=/var/lib/airlok/unfinished
 
 # Сервер уже готовили раньше: так повторный запуск узнаётся без новых флагов, ведь update.sh
 # прежней версии вызывает server-base.sh по-старому.
@@ -516,11 +520,84 @@ ssh_open() {
 	die "вход по паролю выключен в настройках sshd хостера, airlok их не меняет"
 }
 
+# after_newer — прибрать за более новой версией агента, с которой сервер вернули на эту. Где её не было, ничего не делает.
+after_newer() {
+	local file
+	if dead_link "$BACKUP_COMMAND"; then
+		# Запись сквозь ссылку положила бы файл в клон, и следующее обновление на нём бы споткнулось.
+		rm -f "$BACKUP_COMMAND"
+		backup_command
+		ok "ночные копии снова делает эта версия"
+	fi
+	if dead_link "$NEWER_CTL"; then
+		rm -f "$NEWER_CTL"
+		ok "команды airlokctl в этой версии нет, ссылка убрана: сервер настраивают скрипты из ${RECIPES_DIR}"
+	fi
+	for file in "$NEWER_UNFINISHED_DIR"/*; do
+		[[ ! ${file##*/} =~ ^[a-z][a-z0-9-]{1,30}$ ]] || unfinished_data "$file"
+	done
+	if [[ -e $NEWER_RECOVER_UNIT ]]; then
+		systemctl disable --quiet airlok-recover@_all.service || true
+		systemctl stop 'airlok-recover@*.service' || true
+		rm -f "$NEWER_RECOVER_UNIT"
+		systemctl daemon-reload
+		systemctl reset-failed 'airlok-recover@*.service' 2>/dev/null || true
+		ok "служба airlok-recover убрана: в этой версии её нет"
+	fi
+	lost_rules
+}
+
+# dead_link ПУТЬ — ссылка на рецепт, которого в этой версии нет.
+dead_link() { [[ $(readlink "$1") == "$RECIPES_DIR/"* && ! -e $1 ]]; }
+
+# unfinished_data ФАЙЛ — копия или восстановление приложения оборвались, а закончить их умеет только более новая
+# версия. Её запись откладываем: вернувшись, та версия поменяла бы местами папки, в которые приложение уже пишет.
+unfinished_data() {
+	local app=${1##*/} phase
+	exec 8>"/run/airlok-deploy-${app}.lock"
+	if ! flock -w 300 8; then
+		note "${app}: с данными приложения кто-то работает уже 5 минут. Когда закончит, запустите ещё раз: sudo ${RECIPES_DIR}/server-base.sh --skip-ssh"
+		return
+	fi
+	phase=$(conf_value "$1" phase)
+	if [[ -e $1 ]]; then
+		mv "$1" "$1.left"
+		case $phase in
+		unpacking) note "${app}: восстановление прервалось до замены данных, они прежние. Запустите его ещё раз" ;;
+		paused) note "${app}: копия прервалась, приложение могло остаться на паузе. Снять её: sudo docker compose -f ${APPS_ROOT}/${app}/compose.yml unpause" ;;
+		replacing) note "${app}: восстановление прервалось посреди замены, база и папки могли остаться от разных копий, а приложение — остановленным. Восстановите копию ещё раз; прежние папки могли остаться в ${APPS_ROOT}/${app}/shared/.restore" ;;
+		*) note "${app}: данные целы, но приложение могло остаться остановленным. Запустить: sudo ${RECIPES_DIR}/app-restart.sh ${app}" ;;
+		esac
+	fi
+	exec 8>&-
+}
+
+# lost_rules — более новая версия хранит в политике ещё и ответы по действиям, эта читает только режим и репозитории.
+# Называем то, что из-за этого снова можно; остальное из запрещённого строгий режим и здесь не выполняет.
+lost_rules() {
+	strict_mode || return 0
+	local profile rule answer lost=""
+	profile=$(conf_value "$POLICY_CONF" PROFILE)
+	for rule in "deploy публиковать разрешённые репозитории" "domain менять домены приложений" \
+		"restart перезапускать приложения" "remove удалять приложения без данных"; do
+		case $profile/${rule%% *} in
+		custom/*) answer=$(conf_value "$POLICY_CONF" "ACTION_${rule%% *}") ;;
+		confirm/domain | confirm/remove) answer=ask ;;
+		*) answer=allow ;;
+		esac
+		[[ $answer == allow ]] || lost+="${lost:+, }${rule#* }"
+	done
+	[[ -n $lost ]] || return 0
+	note "строгий режим: ваши правила для дашборда эта версия не читает, и он снова может без вопросов: ${lost}"
+	note "сами правила остались в ${POLICY_CONF}; strict.py этой версии их сотрёт, поэтому перед ним сохраните файл"
+}
+
 main() {
 	need_root
 	FIRST_RUN=yes
 	installed_before && FIRST_RUN=no
 	preflight
+	after_newer
 	packages
 	swap
 	docker_daemon

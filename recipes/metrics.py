@@ -669,13 +669,7 @@ def apply_speed(apps):
     """Приводит nginx к списку apps из ответа дашборда; None — ответа нет, ничего не меняется.
     В строгом режиме дашборд не меняет отдачу сайтов: замер выключен, что бы тот ни прислал,
     а включённый раньше снимается."""
-    try:
-        strict_mode = strict.read_policy(strict.POLICY)[0]
-    except (OSError, ValueError) as e:
-        # Режим неизвестен: список дашборда мог бы включить замер на строгом сервере.
-        print("speed: не удалось прочитать %s, nginx не трогаем: %s" % (strict.POLICY, e), file=sys.stderr)
-        return
-    if strict_mode:
+    if strict.is_strict(strict.POLICY):
         apps = set()
     if apps is None:
         return

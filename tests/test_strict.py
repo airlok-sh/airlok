@@ -35,13 +35,14 @@ class NormalizeTest(unittest.TestCase):
 
 
 class RefusalTest(unittest.TestCase):
-    REPOS = ["owner/shop", "https://gitflic.ru/project/a/b.git"]
+    REPOS = ("owner/shop", "https://gitflic.ru/project/a/b.git")
 
     def refuse(self, kind, first="", second="", is_strict=True):
-        return strict.refusal(is_strict, self.REPOS, kind, first, second)
+        answer, why = strict.decide(strict.Policy(is_strict, self.REPOS), kind, first, second)
+        return None if answer == "allow" else why
 
     def test_normal_mode_refuses_nothing(self):
-        for kind in (*strict.REFUSED, "deploy", "remove", "restart"):
+        for kind in strict.KINDS:
             self.assertIsNone(self.refuse(kind, "shop", "other/repo", is_strict=False), kind)
 
     def test_access_to_the_server_is_closed(self):
@@ -89,7 +90,7 @@ def parsed_kinds(source):
 
 
 class KindsTableTest(unittest.TestCase):
-    """Новая команда агента обязана явно попасть в политику: в REFUSED или в ALLOWED."""
+    """Новая команда агента обязана явно попасть в политику."""
 
     # Проверка политики видит эту команду как ssh_keys: так её отдаёт разбор.
     ALIASES = {"ssh_keys_remove": "ssh_keys"}
@@ -97,12 +98,14 @@ class KindsTableTest(unittest.TestCase):
     def test_every_agent_command_is_in_the_table(self):
         known, passed = parsed_kinds(PARSE_PY)
         self.assertIn("deploy", known, "разбор команд в agent.sh изменился: тест его больше не понимает")
-        table = {*strict.REFUSED, *strict.ALLOWED}
+        table = set(strict.KINDS)
         self.assertEqual(passed, table, "виды команд в agent.sh и strict.py разошлись")
         self.assertEqual({self.ALIASES.get(kind, kind) for kind in known}, table, "виды команд в agent.sh и strict.py разошлись")
 
-    def test_kind_is_either_refused_or_allowed(self):
-        self.assertEqual(set(strict.REFUSED) & set(strict.ALLOWED), set())
+    def test_every_action_belongs_to_a_command(self):
+        used = [action for actions in strict.KINDS.values() for action in actions]
+        self.assertEqual(sorted([*used, "env", "logs"]), sorted(strict.ACTIONS), "у переменных и логов своей команды нет")
+        self.assertEqual({k for k in strict.REFUSED}, {k for k, actions in strict.KINDS.items() if all(strict.ACTIONS[a].closed == "deny" for a in actions)})
 
     def test_forgotten_kind_is_noticed(self):
         new = 'if kind == "app_logs":\n    emit("ok", cid, "app_logs")\n'
@@ -111,48 +114,315 @@ class KindsTableTest(unittest.TestCase):
         self.assertIn("app_logs", passed)
 
 
+DOMAIN = "shop.example.ru"
+# Команда, значения от агента, ответы «Закрытого» и «С подтверждением», действия, от которых зависит ответ «Своего».
+# Разрешены owner/shop (любая ветка) и owner/site#main; приложению shop дашборд уже назначил домен DOMAIN.
+TABLE = (
+    ("разрешённый репозиторий", "deploy", ("shop", "owner/shop", "dev", DOMAIN), "allow", "allow", ("deploy",)),
+    ("разрешённая ветка", "deploy", ("shop", "Owner/Site", "main", DOMAIN), "allow", "allow", ("deploy",)),
+    ("ветка не названа, её проверит github-deploy.sh", "deploy", ("shop", "owner/site", "", DOMAIN), "allow", "allow", ("deploy",)),
+    ("другая ветка", "deploy", ("shop", "owner/site", "dev", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("регистр ветки важен", "deploy", ("shop", "owner/site", "Main", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("ветка с переводом строки", "deploy", ("shop", "owner/site", "main\n", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("новый репозиторий", "deploy", ("shop", "evil/shop", "main", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("новый репозиторий и домен", "deploy", ("shop", "evil/shop", "main", "evil.ru"), "deny", "ask", ("deploy", "deploy_new", "domain")),
+    ("новый домен", "deploy", ("shop", "owner/shop", "main", "evil.ru"), "allow", "ask", ("deploy", "domain")),
+    ("домен убрали", "deploy", ("shop", "owner/shop", "main", ""), "allow", "ask", ("deploy", "domain")),
+    ("первая публикация без домена", "deploy", ("blog", "owner/shop", "main", ""), "allow", "allow", ("deploy",)),
+    ("первая публикация с доменом", "deploy", ("blog", "owner/shop", "main", DOMAIN), "allow", "ask", ("deploy", "domain")),
+    ("чужая папка вместо имени", "deploy", ("../apps/shop", "owner/shop", "main", DOMAIN), "allow", "ask", ("deploy", "domain")),
+    ("прежний агент домена не называет", "deploy", ("shop", "owner/shop"), "allow", "ask", ("deploy", "domain")),
+    ("перезапуск", "restart", ("shop", "1"), "allow", "allow", ("restart",)),
+    ("убрать, данные оставить", "remove", ("shop", "0"), "allow", "ask", ("remove",)),
+    ("убрать с данными", "remove", ("shop", "1"), "deny", "deny", ("remove", "remove_data")),
+    ("запрос к базе", "db_query", (), "deny", "ask", ("db_query",)),
+    ("обновления системы", "os_upgrade", ("upgrade",), "deny", "allow", ("os_upgrade",)),
+    ("перезагрузка", "os_upgrade", ("reboot",), "deny", "ask", ("os_reboot",)),
+    ("незнакомое действие с системой", "os_upgrade", ("poweroff",), "deny", "deny", None),
+    ("действие с системой не названо", "os_upgrade", (), "deny", "deny", None),
+    ("обновление агента", "update", (), "deny", "ask", ("update",)),
+    ("обновление агента до коммита", "update", ("a" * 40,), "deny", "ask", ("update",)),
+    ("SSH-ключи", "ssh_keys", (), "deny", "ask", ("ssh_keys",)),
+    ("закрыть вход по паролю", "ssh_password", ("closed", "root"), "deny", "ask", ("ssh_password_close",)),
+    ("открыть вход по паролю", "ssh_password", ("open", "root"), "deny", "deny", ("ssh_password_open",)),
+    ("незнакомый вход по паролю", "ssh_password", ("maybe", "root"), "deny", "deny", None),
+    *((f"данные: {op}", "data_move", (op, "shop"), "deny", "deny", ("data_move",)) for op in ("export", "import", "resume", "backup", "restore")),
+    ("настройка ИИ", "ai_setup", ("claude", "1"), "deny", "deny", ("ai_setup",)),
+    ("вход в Claude", "ai_login", (), "deny", "deny", ("ai_login",)),
+    ("сессия ИИ", "ai_session", ("attach", "shop"), "deny", "deny", ("ai_session",)),
+    ("незнакомый вид", "app_logs", ("shop",), "deny", "deny", None),
+    ("имя действия вместо вида", "os_reboot", (), "deny", "deny", None),
+)
+# Действия «только на сервере»: разрешить их дашборду нельзя и в своём профиле.
+SERVER_ONLY = {"remove_data": "ask", "logs": "ask", "ssh_password_open": "ask", "data_move": "deny", "env": "deny",
+               "ai_setup": "deny", "ai_login": "deny", "ai_session": "deny"}
+
+
+class ProfilesTest(unittest.TestCase):
+    """Таблица профилей из плана: каждая команда на каждый профиль."""
+
+    REPOS = ("owner/shop", "owner/site#main")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(strict, "APPS_ROOT", tmp.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.makedirs(os.path.join(tmp.name, "shop", "shared"))
+        self.domain = os.path.join(tmp.name, "shop", "shared", "panel.domain")
+        with open(self.domain, "w") as f:
+            f.write(DOMAIN + "\n")
+
+    def answer(self, profile, kind, values, actions=None):
+        answer, why = strict.decide(strict.Policy(True, self.REPOS, profile, actions or {}), kind, *values)
+        self.assertEqual(answer == "allow", not why, "отказ всегда с причиной")
+        return answer
+
+    def test_table(self):
+        self.assertEqual({kind for _, kind, *_ in TABLE} - {"app_logs", "os_reboot"}, set(strict.KINDS), "в таблице есть все команды")
+        for name, kind, values, closed, confirm, _ in TABLE:
+            with self.subTest(name):
+                self.assertEqual(self.answer("closed", kind, values), closed)
+                self.assertEqual(self.answer("confirm", kind, values), confirm)
+                self.assertEqual(strict.decide(strict.Policy(False, self.REPOS, "confirm"), kind, *values), ("allow", ""))
+
+    def test_custom_profile_follows_its_own_rules(self):
+        deny = dict.fromkeys(strict.ACTIONS, "deny")
+        for name, kind, values, _, _, actions in TABLE:
+            with self.subTest(name):
+                self.assertEqual(self.answer("custom", kind, values), "deny", "действие без правила закрыто")
+                self.assertEqual(self.answer("custom", kind, values, deny), "deny")
+                if actions is None:
+                    self.assertEqual(self.answer("custom", kind, values, dict.fromkeys(strict.ACTIONS, "allow")), "deny")
+                    continue
+                free = {**deny, **dict.fromkeys(actions, "allow")}
+                self.assertEqual(self.answer("custom", kind, values, free), "allow", "других действий в команде нет")
+                for action in actions:
+                    for answer in ("ask", "deny"):
+                        self.assertEqual(self.answer("custom", kind, values, {**free, action: answer}), answer, "решает самый строгий ответ")
+
+    def test_server_only_actions(self):
+        self.assertEqual({name: a.limit for name, a in strict.ACTIONS.items() if a.limit != "allow"}, SERVER_ONLY)
+        for name, action in strict.ACTIONS.items():
+            for profile in (action.closed, action.confirm):
+                self.assertGreaterEqual(strict.ANSWERS.index(profile), strict.ANSWERS.index(action.limit), name)
+
+    def test_unreadable_domain_is_a_change(self):
+        with open(self.domain, "wb") as f:
+            f.write(b"\xff\xfe")
+        self.assertEqual(self.answer("confirm", "deploy", ("shop", "owner/shop", "main", "")), "ask")
+
+    def test_question_is_a_clear_refusal(self):
+        policy = strict.Policy(True, self.REPOS, "confirm")
+        answer, why = strict.decide(policy, "deploy", "shop", "owner/site", "dev", "evil.ru")
+        self.assertEqual(answer, "ask")
+        for text in ("команда не выполнена", "нового репозитория или ветки", "смена домена", "strict.py allow owner/site#dev"):
+            self.assertIn(text, why)
+        self.assertTrue(strict.decide(policy, "deploy", "shop", "owner/site", "main;reboot")[1].endswith("allow owner/site#ветка"))
+
+
+class RepoRulesTest(unittest.TestCase):
+    def test_branches(self):
+        repos = ("owner/shop", "owner/site#main", "owner/site#release/1.x", "owner/both", "owner/both#main", "owner/bad#", "owner/bad2#a b", "Owner/Case")
+        for repo, want in (("owner/shop", []), ("https://github.com/Owner/Shop.git", []), ("owner/site", ["main", "release/1.x"]),
+                           ("owner/both", ["main"]), ("owner/bad", None), ("owner/bad2", None), ("owner/case", None), ("owner/none", None), ("", None), ("a/b#main", None)):
+            self.assertEqual(strict.allowed_branches(repos, repo), want, repo)
+        self.assertIsNone(strict.allowed_branches(("owner/bad", "owner/bad#"), "owner/bad"), "испорченная ветка не значит «любая»")
+
+    def test_branch_in_a_rule_is_checked(self):
+        for rule in ("owner/shop#", "owner/shop#a b", "owner/shop#a..b", "owner/shop#/a", "owner/shop#a/", "owner/shop#a//b", "owner/shop#main\nx",
+                     "owner/shop#-x", "owner/shop#ветка", "owner/shop#a#b", "#main"):
+            with self.assertRaises(strict.PolicyError, msg=rule):
+                strict.split_rule(rule)
+        self.assertEqual(strict.split_rule(" https://github.com/Owner/Shop.git#Feature/X-1 "), ("owner/shop", "Feature/X-1"))
+        self.assertEqual(strict.split_rule("https://gitflic.ru/project/a/b.git#main"), ("https://gitflic.ru/project/a/b.git", "main"))
+
+    def test_add_and_remove(self):
+        repos = strict.add_rule(("owner/shop", "a/b"), "owner/shop#main")
+        self.assertEqual(repos, ("a/b", "owner/shop#main"), "ограничение веткой заменяет правило «любая»")
+        repos = strict.add_rule(repos, "owner/shop#dev")
+        self.assertEqual(strict.allowed_branches(repos, "owner/shop"), ["main", "dev"])
+        self.assertEqual(strict.remove_rule(repos, "owner/shop#main"), ("a/b", "owner/shop#dev"))
+        self.assertEqual(strict.remove_rule(repos, "Owner/Shop"), ("a/b",))
+        self.assertEqual(strict.add_rule(repos, "owner/shop"), ("a/b", "owner/shop"))
+        with self.assertRaises(strict.PolicyError):
+            strict.remove_rule(("owner/shop",), "owner/shop#main")
+
+
+UNCLEAR_MODES = (b"AIRLOK_MODE=strict\r", b" AIRLOK_MODE=strict", b"AIRLOK_MODE=strict ", b"AIRLOK_MODE = strict", b'AIRLOK_MODE="strict"',
+                 b"AIRLOK_MODE=Strict", b"export AIRLOK_MODE=strict", b"AIRLOK_MODE=strict # x", b"\xef\xbb\xbfAIRLOK_MODE=strict",
+                 b"AIRLOK_MODE=strict\0", b"AIRLOK_MODE=normal\0", b"AIRLOK_MODE=normal\r", b"AIRLOK_MODE=Normal", b"AIRLOK_MODE=", b"AIRLOK_MODE=strict\nAIRLOK_MODE=normal",
+                 b"AIRLOK_MODE=normal\nAIRLOK_MODE=normal", b"\xc2\xa0# AIRLOK_MODE=normal\nAIRLOK_MODE=normal", b"# AIRLOK_MODE=strict", b"")
+UNCLEAR_RULES = (b"PROFILE=", b"PROFILE=open", b"PROFILE=Confirm", b" PROFILE=confirm", b"PROFILE=confirm\r", b"PROFILE=closed\nPROFILE=confirm",
+                 b"profile=confirm", b"Profile=confirm", b"PROFIL=confirm", b"PROFILE = confirm", b"PROFILE:confirm", b"action_remove=deny", b"ACTIONS_remove=deny",
+                 b"ACTION_update=allow", b"PROFILE=closed\nACTION_update=allow", b"PROFILE=confirm\nACTION_update=allow",
+                 *(b"PROFILE=custom\n" + rule for rule in (
+                     b"ACTION_update=yes", b"ACTION_update=", b"ACTION_update", b"ACTION_update=allow ", b" ACTION_update=allow", b"ACTION_UPDATE=allow",
+                     b"ACTION_=allow", b"ACTION_everything=allow", b"XACTION_update=allow", b"ACTION_update=deny\nACTION_update=allow",
+                     *(f"ACTION_{name}=allow".encode() for name in SERVER_ONLY), b"ACTION_ai_setup=ask", b"ACTION_data_move=ask", b"ACTION_env=ask")))
+
+
 class PolicyFileTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "airlok", "policy.env")
+        os.makedirs(os.path.dirname(self.path))
+
+    def save(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def saved(self):
+        with open(self.path, encoding="utf-8") as f:
+            return f.read()
+
+    def shell_is_strict(self, script=os.path.join(RECIPES, "lib.sh")):
+        with open(script, encoding="utf-8") as f:
+            func = re.search(r"^strict_mode\(\) \{\n.*?^\}", f.read(), re.S | re.M).group(0)
+        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{func}\nPOLICY_CONF=$1; if strict_mode; then exit 0; fi; exit 7", "bash", self.path]).returncode == 0
 
     def test_no_file_is_normal_mode(self):
-        self.assertEqual(strict.read_policy(self.path), (False, []))
+        self.assertEqual(strict.read_policy(self.path), strict.Policy())
+        self.assertFalse(strict.is_strict(self.path))
+        self.assertFalse(self.shell_is_strict())
 
     def test_round_trip(self):
-        strict.write_policy(True, ["b/b", "a/a", "a/a"], self.path)
-        self.assertEqual(strict.read_policy(self.path), (True, ["a/a", "b/b"]))
-        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o644)
-        strict.write_policy(False, ["a/a"], self.path)
-        self.assertEqual(strict.read_policy(self.path), (False, ["a/a"]))
+        for policy in (strict.Policy(True, ("a/a", "b/b#main")), strict.Policy(False, ("a/a",)), strict.Policy(True, (), "confirm"),
+                       strict.Policy(True, (), "custom", {name: strict.ACTIONS[name].limit for name in strict.ACTIONS})):
+            strict.write_policy(policy, self.path)
+            self.assertEqual(strict.read_policy(self.path), policy)
+            self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o644)
+        strict.write_policy(strict.Policy(True, ("b/b", "a/a", "a/a")), self.path)
+        self.assertEqual(strict.read_policy(self.path).repos, ("a/a", "b/b"))
 
-    def test_only_exact_mode_counts(self):
-        os.makedirs(os.path.dirname(self.path))
-        for line, want in (("AIRLOK_MODE=strict\n", True), ("AIRLOK_MODE=normal\n", False), ("# AIRLOK_MODE=strict\n", False)):
-            with open(self.path, "w") as f:
-                f.write(line)
-            self.assertEqual(strict.read_policy(self.path)[0], want, line)
+    def test_file_of_the_previous_version_is_closed(self):
+        self.save("# Строгий режим агента Airlok.\nAIRLOK_MODE=strict\nALLOW_REPO=owner/shop\nДРУГОЕ=x\n".encode())
+        self.assertEqual(strict.read_policy(self.path), strict.Policy(True, ("owner/shop",), "closed"))
 
+    def refused(self, line):
+        with self.assertRaises(strict.PolicyError, msg=line):
+            strict.read_policy(self.path)
+        self.assertTrue(strict.is_strict(self.path), line)
 
-    def test_mode_is_clear_only_as_written_by_strict_py(self):
-        self.assertTrue(strict.mode_is_clear(self.path), "файла нет — обычный режим")
-        for on in (True, False):
-            strict.write_policy(on, ["a/a"], self.path)
-            self.assertTrue(strict.mode_is_clear(self.path))
-        for line in (b"AIRLOK_MODE=strict\r", b" AIRLOK_MODE=strict", b"AIRLOK_MODE=strict ", b"AIRLOK_MODE = strict", b'AIRLOK_MODE="strict"',
-                     b"AIRLOK_MODE=Strict", b"export AIRLOK_MODE=strict", b"AIRLOK_MODE=strict # x", b"\xef\xbb\xbfAIRLOK_MODE=strict",
-                     b"AIRLOK_MODE=strict\0", b"AIRLOK_MODE=", b"AIRLOK_MODE=strict\nAIRLOK_MODE=normal", b"# AIRLOK_MODE=strict", b""):
-            with open(self.path, "wb") as f:
-                f.write(line + b"\nALLOW_REPO=a/a\n")
-            self.assertFalse(strict.mode_is_clear(self.path), line)
+    def test_unclear_mode_is_strict_everywhere(self):
+        for line in UNCLEAR_MODES:
+            self.save(line + b"\nALLOW_REPO=a/a\n")
+            self.refused(line)
+            self.assertTrue(self.shell_is_strict(), line)
+
+    def test_unclear_rules_open_nothing(self):
+        for rules in UNCLEAR_RULES:
+            self.save(b"AIRLOK_MODE=strict\nALLOW_REPO=a/a\n" + rules + b"\n")
+            self.refused(rules)
+            self.assertTrue(self.shell_is_strict(), rules)
+            repaired = self.enable()
+            self.assertEqual((repaired.repos, {repaired.answer(a) for a in strict.ACTIONS}), (("a/a",), {"deny"}), rules)
+
+    def test_rules_do_not_matter_in_normal_mode(self):
+        for rules in UNCLEAR_RULES:
+            self.save(b"AIRLOK_MODE=normal\n" + rules + b"\n")
+            self.assertEqual((strict.is_strict(self.path), self.shell_is_strict()), (False, False), rules)
+            self.assertEqual(strict.decide(strict.read_policy(self.path), "update")[0], "allow", rules)
+            policy = self.enable()
+            self.assertEqual({policy.answer(a) for a in strict.ACTIONS}, {"deny"}, "включение не угадывает правила")
+
+    def test_unreadable_file_is_strict(self):
+        self.save(b"AIRLOK_MODE=strict\n\xff\xfe\n")
+        self.refused("не UTF-8")
+        self.assertTrue(self.shell_is_strict())
+        self.save(b"AIRLOK_MODE=normal\n# \xff\n")
+        self.refused("не UTF-8")
+        self.assertTrue(self.shell_is_strict())
+        os.unlink(self.path)
+        os.symlink("/nonexistent/policy.env", self.path)
+        self.refused("битая ссылка")
+        self.assertTrue(self.shell_is_strict())
+        self.assertEqual(self.enable(), strict.Policy(True))
+        os.unlink(self.path)
+        os.mkdir(self.path)
+        self.refused("папка вместо файла")
+        with self.assertRaises(strict.PolicyError):
+            self.enable()
+        self.assertTrue(self.shell_is_strict())
 
     def test_shell_agrees_when_the_mode_is_clear(self):
-        script = 'source "$1"; POLICY_CONF=$2; strict_mode'
         for on in (True, False):
-            strict.write_policy(on, ["a/a"], self.path)
-            shell = subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh"), self.path]).returncode == 0
-            self.assertEqual(shell, on)
+            strict.write_policy(strict.Policy(on, ("a/a",), "confirm"), self.path)
+            self.assertEqual(self.shell_is_strict(), on)
+
+    def test_installer_reads_the_mode_the_same_way(self):
+        found = []
+        for path in ("install.sh", "recipes/lib.sh"):
+            with open(os.path.join(RECIPES, "..", path), encoding="utf-8") as f:
+                source = f.read()
+            found.append([re.search(p, source, re.S | re.M).group(0) for p in (r"^strict_mode\(\) \{\n.*?^\}", r"^POLICY_CONF=.*?$")])
+        self.assertEqual(*found)
+
+    def test_set_starts_from_the_current_profile(self):
+        strict.write_policy(strict.Policy(True, ("a/a",), "confirm"), self.path)
+        with mock.patch("builtins.print"):
+            strict.set_action("db_query", "allow", self.path)
+        policy = strict.read_policy(self.path)
+        self.assertEqual((policy.profile, policy.repos), ("custom", ("a/a",)))
+        self.assertEqual({a: policy.answer(a) for a in strict.ACTIONS}, {**{a: r.confirm for a, r in strict.ACTIONS.items()}, "db_query": "allow"})
+
+    def test_set_refuses_and_keeps_the_file(self):
+        strict.write_policy(strict.Policy(True, (), "confirm"), self.path)
+        before = self.saved()
+        for name, answer in (*((name, "allow") for name in SERVER_ONLY), ("env", "ask"), ("nothing", "deny"), ("update", "maybe"), ("update\nACTION_ssh_keys", "allow")):
+            with self.assertRaises(strict.PolicyError, msg=name), mock.patch("builtins.print"):
+                strict.set_action(name, answer, self.path)
+        self.assertEqual(self.saved(), before)
+        strict.write_policy(strict.Policy(False), self.path)
+        with self.assertRaises(strict.PolicyError):
+            strict.set_action("update", "deny", self.path)
+
+    def enable(self, *args):
+        with mock.patch.object(strict, "service"), mock.patch.object(strict, "device_keys", return_value=[]), mock.patch("builtins.print"), \
+                mock.patch.object(strict, "close_dashboard_windows", return_value=0):
+            strict.enable(list(args), self.path)
+        return strict.read_policy(self.path)
+
+    def test_enable_keeps_the_profile_and_repairs_a_broken_file(self):
+        self.assertEqual(self.enable("--allow-repo", "Owner/Shop#main"), strict.Policy(True, ("owner/shop#main",), "closed"))
+        self.assertEqual(self.enable("--profile", "confirm").profile, "confirm")
+        self.assertEqual(self.enable().profile, "confirm")
+        for rules, profile in ((b"", "closed"), (b"PROFILE=closed\n", "closed"), (b"PROFILE=confirm\n", "confirm")):
+            self.save(b"AIRLOK_MODE=Strict\nALLOW_REPO=a/a\n" + rules)
+            self.assertEqual(self.enable(), strict.Policy(True, ("a/a",), profile), "ясно записанный профиль остаётся")
+        for args in (("--profile", "custom"), ("--profile", "open"), ("--profile",), ("--allow-repo", "a/b#")):
+            before = self.saved()
+            with self.assertRaises(strict.PolicyError, msg=args):
+                self.enable(*args)
+            self.assertEqual(self.saved(), before)
+
+    def test_simultaneous_changes_are_not_lost(self):
+        strict.write_policy(strict.Policy(True), self.path)
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import strict\n" \
+               "for i in range(5): strict.update_policy(lambda p: p._replace(repos=strict.add_rule(p.repos, f'owner/r{sys.argv[3]}-{i}')), sys.argv[2])"
+        jobs = [subprocess.Popen([sys.executable, "-c", code, RECIPES, self.path, str(n)]) for n in range(6)]
+        while any(p.poll() is None for p in jobs):
+            self.assertTrue(strict.read_policy(self.path).strict, "файл виден только целиком")
+        self.assertEqual([p.returncode for p in jobs], [0] * 6)
+        self.assertEqual(len(strict.read_policy(self.path).repos), 30)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.path))), ["policy.env", "policy.env.lock"], "временных файлов не осталось")
+        self.assertEqual(os.stat(self.path + ".lock").st_mode & 0o777, 0o600, "замок не должен взять любой пользователь сервера")
+
+    def test_failed_write_keeps_the_old_file(self):
+        strict.write_policy(strict.Policy(True, ("a/a",)), self.path)
+        before = self.saved()
+        with mock.patch.object(strict.os, "replace", side_effect=OSError("диск")), self.assertRaises(OSError):
+            strict.write_policy(strict.Policy(False), self.path)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["policy.env"])
+
+    def test_busy_lock_gives_up(self):
+        strict.write_policy(strict.Policy(True), self.path)
+        with strict.locked(self.path), mock.patch.object(strict, "LOCK_WAIT", 0.1), self.assertRaises(strict.PolicyError):
+            strict.update_policy(lambda p: p._replace(strict=False), self.path)
+        self.assertTrue(strict.read_policy(self.path).strict)
 
 
 class DashboardWindowsTest(unittest.TestCase):
@@ -213,7 +483,7 @@ class DashboardWindowsTest(unittest.TestCase):
         path = os.path.join(self.dir, "airlok", "policy.env")
         seen = []
         with mock.patch.object(strict, "service"), mock.patch.object(strict, "device_keys", return_value=[]), mock.patch("builtins.print"), \
-                mock.patch.object(strict, "close_dashboard_windows", side_effect=lambda: seen.append(strict.read_policy(path)[0]) or 0):
+                mock.patch.object(strict, "close_dashboard_windows", side_effect=lambda: seen.append(strict.read_policy(path).strict) or 0):
             strict.enable(["--allow-repo", "owner/shop"], path)
         self.assertEqual(seen, [True])
 
@@ -225,10 +495,10 @@ class InBranchTest(unittest.TestCase):
         base = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         return subprocess.run(["git", "--git-dir", self.repo, *args], env={**base, **(env or {})}, capture_output=True, text=True, check=True).stdout.strip()
 
-    def in_branch(self, sha):
+    def in_branch(self, sha, *branches):
         with open(os.path.join(RECIPES, "github-deploy.sh"), encoding="utf-8") as f:
             func = re.search(r"^in_branch\(\) \{.*?^\}", f.read(), re.S | re.M).group(0)
-        return subprocess.run(["bash", "-c", f'{func}\nGIT_DIR_PATH=$1; in_branch "$2"', "bash", self.repo, sha]).returncode == 0
+        return subprocess.run(["bash", "-c", f'{func}\nGIT_DIR_PATH=$1; in_branch "${{@:2}}"', "bash", self.repo, sha, *branches]).returncode == 0
 
     def test_commit_outside_branches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,6 +513,16 @@ class InBranchTest(unittest.TestCase):
             self.assertTrue(self.in_branch(tip))
             self.assertTrue(self.in_branch(base), "старый коммит ветки разрешён")
             self.assertFalse(self.in_branch(fork))
+            other = self.git("commit-tree", tree, "-p", base, "-m", "другая ветка")
+            for name in ("dev", "main2", "release/main"):
+                self.git("update-ref", f"refs/heads/{name}", other)
+            self.git("update-ref", "refs/tags/main", other)
+            self.assertTrue(self.in_branch(other), "ветки не названы — годится любая")
+            self.assertTrue(self.in_branch(tip, "main"))
+            self.assertTrue(self.in_branch(base, "none", "main"))
+            self.assertTrue(self.in_branch(other, "main", "dev"))
+            for branch in ("main", "none", "release", "", "*", "../heads/dev"):
+                self.assertFalse(self.in_branch(other, branch), branch)
 
 
 class AppTailTest(unittest.TestCase):
@@ -284,8 +564,122 @@ class AppTailTest(unittest.TestCase):
             self.assertNotIn("compose logs", source, name)
 
 
+class LogsServiceTest(unittest.TestCase):
+    """healthcheck.sh выключает службу логов, если строгий режим записали в файл руками."""
+
+    def test_logs_are_turned_off_only_in_strict_mode(self):
+        with open(os.path.join(RECIPES, "healthcheck.sh"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("\nstrict_logs_off\n", source)
+        func = re.search(r"^strict_logs_off\(\) \{.*?^\}", source, re.S | re.M).group(0)
+        script = func + '''
+            strict_mode() { [[ $MODE == strict ]]; }
+            systemctl() { case $1 in is-active) [[ $STATE == active ]] ;; is-enabled) [[ $STATE == enabled ]] ;; *) echo "$*" >&3 ;; esac; }
+            strict_logs_off 3>&1'''
+        for mode, state, off in (("strict", "active", True), ("strict", "enabled", True), ("strict", "нет", False), ("normal", "active", False)):
+            out = subprocess.run(["bash", "-c", script], env={**os.environ, "MODE": mode, "STATE": state}, capture_output=True, text=True).stdout
+            self.assertEqual("disable --now airlok-logs.service" in out, off, (mode, state))
+
+
 def server_shell():
     return subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0
+
+
+@unittest.skipUnless(server_shell(), "нужен bash 4+, как на сервере")
+class BranchDeployTest(unittest.TestCase):
+    """github-deploy.sh: ветку называет дашборд, а сервер сам проверяет, что коммит из неё."""
+
+    git = InBranchTest.git
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.policy = tmp.name, os.path.join(tmp.name, "policy.env")
+        # Вместо GitHub — соседняя папка, и коммит вне веток она тоже отдаёт по хешу.
+        self.repo = os.path.join(tmp.name, "github", "owner", "shop.git")
+        with open(os.path.join(tmp.name, "gitconfig"), "w") as f:
+            f.write(f'[url "{tmp.name}/github/"]\n\tinsteadOf = https://github.com/\n[safe]\n\tdirectory = *\n')
+        subprocess.run(["git", "init", "-q", "--bare", self.repo], check=True)
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        tree = self.git("hash-object", "-t", "tree", "-w", "/dev/null")
+        self.main, self.dev, self.fork = (self.git("commit-tree", tree, "-m", m) for m in ("main", "dev", "fork"))
+        self.git("update-ref", "refs/heads/main", self.main)
+        self.git("update-ref", "refs/heads/dev", self.dev)
+        with open(os.path.join(RECIPES, "strict.py"), encoding="utf-8") as f:
+            source = f.read().replace('POLICY = "/etc/airlok/policy.env"', f"POLICY = {self.policy!r}")
+        for name, text in (("strict.py", source), ("detect.py", ""), ("app-deploy.sh", "#!/bin/sh\necho DEPLOYED $AIRLOK_RELEASE_ID\n")):
+            with open(os.path.join(tmp.name, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        os.chmod(os.path.join(tmp.name, "app-deploy.sh"), 0o755)
+        with open(os.path.join(RECIPES, "github-deploy.sh"), encoding="utf-8") as f:
+            body = f.read()
+        self.script = "\n".join([
+            'source "$1"', body[body.index("CONF_DIR="):body.index("\ncase ${1:-} in")],
+            f"RECIPES_DIR={tmp.name!r} CACHE_DIR={tmp.name!r} POLICY_CONF={self.policy!r}",
+            "need_root() { :; }; notify() { :; }", 'deploy "$2" "$3"'])
+
+    def deploy(self, sha, repo="owner/shop", job="job", ref="main"):
+        env = {**os.environ, "AIRLOK_GITHUB_PUBLIC": "1", "AIRLOK_FETCH_REF": ref, "GIT_CONFIG_GLOBAL": os.path.join(self.dir, "gitconfig"), **({"AIRLOK_JOB_ID": job} if job else {})}
+        out = subprocess.run(["bash", "-c", self.script, "bash", os.path.join(RECIPES, "lib.sh"), repo, sha], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(out.returncode == 0, "DEPLOYED" in out.stdout, out.stdout)
+        return out.stdout
+
+    def allow(self, *repos, **policy):
+        strict.write_policy(strict.Policy(True, repos, **policy), self.policy)
+
+    def test_only_commits_of_the_allowed_branch(self):
+        self.allow("owner/shop#main")
+        self.assertIn(f"DEPLOYED {self.main[:12]}", self.deploy(self.main))
+        for ref in ("main", "dev", ""):
+            self.assertIn("нет в разрешённых ветках owner/shop (main)", self.deploy(self.dev, ref=ref), "названной дашбордом ветке не верим")
+        self.assertNotIn("DEPLOYED", self.deploy(self.fork))
+        self.git("update-ref", f"refs/heads/{self.fork}", self.dev)
+        self.assertNotIn("DEPLOYED", self.deploy(self.fork), "ветка с именем-хешем")
+        self.allow("owner/shop#main", "owner/shop#dev")
+        self.assertIn("DEPLOYED", self.deploy(self.dev))
+
+    def test_every_profile_checks_the_branch(self):
+        rules = {name: "deny" for name in strict.ACTIONS}
+        for policy in ({"profile": "confirm"}, {"profile": "custom", "actions": {**rules, "deploy": "allow"}}, {"profile": "custom", "actions": {**rules, "deploy_new": "ask"}}):
+            self.allow("owner/shop#main", **policy)
+            self.assertIn("DEPLOYED", self.deploy(self.main), policy)
+            self.assertIn("нет в разрешённых ветках", self.deploy(self.dev), policy)
+        self.allow("owner/other", profile="custom", actions={**rules, "deploy_new": "allow"})
+        self.assertIn("DEPLOYED", self.deploy(self.dev), "человек разрешил новые репозитории")
+        self.assertNotIn("DEPLOYED", self.deploy(self.fork))
+
+    def test_repo_without_a_branch_works_as_before(self):
+        self.allow("owner/shop")
+        self.assertIn("DEPLOYED", self.deploy(self.dev))
+        self.assertIn("нет ветки или коммита", self.deploy(self.fork), "по хешу в строгом режиме не забираем")
+        strict.write_policy(strict.Policy(), self.policy)
+        self.assertIn("DEPLOYED", self.deploy(self.fork))
+        self.allow("owner/shop")
+        self.assertIn("нет ни в одной ветке", self.deploy(self.fork), "коммит остался в кэше с обычного режима")
+        self.allow("owner/shop#main")
+        self.assertIn("нет в разрешённых ветках", self.deploy(self.fork))
+
+    def test_policy_is_read_again(self):
+        self.allow("owner/other")
+        self.assertIn("из дашборда нельзя", self.deploy(self.main))
+        with open(self.policy, "w") as f:
+            f.write("AIRLOK_MODE=Strict\nALLOW_REPO=owner/shop\n")
+        self.assertIn("из дашборда нельзя", self.deploy(self.main), "непонятный режим — строгий")
+        os.unlink(os.path.join(self.dir, "strict.py"))
+        self.allow("owner/shop")
+        self.assertIn("из дашборда нельзя", self.deploy(self.main), "сбой проверки — отказ")
+
+    def test_person_on_the_server_is_not_limited_by_the_list(self):
+        self.allow("owner/other#main")
+        self.assertIn("DEPLOYED", self.deploy(self.dev, job=""))
+        self.assertNotIn("DEPLOYED", self.deploy(self.fork, job=""))
+
+    def test_normal_mode_does_not_ask(self):
+        self.assertIn("DEPLOYED", self.deploy(self.fork))
+
+    def test_agent_marks_its_own_deploys(self):
+        self.assertRegex(agent_funcs("run_deploy"), r"AIRLOK_JOB_ID=\$id AIRLOK_GITHUB_TOKEN=", "без отметки список веток не действует")
 
 
 @unittest.skipUnless(server_shell(), "нужен bash 4+, как на сервере")
@@ -319,8 +713,8 @@ class HandleTest(unittest.TestCase):
             'handle "$2"; wait_long',
         ])
 
-    def enable(self, *repos):
-        strict.write_policy(True, list(repos), self.policy)
+    def enable(self, *repos, profile="closed"):
+        strict.write_policy(strict.Policy(True, repos, profile), self.policy)
 
     def handle(self, cmd):
         path = os.path.join(self.tmp.name, "cmd.json")
@@ -398,9 +792,33 @@ class HandleTest(unittest.TestCase):
         self.assertIn("нет в списке", out)
         self.assertNotIn("RUN ", self.handle(self.deploy("https://evil.example/owner/shop.git")))
 
+    def test_question_is_not_run(self):
+        self.enable("owner/shop", profile="confirm")
+        cases = ({"kind": "update"}, self.deploy("attacker/repo"), self.deploy(domain="evil.example.ru"), {"kind": "remove", "remove": {"app": "shop"}},
+                 {"kind": "os_upgrade", "os_upgrade": {"action": "reboot"}}, {"kind": "ssh_password", "ssh_password": {"login": "closed"}},
+                 {"kind": "ssh_keys_remove", "ssh_keys": {"user": "root", "keys": []}})
+        for cmd in cases:
+            out = self.handle(cmd)
+            self.assertNotIn("RUN ", out, cmd)
+            self.assertIn(f"result {CID} failed", out, cmd)
+            self.assertIn("без подтверждения человека", out, cmd)
+        with open(self.audit, encoding="utf-8") as f:
+            self.assertEqual([line.split()[1] for line in f], ["needs_approval"] * len(cases))
+        out = self.handle({"kind": "db_query", "db_query": {"app": "shop", "statements": []}})
+        self.assertNotIn("RUN ", out)
+        self.assertIn("без подтверждения человека", json.loads(out.splitlines()[-1])["error"]["message"])
+
+    def test_confirm_profile_runs_what_is_allowed(self):
+        self.enable("owner/shop#main", profile="confirm")
+        self.assertIn(f"RUN deploy {CID} shop owner/shop", self.handle(self.deploy(ref="main")))
+        self.assertNotIn("RUN ", self.handle(self.deploy(ref="dev")))
+        self.assertIn("RUN os_upgrade", self.handle({"kind": "os_upgrade", "os_upgrade": {"action": "upgrade"}}))
+        env = [{"name": "DATABASE_URL", "value": "v1:QUJD"}]
+        self.assertRegex(self.handle({"kind": "restart", "restart": {"app": "shop", "env": env}}), rf"RUN restart {CID} shop 0\s*$")
+
     def test_strict_ignores_env_from_dashboard(self):
         env = [{"name": "DATABASE_URL", "value": "v1:QUJD"}]
-        strict.write_policy(False, [], self.policy)
+        strict.write_policy(strict.Policy(), self.policy)
         self.assertRegex(self.handle(self.deploy(env=env)), r"RUN deploy .* 1\s*$")
         self.enable("owner/shop")
         out = self.handle(self.deploy(env=env))
@@ -432,14 +850,36 @@ class HandleTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.audit + ".1"))
         self.assertLess(os.path.getsize(self.audit), 1000)
 
+    def test_long_values_do_not_push_out_the_audit_log(self):
+        self.enable("owner/shop")
+        self.handle({"kind": "update"})
+        for cmd in (self.deploy(ref="a" * 3_000_000), self.deploy("a/" + "b" * 3_000_000), self.deploy(ref="b" * 256)):
+            self.assertIn("слишком длинное", self.handle(cmd))
+        self.handle(self.deploy("owner/shop\n", ref="a" * 255, domain=".".join(["a" * 60] * 4)))
+        subprocess.run(["bash", "-c", f"{agent_funcs('audit')}\nAUDIT_LOG=$1 AUDIT_MAX_BYTES=100000; audit refused $'x\\ny' \"$(printf '%5000s' z)\"", "bash", self.audit])
+        with open(self.audit, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual([line.split()[1] for line in lines], ["refused", lines[1].split()[1], "refused"], "одна команда — одна строка")
+        self.assertLess(max(map(len, lines)), 1100)
+
+    def test_update_without_a_version_is_not_a_success(self):
+        script = agent_funcs("run_update") + '''
+            strict_mode() { [[ $MODE == strict ]]; }; send_result() { echo "result $2 $3"; }
+            install() { :; }; timeout() { echo RUN >&2; return 1; }; CMD_LOG=/dev/null; run_update id "$SHA"'''
+        for mode, sha, runs in (("strict", "", False), ("strict", "a" * 40, True), ("normal", "", True)):
+            out = subprocess.run(["bash", "-c", script], env={**os.environ, "MODE": mode, "SHA": sha}, capture_output=True, text=True).stdout
+            self.assertIn("result failed", out)
+            self.assertEqual("до названной версии" not in out, runs, mode + sha)
+
     def test_mode_enabled_while_the_command_waits(self):
         """Команду приняли в обычном режиме, а пока она ждала долгую, человек включил строгий."""
         ready = self.script
-        wait = f"(sleep 0.5; mv {self.policy}.new {self.policy}) & LONG_PID=$! LONG_ID=long LONG_APP=other LONG_KIND=deploy\n"
+        wait = f"(until grep -qs accepted {self.audit}; do sleep 0.05; done; mv {self.policy}.new {self.policy}) & LONG_PID=$! LONG_ID=long LONG_APP=other LONG_KIND=deploy\n"
         env = [{"name": "DATABASE_URL", "value": "v1:QUJD"}]
         for cmd, runs in (({"kind": "update"}, None), (self.deploy("attacker/repo"), None), (self.deploy(env=env), r"RUN deploy .* 0\s*$")):
-            strict.write_policy(False, [], self.policy)
-            strict.write_policy(True, ["owner/shop"], self.policy + ".new")
+            strict.write_policy(strict.Policy(), self.policy)
+            strict.write_policy(strict.Policy(True, ("owner/shop",)), self.policy + ".new")
+            open(self.audit, "w").close()
             self.script = ready.replace('handle "$2"; wait_long', wait + 'handle "$2"; wait_long')
             out = self.handle(cmd)
             self.assertIn("ждёт конца команды long", out)

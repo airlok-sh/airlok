@@ -5,30 +5,98 @@
 прочитает базу и не опубликует чужой репозиторий. Файл меняет только человек на сервере: ни одна
 команда дашборда его не трогает, поэтому и выключить режим дашборд не может.
 
-    strict.py show                  — режим и разрешённые репозитории
-    strict.py enable [--allow-repo РЕПОЗИТОРИЙ]…
+    strict.py show                  — режим, правила и разрешённые репозитории
+    strict.py enable [--profile closed|confirm] [--allow-repo РЕПОЗИТОРИЙ]…
     strict.py disable
     strict.py allow РЕПОЗИТОРИЙ
     strict.py deny РЕПОЗИТОРИЙ
-    strict.py check ВИД ЗНАЧЕНИЕ_1 ЗНАЧЕНИЕ_2 — для агента: код 0, если команду можно выполнить
+    strict.py set ДЕЙСТВИЕ allow|ask|deny — своё правило; имена действий показывает show
+    strict.py check ВИД [ЗНАЧЕНИЕ]… — для агента: код 0 — можно, 10 — нужно подтверждение, другой — нельзя
+    strict.py branches РЕПОЗИТОРИЙ  — для github-deploy.sh: ветки, из которых можно публиковать; * — любая
 
-РЕПОЗИТОРИЙ — владелец/имя на GitHub или https://хост/путь.git.
+РЕПОЗИТОРИЙ — владелец/имя на GitHub или https://хост/путь.git, с #веткой — только эта ветка.
+Профили: closed — закрытый, confirm — с подтверждением, custom — свой, его создаёт set.
 """
+import contextlib
+import fcntl
 import os
 import pwd
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+from typing import NamedTuple
 
 POLICY = "/etc/airlok/policy.env"
+APPS_ROOT = "/srv/apps"
+LOCK_WAIT = 10
 RECIPES = os.path.dirname(os.path.realpath(__file__))
 # Окна, которые дашборд держит открытыми на сервере часами: терминал, чат, файлы и вывод автоматизации.
 WINDOWS = ("aiterm.py", "aichat.py", "aifiles.py", "aiauto.py")
 REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Как в агенте: другого вида он команду публикации не примет.
 GIT_URL = re.compile(r"^https://[a-z0-9.-]+(/[A-Za-z0-9_][A-Za-z0-9_.~-]*){2,8}\.git$")
+APP_NAME = re.compile(r"[a-z][a-z0-9-]{1,30}")
+# Ветка в том же виде, в каком её принимает агент; пустые части пути git всё равно не знает.
+BRANCH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*")
+# От самого свободного ответа к самому строгому.
+ANSWERS = ("allow", "ask", "deny")
+# Не 1 и не 2: с ними падает сам Python, а сбой не должен выглядеть как вопрос человеку.
+ASK_CODE = 10
+
+
+class Action(NamedTuple):
+    title: str
+    closed: str
+    confirm: str
+    # Самый свободный ответ, который можно выставить в своём профиле.
+    limit: str = "allow"
+
+
+ACTIONS = {
+    "deploy": Action("публикация из разрешённых репозиториев", "allow", "allow"),
+    "deploy_new": Action("публикация из нового репозитория или ветки", "deny", "ask"),
+    "domain": Action("смена домена приложения", "allow", "ask"),
+    "restart": Action("перезапуск приложения", "allow", "allow"),
+    "remove": Action("удаление приложения, данные остаются", "allow", "ask"),
+    "remove_data": Action("удаление приложения вместе с данными", "deny", "deny", "ask"),
+    # Вывод приложений шлёт отдельная служба, команды для него нет: окно на час откроет подтверждение.
+    "logs": Action("логи приложений", "deny", "ask", "ask"),
+    "db_query": Action("запросы к базе", "deny", "ask"),
+    "os_upgrade": Action("обновления системы", "deny", "allow"),
+    "os_reboot": Action("перезагрузка сервера", "deny", "ask"),
+    "update": Action("обновление агента", "deny", "ask"),
+    "ssh_keys": Action("SSH-ключи", "deny", "ask"),
+    "ssh_password_close": Action("закрыть вход по паролю", "deny", "ask"),
+    "ssh_password_open": Action("открыть вход по паролю", "deny", "deny", "ask"),
+    "data_move": Action("копия в хранилище Airlok, восстановление и переезд", "deny", "deny", "deny"),
+    # Ключ шифрования переменных публичный, подменить их может кто угодно: агент их просто отбрасывает.
+    "env": Action("переменные окружения из дашборда", "deny", "deny", "deny"),
+    # Настройка может дать пользователю ai sudo, а сессия — это любой код от его имени.
+    "ai_setup": Action("настройка ИИ-агента", "deny", "deny", "deny"),
+    "ai_login": Action("вход в Claude", "deny", "deny", "deny"),
+    "ai_session": Action("сессии ИИ-агента", "deny", "deny", "deny"),
+}
+# Какие действия бывают у вида команды; какие из них в этой команде, решает requested. Вида, которого здесь
+# нет, строгий режим не пропускает: забытая запись должна закрывать новую команду, а не открывать её
+# взломанному дашборду.
+KINDS = {
+    "deploy": ("deploy", "deploy_new", "domain"),
+    "restart": ("restart",),
+    "remove": ("remove", "remove_data"),
+    "update": ("update",),
+    "db_query": ("db_query",),
+    "ssh_keys": ("ssh_keys",),
+    "ssh_password": ("ssh_password_close", "ssh_password_open"),
+    "os_upgrade": ("os_upgrade", "os_reboot"),
+    "data_move": ("data_move",),
+    "ai_setup": ("ai_setup",),
+    "ai_login": ("ai_login",),
+    "ai_session": ("ai_session",),
+}
+# Чем «Закрытый» объясняет отказ.
 REFUSED = {
     "update": "обновление агента из дашборда",
     "db_query": "запросы к базе из дашборда",
@@ -36,23 +104,33 @@ REFUSED = {
     "ssh_password": "вход по паролю из дашборда",
     "os_upgrade": "обновления системы из дашборда",
     "data_move": "перенос данных через хранилище Airlok",
-    # Настройка может дать пользователю ai sudo: в строгом режиме её запускают на самом сервере.
     "ai_setup": "запуск настройки ИИ-агента из дашборда",
     "ai_login": "вход в Claude из дашборда",
     "ai_session": "сессии ИИ-агента из дашборда",
 }
-# У deploy и remove есть условия, они в refusal. Вида, которого нет ни здесь, ни в REFUSED, строгий режим
-# не пропускает: забытая запись должна закрывать новую команду, а не открывать её взломанному дашборду.
-ALLOWED = ("deploy", "restart", "remove")
+PROFILES = {"closed": "закрытый", "confirm": "с подтверждением", "custom": "свой"}
 HINT = "Настройки строгого режима меняются только на самом сервере: sudo /opt/airlok/recipes/strict.py show"
-
-
+ALLOW_HINT = "Разрешить можно только на самом сервере: sudo /opt/airlok/recipes/strict.py allow"
 UNCLEAR = (f"режим в {POLICY} записан непонятно: похоже, файл правили вручную. Пока он такой, агент не выполняет команды "
            "дашборда. Запишите режим заново на самом сервере: sudo /opt/airlok/recipes/strict.py enable или disable")
 
 
 class PolicyError(Exception):
     pass
+
+
+class Policy(NamedTuple):
+    strict: bool = False
+    # владелец/имя или владелец/имя#ветка.
+    repos: tuple = ()
+    profile: str = "closed"
+    # Правила своего профиля; действия без правила закрыты.
+    actions: dict = {}
+
+    def answer(self, action):
+        if self.profile == "custom":
+            return self.actions.get(action, "deny")
+        return ACTIONS[action].confirm if self.profile == "confirm" else ACTIONS[action].closed
 
 
 def normalize(repo):
@@ -71,67 +149,276 @@ def normalize(repo):
     return repo.lower()
 
 
-def read_policy(path=POLICY):
-    strict, repos = False, []
+def split_rule(rule):
+    """Правило, набранное человеком: репозиторий и ветка; без ветки — пустая строка."""
+    repo, sep, branch = rule.strip().partition("#")
+    if sep and not valid_branch(branch):
+        raise PolicyError(f"некорректная ветка: {branch or 'пусто'}. Нужно владелец/имя#ветка")
+    return normalize(repo), branch
+
+
+def valid_branch(branch):
+    return bool(BRANCH.fullmatch(branch)) and ".." not in branch
+
+
+def add_rule(repos, rule):
+    repo, branch = split_rule(rule)
+    if branch:
+        # Рядом с правилом «любая ветка» ограничение ничего бы не значило.
+        return (*(r for r in repos if r != repo), f"{repo}#{branch}")
+    return (*(r for r in repos if r.partition("#")[0] != repo), repo)
+
+
+def remove_rule(repos, rule):
+    repo, branch = split_rule(rule)
+    if not branch:
+        return tuple(r for r in repos if r.partition("#")[0] != repo)
+    if repo in repos:
+        raise PolicyError(f"у {repo} разрешены все ветки, одну из них не запретить. Назовите разрешённые: strict.py allow {repo}#ветка")
+    return tuple(r for r in repos if r != f"{repo}#{branch}")
+
+
+def allowed_branches(repos, repo):
+    """Ветки, из которых можно публиковать репозиторий: пустой список — любая, None — репозитория в списке нет."""
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                key, _, value = line.strip().partition("=")
-                if key == "AIRLOK_MODE":
-                    strict = value == "strict"
-                elif key == "ALLOW_REPO" and value:
-                    repos.append(value)
-    except FileNotFoundError:
-        pass
-    return strict, repos
+        repo = normalize(repo)
+    except PolicyError:
+        return None
+    rules = [(sep, branch) for name, sep, branch in (r.partition("#") for r in repos) if name == repo]
+    if any(sep for sep, _ in rules):
+        # Испорченная ветка не превращается в «любую», даже если рядом есть правило без ветки.
+        return [branch for sep, branch in rules if sep and valid_branch(branch)] or None
+    return [] if rules else None
 
 
-def mode_is_clear(path=POLICY):
-    """Записан ли режим точно так, как его пишет write_policy. Рецепты на bash сравнивают строку буквально
-    (strict_mode в lib.sh), а «Strict» или кавычки молча дали бы обычный режим вместо строгого."""
+def check_actions(actions):
+    for name, answer in actions.items():
+        if name not in ACTIONS or answer not in ANSWERS:
+            raise PolicyError(f"нет такого правила: {name} {answer}. Действия: {', '.join(ACTIONS)}; ответы: {', '.join(ANSWERS)}")
+        limit = ACTIONS[name].limit
+        if ANSWERS.index(answer) < ANSWERS.index(limit):
+            raise PolicyError(f"«{ACTIONS[name].title}» разрешить дашборду нельзя, это делают на самом сервере. Самое свободное правило: {limit}")
+
+
+def policy_lines(text):
+    return [line for line in text.split("\n") if not line.lstrip(" \t\r\v\f").startswith("#")]
+
+
+def parse_policy(text):
+    """Режим и правила принимаются только в том виде, в каком их пишет write_policy: рецепты на bash сравнивают
+    строку режима буквально (strict_mode в lib.sh), а опечатка в правиле не должна ничего открыть."""
+    modes = [line for line in policy_lines(text) if "AIRLOK_MODE" in line]
+    if modes not in (["AIRLOK_MODE=strict"], ["AIRLOK_MODE=normal"]):
+        raise PolicyError(UNCLEAR)
+    is_on = modes == ["AIRLOK_MODE=strict"]
+    # В обычном режиме правила не действуют, и ошибка в них его не меняет: так же решает и strict_mode в lib.sh.
+    return Policy(is_on, saved_repos(text), *(parse_rules(text) if is_on else clear_rules(text)))
+
+
+def parse_rules(text):
+    """Профиль и правила. Похожее на них, но записанное иначе — ошибка: «profile=confirm» молча дал бы «Закрытый», а
+    домен и удаление приложения в нём свободнее."""
+    keys = [(line.partition("=")[0], line) for line in policy_lines(text)]
+    profiles = [line for key, line in keys if "PROF" in key.upper()]
+    if profiles not in ([], *([f"PROFILE={p}"] for p in PROFILES)):
+        raise PolicyError(UNCLEAR)
+    profile = profiles[0].partition("=")[2] if profiles else "closed"
+    actions = {}
+    for key, line in keys:
+        if "ACTION" not in key.upper():
+            continue
+        name = key.removeprefix("ACTION_")
+        if name == key or name in actions or profile != "custom":
+            raise PolicyError(UNCLEAR)
+        actions[name] = line.partition("=")[2]
+    try:
+        check_actions(actions)
+    except PolicyError as e:
+        raise PolicyError(UNCLEAR) from e
+    return profile, actions
+
+
+def clear_rules(text):
+    """Правила, а если их не понять — «Свой» профиль, в котором дашборду закрыто всё: выбрать должен человек."""
+    try:
+        return parse_rules(text)
+    except PolicyError:
+        return "custom", {}
+
+
+def saved_repos(text):
+    pairs = (line.strip().partition("=") for line in text.split("\n"))
+    return tuple(value for key, _, value in pairs if key == "ALLOW_REPO" and value)
+
+
+def read_text(path):
+    """Текст файла политики; None — файла нет, и это обычный режим."""
     try:
         with open(path, "rb") as f:
-            lines = f.read().split(b"\n")
+            return f.read().decode("utf-8")
     except FileNotFoundError:
+        if os.path.islink(path):
+            raise PolicyError(UNCLEAR) from None
+        return None
+    except (OSError, UnicodeDecodeError) as e:
+        raise PolicyError(UNCLEAR) from e
+
+
+def read_policy(path=POLICY):
+    text = read_text(path)
+    return Policy() if text is None else parse_policy(text)
+
+
+def is_strict(path=POLICY):
+    """Для рецептов, которые решают, что отдать наружу: непонятный режим — строгий, как strict_mode в lib.sh."""
+    try:
+        return read_policy(path).strict
+    except PolicyError:
         return True
-    modes = [line for line in lines if b"AIRLOK_MODE" in line and not line.lstrip().startswith(b"#")]
-    return modes in ([b"AIRLOK_MODE=strict"], [b"AIRLOK_MODE=normal"])
 
 
-def write_policy(strict, repos, path=POLICY):
+@contextlib.contextmanager
+def locked(path):
+    """Файл правят меню и команды: без замка один из двух одновременных ответов человека потерялся бы."""
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    # 0600: замок, который может взять любой пользователь сервера, не дал бы root поменять правила.
+    fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise PolicyError("настройки сейчас меняет другая команда, попробуйте ещё раз") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_policy(policy, path=POLICY):
+    check_actions(policy.actions)
     os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
     lines = ["# Строгий режим агента Airlok. Менять через recipes/strict.py, дашборд этот файл не трогает.",
-             f"AIRLOK_MODE={'strict' if strict else 'normal'}"]
-    lines += [f"ALLOW_REPO={r}" for r in sorted(set(repos))]
-    tmp = f"{path}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(tmp, path)
+             f"AIRLOK_MODE={'strict' if policy.strict else 'normal'}", f"PROFILE={policy.profile}"]
+    if policy.profile == "custom":
+        lines += [f"ACTION_{name}={policy.answer(name)}" for name in ACTIONS]
+    lines += [f"ALLOW_REPO={r}" for r in sorted(set(policy.repos))]
+    fd, tmp = tempfile.mkstemp(prefix=f"{os.path.basename(path)}.", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    # Без этого отключение питания вернуло бы прежние, более свободные правила.
+    directory = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
-def refusal(strict, repos, kind, first="", second=""):
-    """Почему команду выполнять нельзя; None — можно. Значения те же, что разобрал агент: у публикации
-    это приложение и репозиторий, у удаления — приложение и признак удаления с данными."""
-    if not strict:
-        return None
-    if kind in REFUSED:
-        return f"строгий режим запрещает {REFUSED[kind]} на этом сервере. {HINT}"
-    if kind not in ALLOWED:
-        # repr: вид приходит снаружи, а причина попадает в терминал, журнал и дашборд.
-        return (f"строгий режим: команда {repr(kind)[:60]} этому серверу незнакома, поэтому он её не выполнил. "
-                "Посмотреть, есть ли новая версия агента, можно на самом сервере: sudo /opt/airlok/recipes/update.sh")
-    if kind == "remove" and second == "1":
-        return f"строгий режим: удалять приложение вместе с данными из дашборда нельзя. {HINT}"
-    if kind == "deploy":
+def salvage(path):
+    """Что можно взять из непонятного файла: репозитории и правила, если они записаны ясно."""
+    try:
+        # newline: без него Python сам убрал бы \r, и испорченная строка выглядела бы верной.
+        with open(path, encoding="utf-8", errors="replace", newline="") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return Policy()
+    except OSError as e:
+        raise PolicyError(f"{path} не прочитать: {e.strerror}. Уберите его и запустите команду ещё раз") from e
+    return Policy(False, saved_repos(text), *clear_rules(text))
+
+
+def update_policy(change, path=POLICY, repair=False):
+    """Прочитать, изменить и записать под замком. repair — для enable и disable: они записывают режим заново, поэтому
+    годится и непонятный файл."""
+    with locked(path):
         try:
-            allowed = normalize(second) in repos
+            policy = read_policy(path)
         except PolicyError:
-            allowed = False
-        if not allowed:
-            return (f"строгий режим: репозитория {second} нет в списке разрешённых. Разрешить можно только на самом "
-                    f"сервере: sudo /opt/airlok/recipes/strict.py allow {second}")
-    return None
+            if not repair:
+                raise
+            policy = salvage(path)
+        policy = change(policy)
+        write_policy(policy, path)
+    return policy
+
+
+def current_domain(app):
+    """Домен, который дашборд назначил приложению раньше (save_panel_domain в app-deploy.sh); None — не узнать."""
+    if not APP_NAME.fullmatch(app):
+        return None
+    try:
+        with open(os.path.join(APPS_ROOT, app, "shared", "panel.domain"), encoding="utf-8") as f:
+            return f.read().rstrip("\n")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def requested(policy, kind, values):
+    """Действия, из которых состоит команда: на неё нужны ответы на все. Пусто — такой команды сервер не знает.
+    Значения те же, что разобрал агент: у публикации это приложение, репозиторий, ветка и домен."""
+    first, second, ref, domain = (*values, None, None, None, None)[:4]
+    if kind == "deploy":
+        branches = allowed_branches(policy.repos, second or "")
+        # Ветку называет дашборд, и верить ему нельзя: что коммит из неё, проверит github-deploy.sh.
+        known = branches is not None and (not branches or not ref or ref in branches)
+        found = ["deploy"] if known else ["deploy", "deploy_new"]
+        return found if domain is not None and domain == current_domain(first) else [*found, "domain"]
+    if kind == "remove":
+        return ["remove", "remove_data"] if second == "1" else ["remove"]
+    if kind == "os_upgrade":
+        return {"upgrade": ["os_upgrade"], "reboot": ["os_reboot"]}.get(first, [])
+    if kind == "ssh_password":
+        return {"closed": ["ssh_password_close"], "open": ["ssh_password_open"]}.get(first, [])
+    return list(KINDS.get(kind, ()))
+
+
+def new_source(policy, repo, ref):
+    """Чего нет в списке разрешённых и какой командой это добавить."""
+    branches = allowed_branches(policy.repos, repo)
+    if branches is None:
+        return f"репозитория {repo} нет в списке разрешённых. {ALLOW_HINT} {repo}"
+    rule = f"{repo}#{ref}" if valid_branch(ref) else f"{repo}#ветка"
+    return f"из {repo} разрешены только ветки: {', '.join(branches)}. {ALLOW_HINT} {rule}"
+
+
+def decide(policy, kind, *values):
+    """Ответ на команду дашборда — allow, ask или deny — и причина, если не allow."""
+    if not policy.strict:
+        return "allow", ""
+    if kind not in KINDS:
+        # repr: вид приходит снаружи, а причина попадает в терминал, журнал и дашборд.
+        return "deny", (f"строгий режим: команда {repr(kind)[:60]} этому серверу незнакома, поэтому он её не выполнил. "
+                        "Посмотреть, есть ли новая версия агента, можно на самом сервере: sudo /opt/airlok/recipes/update.sh")
+    actions = requested(policy, kind, values)
+    answer = max((policy.answer(a) for a in actions), key=ANSWERS.index, default="deny")
+    if answer == "allow":
+        return answer, ""
+    asked = [a for a in actions if policy.answer(a) == answer]
+    hint = new_source(policy, *(*values, "", "", "")[1:3]) if "deploy_new" in asked else HINT
+    titles = "; ".join(ACTIONS[a].title for a in asked)
+    if answer == "ask":
+        return answer, (f"строгий режим: без подтверждения человека сервер этого не делает ({titles}). Подтверждать запросы эта "
+                        f"версия агента ещё не умеет, поэтому команда не выполнена. {hint[0].upper()}{hint[1:]}")
+    if "deploy_new" in asked:
+        return answer, f"строгий режим: {hint}"
+    if "remove_data" in asked:
+        return answer, f"строгий режим: удалять приложение вместе с данными из дашборда нельзя. {hint}"
+    if policy.profile == "closed" and kind in REFUSED:
+        return answer, f"строгий режим запрещает {REFUSED[kind]} на этом сервере. {hint}"
+    return answer, f"строгий режим запрещает дашборду: {titles or 'такая команда'}. {hint}"
 
 
 def device_keys():
@@ -186,26 +473,50 @@ def service(*args):
 
 
 def show(path=POLICY):
-    if not mode_is_clear(path):
-        print(f"Внимание: {UNCLEAR}")
+    try:
+        policy = read_policy(path)
+    except PolicyError as e:
+        print(f"Внимание: {e}")
         return
-    strict, repos = read_policy(path)
-    print(f"Режим: {'строгий' if strict else 'обычный'}")
-    if not strict:
+    print(f"Режим: {'строгий' if policy.strict else 'обычный'}")
+    if not policy.strict:
         return
-    print("Разрешённые репозитории: " + (", ".join(repos) if repos else "нет, публиковать из дашборда нельзя"))
-    print("Запрещено дашборду: " + ", ".join(REFUSED.values()) + ", удаление вместе с данными, чужие переменные окружения")
+    print(f"Профиль: {PROFILES[policy.profile]}")
+    repos = [r if "#" in r else f"{r} (любая ветка)" for r in policy.repos]
+    print("Разрешённые репозитории: " + (", ".join(repos) or "нет"))
+    for answer, title in (("allow", "Можно дашборду"), ("ask", "Только с вашего подтверждения"), ("deny", "Нельзя дашборду")):
+        found = [f"  {name:<19} {a.title}" for name, a in ACTIONS.items() if policy.answer(name) == answer]
+        if found:
+            print("\n".join([f"{title}:", *found]))
+    if any(policy.answer(name) == "ask" for name in ACTIONS):
+        print("Подтверждать запросы эта версия агента ещё не умеет: пока такие команды сервер не выполняет")
+    if all(policy.answer(name) == "deny" for name in ACTIONS):
+        print("Сейчас дашборду закрыто всё. Выбрать профиль: sudo /opt/airlok/recipes/strict.py enable --profile closed или confirm")
     print("Журнал всех команд дашборда: /var/log/airlok-commands.log")
 
 
 def enable(args, path=POLICY):
-    _, repos = read_policy(path)
+    usage = "использование: strict.py enable [--profile closed|confirm] [--allow-repo РЕПОЗИТОРИЙ]…"
+    profile, rules = None, []
     while args:
-        if args[0] != "--allow-repo" or len(args) < 2:
-            raise PolicyError("использование: strict.py enable [--allow-repo РЕПОЗИТОРИЙ]…")
-        repos.append(normalize(args[1]))
+        if len(args) < 2 or args[0] not in ("--allow-repo", "--profile"):
+            raise PolicyError(usage)
+        if args[0] == "--allow-repo":
+            rules.append(args[1])
+        elif args[1] in ("closed", "confirm"):
+            profile = args[1]
+        else:
+            raise PolicyError(usage)
         args = args[2:]
-    write_policy(True, repos, path)
+
+    def change(policy):
+        repos = policy.repos
+        for rule in rules:
+            repos = add_rule(repos, rule)
+        policy = policy._replace(strict=True, repos=repos)
+        return policy._replace(profile=profile, actions={}) if profile else policy
+
+    update_policy(change, path, repair=True)
     windows = close_dashboard_windows()
     # Логи приложений бывают с секретами, а опись ключей дашборду больше незачем.
     service("disable", "--now", "airlok-logs.service")
@@ -219,45 +530,75 @@ def enable(args, path=POLICY):
 
 
 def disable(path=POLICY):
-    _, repos = read_policy(path)
-    write_policy(False, repos, path)
+    update_policy(lambda policy: policy._replace(strict=False), path, repair=True)
     if os.path.exists("/etc/systemd/system/airlok-logs.service"):
         service("enable", "--now", "airlok-logs.service")
     service("start", "--no-block", "airlok-healthcheck.service")
     show(path)
 
 
+def set_action(name, answer, path=POLICY):
+    def change(policy):
+        if not policy.strict:
+            raise PolicyError("правила действуют только в строгом режиме, сначала включите его: strict.py enable")
+        return policy._replace(profile="custom", actions={**{a: policy.answer(a) for a in ACTIONS}, name: answer})
+
+    update_policy(change, path)
+    show(path)
+    if answer == "allow" and ACTIONS[name].confirm != "allow":
+        print(f"Внимание: если Airlok взломают, это сделают без вашего ведома: {ACTIONS[name].title}")
+
+
+def check(args):
+    """Код 0 — только на ясное «можно»: агент выполняет команду по нему."""
+    try:
+        answer, why = decide(read_policy(), *args)
+    except PolicyError as e:
+        answer, why = "deny", str(e)
+    if answer != "allow":
+        print(why)
+        sys.exit(ASK_CODE if answer == "ask" else 1)
+
+
+def print_branches(repo):
+    policy = read_policy()
+    free = not policy.strict or policy.answer("deploy_new") == "allow"
+    branches = [] if free else allowed_branches(policy.repos, repo)
+    if branches is None:
+        raise PolicyError(f"строгий режим: репозитория {repo} нет в списке разрешённых")
+    print("\n".join(branches or ["*"]))
+
+
 def main():
     args = sys.argv[1:]
     command = args[0] if args else ""
     if command == "check":
-        strict, repos = read_policy()
-        why = refusal(strict, repos, *args[1:4]) if mode_is_clear() else UNCLEAR
-        if why:
-            print(why)
-            sys.exit(1)
+        check(args[1:])
         return
     if command == "show":
         show()
         return
-    if command not in ("enable", "disable", "allow", "deny"):
+    if command not in ("enable", "disable", "allow", "deny", "set", "branches"):
         sys.exit(__doc__)
-    if os.geteuid() != 0:
+    if command != "branches" and os.geteuid() != 0:
         sys.exit("Ошибка: запустите через sudo")
     try:
         if command == "enable":
             enable(args[1:])
         elif command == "disable":
             disable()
+        elif command == "set":
+            if len(args) != 3:
+                raise PolicyError("использование: strict.py set ДЕЙСТВИЕ allow|ask|deny")
+            set_action(args[1], args[2])
         else:
             if len(args) != 2:
                 raise PolicyError(f"использование: strict.py {command} РЕПОЗИТОРИЙ")
-            if not mode_is_clear():
-                raise PolicyError(UNCLEAR)
-            strict, repos = read_policy()
-            repo = normalize(args[1])
-            repos = [*repos, repo] if command == "allow" else [r for r in repos if r != repo]
-            write_policy(strict, repos)
+            if command == "branches":
+                print_branches(args[1])
+                return
+            rule = add_rule if command == "allow" else remove_rule
+            update_policy(lambda policy: policy._replace(repos=rule(policy.repos, args[1])))
             show()
     except PolicyError as e:
         sys.exit(f"Ошибка: {e}")

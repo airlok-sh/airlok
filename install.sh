@@ -338,6 +338,14 @@ install_git() {
 	{ mkdir -p /var/lib/airlok && touch /var/lib/airlok/apt-lists.stamp; } 2>/dev/null || true
 }
 
+# Слово в слово как в recipes/lib.sh, совпадение проверяет тест: непонятно записанный режим считается строгим.
+strict_mode() {
+	[[ -e $POLICY_CONF || -L $POLICY_CONF ]] || return 1
+	[[ $(LC_ALL=C grep -av '^[[:space:]]*#' "$POLICY_CONF" 2>/dev/null | LC_ALL=C grep -ac AIRLOK_MODE) != 1 ]] ||
+		! LC_ALL=C grep -aqx 'AIRLOK_MODE=normal' "$POLICY_CONF" 2>/dev/null ||
+		! iconv -f UTF-8 -t UTF-8 "$POLICY_CONF" >/dev/null 2>&1
+}
+
 has_signers() { [[ -r $1 ]] && grep -Eqv '^[[:space:]]*(#|$)' "$1"; }
 
 # signed КЛОН КОММИТ и latest_signed КЛОН АРГУМЕНТЫ_REV_LIST… — как в recipes/lib.sh: его ещё нельзя
@@ -411,7 +419,7 @@ if [[ -n ${1:-} && ${1:-} != --* ]]; then
 	[[ $dashboard =~ $DASHBOARD_RE ]] || die_as bad_option "адрес дашборда — без пути, например https://app.airlok.ru, а здесь ${dashboard}"
 fi
 letsencrypt=0 le_email="" keys_only=0 strict=0 allow=() ai="" ai_opts=()
-grep -qx 'AIRLOK_MODE=strict' /etc/airlok/policy.env 2>/dev/null && strict=1
+strict_mode && strict=1
 while (($#)); do
 	case $1 in
 	--letsencrypt)

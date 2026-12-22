@@ -206,6 +206,14 @@ heartbeat() {
 	[[ $code == 404 ]] && dashboard_call GET /agent/v1/ping >/dev/null
 }
 
+# strict_logs_off — строгий режим могли записать в файл руками: службу логов выключает strict.py enable, а его тогда
+# не запускали. Упавшая служба между перезапусками не active, поэтому смотрим и на enabled.
+strict_logs_off() {
+	strict_mode || return 0
+	systemctl is-active --quiet airlok-logs.service || systemctl is-enabled --quiet airlok-logs.service 2>/dev/null || return 0
+	systemctl disable --now airlok-logs.service >/dev/null 2>&1
+}
+
 install -d -m 755 "$STATE_DIR"
 # Автоматизации ИИ-агента (aiauto.py): каждую минуту — те, чьё время пришло. Запуски — отдельными службами.
 id ai >/dev/null 2>&1 && timeout 60 python3 "$RECIPES_DIR/aiauto.py" tick >/dev/null 2>&1
@@ -215,6 +223,7 @@ id ai >/dev/null 2>&1 && timeout 60 python3 "$RECIPES_DIR/aiauto.py" tick >/dev/
 if [[ -r $DASHBOARD_CONF && ! -e /etc/systemd/system/airlok-logs.service ]]; then
 	"$RECIPES_DIR/notify.sh" install-logs >/dev/null
 fi
+strict_logs_off
 # Заодно досылаем в дашборд события, которые не ушли раньше: таймер и есть повтор.
 flush_events
 # Пока ставятся обновления, Docker и nginx могут перезапуститься — это не простой сайтов.

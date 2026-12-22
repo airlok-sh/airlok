@@ -378,6 +378,8 @@ else:
     parts = repo.split("/")
     if len(parts) != 2 or not all(REPO_PART.match(p) and p not in (".", "..") for p in parts):
         emit("bad", cid, "некорректный репозиторий")
+if len(repo) > 300 or len(ref) > 255:
+    emit("bad", cid, "слишком длинное имя репозитория или ветки")
 if git_auth and not GIT_AUTH.fullmatch(git_auth):
     emit("bad", cid, "некорректный доступ к репозиторию")
 if not SHA.match(sha):
@@ -1016,6 +1018,11 @@ resume_os_job() {
 run_update() {
 	local id=$1 sha=${2:-} log=$CMD_LOG rc message=""
 	echo "команда ${id}: обновление агента${sha:+ до ${sha}}"
+	# update.sh без версии в строгом режиме только показывает изменения, и это выглядело бы успехом.
+	if [[ -z $sha ]] && strict_mode; then
+		send_result "$id" failed "строгий режим: обновить агента из дашборда можно только до названной версии"
+		return
+	fi
 	install -m 600 /dev/null "$log"
 	timeout --kill-after=60 "$UPDATE_TIMEOUT" "$RECIPES_DIR/update.sh" ${sha:+--to "$sha"} </dev/null >"$log" 2>&1
 	rc=$?
@@ -1140,10 +1147,12 @@ run_ai_session() {
 
 # audit РЕШЕНИЕ ID ВИД [ПОДРОБНОСТИ] — строка в журнал команд, без токенов и ссылок на хранилище.
 audit() {
-	local size
+	local size line=$*
+	# Значения присылает дашборд: одной длинной строкой он вытеснил бы из журнала всё остальное.
+	line=${line//$'\n'/ }
 	size=$(stat -c %s "$AUDIT_LOG" 2>/dev/null) || install -m 640 /dev/null "$AUDIT_LOG"
 	((${size:-0} < AUDIT_MAX_BYTES)) || { mv -f "$AUDIT_LOG" "$AUDIT_LOG.1"; install -m 640 /dev/null "$AUDIT_LOG"; }
-	printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$AUDIT_LOG"
+	printf '%s %s\n' "$(date -u +%FT%TZ)" "${line:0:1000}" >>"$AUDIT_LOG"
 }
 
 # refuse ID ВИД ПРИЧИНА — ответить дашборду, что команду сервер не выполнит. Запрос к базе ждёт
@@ -1166,13 +1175,20 @@ refuse() {
 	send_result "$id" failed "$why"
 }
 
-# policy_allows ID ПОДРОБНОСТИ ВИД [ЗНАЧЕНИЕ_1] [ЗНАЧЕНИЕ_2] — можно ли выполнить команду (strict.py); если нет,
-# отвечает дашборду сам. Сбой проверки — тоже отказ: лучше не выполнить команду, чем выполнить лишнюю.
+# policy_allows ID ПОДРОБНОСТИ ВИД [ЗНАЧЕНИЕ]… — можно ли выполнить команду (strict.py); если нет, отвечает
+# дашборду сам. Сбой проверки — тоже отказ: лучше не выполнить команду, чем выполнить лишнюю. Код 10 — нужно
+# подтверждение человека; спросить его агент пока не умеет, поэтому команда не выполняется.
 policy_allows() {
-	local id=$1 details=$2 why
+	local id=$1 details=$2 why rc
 	shift 2
-	why=$(python3 "$RECIPES_DIR/strict.py" check "$@" 2>&1) && return 0
-	audit refused "$id" "$1" "$details"
+	why=$(python3 "$RECIPES_DIR/strict.py" check "$@" 2>&1)
+	rc=$?
+	((rc == 0)) && return 0
+	if ((rc == 10)); then
+		audit needs_approval "$id" "$1" "$details"
+	else
+		audit refused "$id" "$1" "$details"
+	fi
 	refuse "$id" "$1" "${why:-не удалось проверить настройки строгого режима}"
 	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
 	return 1
@@ -1336,7 +1352,7 @@ handle() {
 	fi
 	case ${f[2]:-} in
 	update) details="sha=${f[3]:-}" ;;
-	deploy) details="app=${f[3]} repo=${f[4]} sha=${f[5]} domain=${f[10]}" ;;
+	deploy) details="app=${f[3]} repo=${f[4]} sha=${f[5]} domain=${f[10]} ref=${f[6]}" ;;
 	restart) details="app=${f[3]}" ;;
 	remove) details="app=${f[3]} with_data=${f[4]}" ;;
 	data_move) details="op=${f[3]} app=${f[4]}" ;;
@@ -1349,7 +1365,10 @@ handle() {
 	esac
 	# Код входа в Claude в аргументы не идёт: их видят все пользователи сервера.
 	local policy=("${f[2]}" "${f[3]:-}" "${f[4]:-}")
-	[[ ${f[2]} == ai_login ]] && policy=(ai_login)
+	case ${f[2]} in
+	ai_login) policy=(ai_login) ;;
+	deploy) policy=(deploy "${f[3]}" "${f[4]}" "${f[6]}" "${f[10]}") ;;
+	esac
 	policy_allows "${f[1]}" "$details" "${policy[@]}" || return 0
 	audit accepted "${f[1]}" "${f[2]}" "$details"
 	case ${f[2]} in

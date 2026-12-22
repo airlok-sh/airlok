@@ -2,9 +2,7 @@
 
 Шаблоны адресов должны совпадать с edge хостинга (internal/edge/routes_test.go в backend).
 """
-import contextlib
 import importlib.util
-import io
 import json
 import os
 import tempfile
@@ -282,13 +280,11 @@ class StrictSpeedTest(unittest.TestCase):
         metrics.apply_speed(None)
         self.assertEqual(self.applied, [set(), set()], "включённый раньше замер снимается и без ответа дашборда")
 
-    def test_unreadable_policy_leaves_nginx_alone(self):
+    def test_unclear_mode_turns_speed_off(self):
         with open(self.policy, "wb") as f:
             f.write(b"AIRLOK_MODE=\xff\xfe\n")
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            metrics.apply_speed({"shop"})
-        self.assertEqual(self.applied, [])
-        self.assertIn(self.policy, err.getvalue())
+        metrics.apply_speed({"shop"})
+        self.assertEqual(self.applied, [set()], "непонятный режим — строгий")
 
     def test_strict_server_without_dashboard_turns_speed_off(self):
         self.mode("strict")

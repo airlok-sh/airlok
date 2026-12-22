@@ -79,7 +79,14 @@ ENV_KEY=/etc/airlok/env.key
 # подключается через source: так его содержимое не может выполниться как код.
 conf_value() { [[ -r $1 ]] || return 0; sed -n "s/^$2=//p" "$1" | tail -1; }
 
-strict_mode() { [[ $(conf_value "$POLICY_CONF" AIRLOK_MODE) == strict ]]; }
+# strict_mode — строгий ли режим. Обычный он, только если файла нет или так в нём и записано слово в слово, как пишет
+# strict.py: при опечатке или сбое чтения наружу не должно уйти лишнее. Правила в файле на это не влияют.
+strict_mode() {
+	[[ -e $POLICY_CONF || -L $POLICY_CONF ]] || return 1
+	[[ $(LC_ALL=C grep -av '^[[:space:]]*#' "$POLICY_CONF" 2>/dev/null | LC_ALL=C grep -ac AIRLOK_MODE) != 1 ]] ||
+		! LC_ALL=C grep -aqx 'AIRLOK_MODE=normal' "$POLICY_CONF" 2>/dev/null ||
+		! iconv -f UTF-8 -t UTF-8 "$POLICY_CONF" >/dev/null 2>&1
+}
 
 # app_tail ЛОГ показывает последние строки упавшего приложения (compose задаёт сам рецепт) и печатает,
 # где их искать. В строгом режиме они остаются только в файле на сервере: вывод рецепта уходит

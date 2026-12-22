@@ -181,9 +181,31 @@ deploy_trap() {
 	fi
 }
 
-# in_branch КОММИТ — входит ли коммит в ветку самого репозитория.
+# in_branch КОММИТ [ВЕТКА…] — входит ли коммит в ветку самого репозитория, а если ветки названы — в одну из них.
 in_branch() {
-	[[ -n $(git --git-dir="$GIT_DIR_PATH" for-each-ref --count=1 --contains "$1" refs/heads/ 2>/dev/null) ]]
+	local sha=$1 branch
+	shift
+	if (($# == 0)); then
+		[[ -n $(git --git-dir="$GIT_DIR_PATH" for-each-ref --count=1 --contains "$sha" refs/heads/ 2>/dev/null) ]]
+		return
+	fi
+	for branch; do
+		# Имя сверяем целиком: образцу refs/heads/main подходит и ветка main/другая.
+		git --git-dir="$GIT_DIR_PATH" for-each-ref --contains "$sha" --format='%(refname)' "refs/heads/${branch}" 2>/dev/null |
+			grep -qxF "refs/heads/${branch}" && return 0
+	done
+	return 1
+}
+
+# dashboard_branches РЕПОЗИТОРИЙ — в BRANCHES ветки, из которых его разрешено публиковать дашборду; пусто — из любой.
+# Человек на сервере и webhook, который он настроил, этим списком не связаны: их от агента отличает AIRLOK_JOB_ID.
+dashboard_branches() {
+	local list
+	BRANCHES=()
+	[[ -n ${AIRLOK_JOB_ID:-} ]] || return 0
+	list=$(python3 "$RECIPES_DIR/strict.py" branches "$1") && [[ -n $list ]] ||
+		die "строгий режим: публиковать ${REPO} из дашборда нельзя"
+	[[ $list == '*' ]] || mapfile -t BRANCHES <<<"$list"
 }
 
 deploy() {
@@ -208,7 +230,11 @@ deploy() {
 	# форков: подставив хеш, дашборд запустил бы чужой код. Поэтому забираем все ветки и не берём по хешу.
 	local strict=0
 	strict_mode && strict=1
-	((strict)) && branch=""
+	BRANCHES=()
+	if ((strict)); then
+		branch=""
+		dashboard_branches "$1"
+	fi
 	fetch "$branch"
 	# Коммит мог уйти из ветки (force push) или быть в другой — GitHub отдаёт его и по хешу.
 	if ((!strict)) && https_mode && [[ $ref =~ ^[0-9a-f]{40}$ ]] &&
@@ -217,7 +243,8 @@ deploy() {
 		err=$(git --git-dir="$GIT_DIR_PATH" fetch -q "$FETCH_URL" "$ref" 2>&1) || fetch_failed "$err"
 	fi
 	resolve "$ref"
-	if ((strict)) && ! in_branch "$SHA"; then
+	if ((strict)) && ! in_branch "$SHA" "${BRANCHES[@]}"; then
+		((!${#BRANCHES[@]})) || die "строгий режим: коммита ${SHA:0:12} нет в разрешённых ветках ${REPO} (${BRANCHES[*]}), публиковать его нельзя"
 		die "строгий режим: коммита ${SHA:0:12} нет ни в одной ветке ${REPO}, публиковать его нельзя"
 	fi
 	SRC=$(mktemp -d /tmp/airlok-src.XXXXXX)

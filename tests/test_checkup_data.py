@@ -778,14 +778,15 @@ class KeysTest(FindingsTest):
 class HostileTest(unittest.TestCase):
     def test_text_that_slows_down_a_careless_search(self):
         """Файлы и расписание пишет и обычный пользователь: одним файлом он не должен лишить отчёт целой проверки."""
-        started = time.monotonic()
+        # Не по часам: на загруженной машине они идут и без нас.
+        started = time.process_time()
         for search, piece in [
             (checkup.browser_keys, "eyJaaaaaaaaaaa"), (checkup.browser_keys, "-----BEGIN A "), (checkup.has_secret, "\n"), (checkup.has_secret, "   "),
             (checkup.has_secret, "A=b:c@\n"), (checkup.COPY_TOOLS["sqlite"].search, "sqlite3 "), (checkup.FAR_COPY.search, "rsync a "),
             (checkup.COMMENT.findall, " #"), (checkup.REPO_PASSWORD.search, "https://a:"), (checkup.parse_certificate, "-----BEGIN CERTIFICATE-----A"),
         ]:
             search(piece * (500000 // len(piece)))
-        self.assertLess(time.monotonic() - started, 20)
+        self.assertLess(time.process_time() - started, 20)
 
 
 class DevModeTest(FindingsTest):

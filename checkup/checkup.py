@@ -43,8 +43,10 @@ import unicodedata
 from typing import Callable, List, NamedTuple, Optional, Sequence
 
 VERSION = "1.0.0"
-# Дата базы уязвимостей. Пусто — в этой версии базы нет.
-ADVISORIES_DATE = ""
+# День, когда собрали ADVISORIES. Ставит build_advisories.py.
+ADVISORIES_DATE = "2026-12-22"
+# Критичные дыры в Next.js выходят почти каждый месяц.
+ADVISORIES_DAYS = 30
 
 # Только папки системных пакетов: /usr/local бывает открыт на запись не root, а запуск из /snap сам создаёт файлы.
 PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -671,6 +673,65 @@ class Server:
                 done = here
         return done or "/"
 
+    def link(self, path):
+        """Куда указывает ссылка: /proc/PID/exe, /proc/PID/cwd. Для процесса в контейнере это путь внутри контейнера."""
+        self.left()
+        return self.access(path, lambda: os.readlink(path))
+
+    def read_inside(self, pid, path, limit=MAX_READ):
+        """Настоящий путь и текст файла, каким его видит процесс: с его корнем и дисками.
+
+        Папки в контейнере пишет его владелец, поэтому каждую открываем от предыдущей и ссылки раскрываем сами:
+        и абсолютная, и с «..» остаётся внутри корня процесса, как бы их ни меняли у нас под рукой. В /proc не заходим:
+        чтение /proc/kmsg не кончается, а ссылку на него поставит любой.
+        """
+        self.left()
+        mounts = self.once(("mounts", pid), lambda: parse_mounts(self.read(f"/proc/{pid}/mountinfo")))
+        foreign = {m.point for m in mounts if m.point != "/" and m.fstype not in LOCAL_DISKS}
+        opened, names = [], []
+
+        def load():
+            opened.append(os.open(f"/proc/{pid}/root", os.O_PATH | os.O_DIRECTORY))
+            rest, links = path.split("/")[::-1], 0
+            while rest:
+                name = rest.pop()
+                if name in ("", "."):
+                    continue
+                if name == "..":
+                    if names:
+                        names.pop()
+                        os.close(opened.pop())
+                    continue
+                if "/" + "/".join([*names, name]) in foreign:
+                    raise Skip("error", f"{path} не на обычном диске")
+                handle = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=opened[-1])
+                if not stat.S_ISLNK(os.fstat(handle).st_mode):
+                    opened.append(handle)
+                    names.append(name)
+                    continue
+                os.close(handle)
+                links += 1
+                if links > 40:
+                    raise Skip("error", f"{path}: ссылки по кругу")
+                target = os.readlink(name, dir_fd=opened[-1])
+                rest += target.split("/")[::-1]
+                while target.startswith("/") and names:
+                    names.pop()
+                    os.close(opened.pop())
+            if not stat.S_ISREG(os.fstat(opened[-1]).st_mode):
+                raise Skip("error", f"{path} — не обычный файл")
+            with open(f"/proc/self/fd/{opened[-1]}", "rb") as f:
+                return f.read(limit + 1)
+
+        try:
+            data = self.access(path, load)
+        finally:
+            for handle in opened:
+                os.close(handle)
+        if len(data) > limit:
+            raise Skip("error", f"{path} больше {limit // 1024} КБ")
+        return "/" + "/".join(names), os.fsdecode(data)
+
     def usage(self, point):
         """Место на диске. Спрашивать только про обычные диски: на отвалившемся сетевом ответа не будет."""
         self.left()
@@ -985,6 +1046,11 @@ def render(report, width=80, color=False):
         titles = [inside(c["title"]) for c in report["checked"] if c["complete"] == complete]
         if titles:
             say(f"{words}: {', '.join(titles)}.")
+    if report["advisories_date"]:
+        days = max(0, int((time.time() - calendar.timegm(time.strptime(report["advisories_date"], "%Y-%m-%d"))) // DAY))
+        when = ".".join(reversed(report["advisories_date"].split("-")))
+        say(f"База уязвимостей Next.js и React — от {when}, дней с тех пор: {days}."
+            + (" Она устарела: скачайте свежий осмотр, в нём и база новее." if days > ADVISORIES_DAYS else ""), code=33 if days > ADVISORIES_DAYS else None)
     say(f"Критичных: {summary['crit']}, важных: {summary['high']}, желательных: {summary['low']}, не проверено: {summary['skipped']}. "
         f"Осмотр занял {max(1, round(report['duration_ms'] / 1000))} с.")
     say("Смотрели только перечисленное: если находок нет, это ещё не значит, что сервер защищён.", code=2)
@@ -2357,8 +2423,8 @@ def keys_in_public_env(server, found):
 INTERPRETERS = re.compile(r"(?:node|nodejs|bun|deno|npx|bunx|python[\d.]*|uv|poetry|pipenv)$")
 
 
-def dev_mode(args):
-    """Какой командой для разработки запущен процесс или пустая строка. Смотрим на саму программу, а не на слова в её аргументах."""
+def launched(args):
+    """Что запустили: имя программы или скрипта без .js, он же словом из команды и аргументы после него."""
     names = [re.sub(r"\.(?:c|m)?js$", "", os.path.basename(arg)) for arg in args]
     if INTERPRETERS.match(names[0]):
         # node -r dotenv/config next dev: у этих ключей значение — отдельное слово.
@@ -2369,8 +2435,13 @@ def dev_mode(args):
     while at < len(names) and (at == 0 and INTERPRETERS.match(names[0]) or args[at].startswith("-") or names[at] == "run" and at and names[at - 1] in ("uv", "poetry", "pipenv")):
         at += 1
     if at >= len(names):
-        return ""
-    tool, rest = names[at], [arg for arg in args[at + 1:] if arg]
+        return "", "", []
+    return names[at], args[at], [arg for arg in args[at + 1:] if arg]
+
+
+def dev_mode(args):
+    """Какой командой для разработки запущен процесс или пустая строка. Смотрим на саму программу, а не на слова в её аргументах."""
+    tool, _, rest = launched(args)
     first = next((arg for arg in rest if not arg.startswith("-")), "")
     if tool in ("next", "nuxt", "nuxi", "astro") and first == "dev" or tool == "ng" and first in ("serve", "s"):
         return f"{tool} {first}"
@@ -2404,6 +2475,668 @@ def development_mode(server):
             "Так оно работает медленнее и занимает больше памяти. Если его открывают посетители, при ошибке они увидят куски кода и пути на сервере.",
             "Собрать приложение и запустить обычной командой. Next.js: `npm run build` и `npm start`. Vite: `npm run build`, папку dist отдавать через nginx. "
             "Python: `gunicorn` или `uvicorn` без `--reload`. Если вы запустили его на время, остановите, когда закончите.", list(found.values()), "likely")
+
+
+class Advisory(NamedTuple):
+    name: str
+    severity: str
+    # Этой дырой уже взламывают: она есть в каталоге CISA KEV.
+    exploited: bool
+    # Что даёт взломщику: run — выполнить свою программу, bypass — обойти вход. Пусто — не разбирали.
+    effect: str
+    # Без чего дыра не работает, см. applies.
+    needs: str
+    # «от..до» через пробел; до — первая исправленная версия, а с «=» — последняя уязвимая.
+    ranges: str
+
+
+# Вставляет build_advisories.py, руками не править.
+ADVISORIES = {
+    "next": (
+        Advisory("CVE-2025-55182", "CRITICAL", True, "run", "app_router", "14.3.0-canary.77..15.0.5 15.1.0-canary.0..15.1.9 15.2.0-canary.0..15.2.6 15.3.0-canary.0..15.3.6 15.4.0-canary.0..15.4.8 15.5.0-canary.0..15.5.7 16.0.0-canary.0..16.0.7"),
+        Advisory("CVE-2025-29927", "CRITICAL", True, "bypass", "middleware", "13.0.0..13.5.9 14.0.0..14.2.25 15.0.0..15.2.3 12.0.0..12.3.5"),
+        Advisory("CVE-2026-96889", "CRITICAL", False, "run", "sharp", "10.0.0..15.5.28 16.0.0..16.4.1"),
+        Advisory("GHSA-2xp9-vwfh-vxw4", "CRITICAL", False, "run", "sharp", "10.0.0..15.5.24 16.0.0..16.3.3"),
+        Advisory("GHSA-673q-mjm6-r5xr", "CRITICAL", False, "", "", "16.0.0..16.4.1"),
+        Advisory("GHSA-vcvr-r3jv-pc5j", "CRITICAL", False, "", "", "16.2.0..16.3.6"),
+        Advisory("CVE-2021-43803", "HIGH", False, "", "", "12.0.0..12.0.5 0.9.9..11.1.3"),
+        Advisory("CVE-2026-44575", "HIGH", False, "", "", "15.2.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2026-45109", "HIGH", False, "", "", "15.2.0..15.5.18 16.0.0..16.2.6"),
+        Advisory("CVE-2026-44573", "HIGH", False, "", "", "12.2.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2017-16877", "HIGH", False, "", "", "1.0.0..2.4.1"),
+        Advisory("CVE-2026-44574", "HIGH", False, "", "", "15.4.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2025-67779", "HIGH", False, "", "", "13.3.1-canary.0..14.2.35 15.0.6..15.0.7 15.1.10..15.1.11 15.2.7..15.2.8 15.3.7..15.3.8 15.4.9..15.4.10 15.5.8..15.5.9 15.6.0-canary.59..15.6.0-canary.60 16.0.9..16.0.10 16.1.0-canary.17..16.1.0-canary.19"),
+        Advisory("GHSA-5vj8-3v2h-h38v", "HIGH", False, "", "", "0.9.9..5.1.0"),
+        Advisory("CVE-2025-49826", "HIGH", False, "", "", "15.0.4-canary.51..15.1.8"),
+        Advisory("CVE-2026-64642", "HIGH", False, "", "", "16.0.0..16.2.11"),
+        Advisory("CVE-2024-34350", "HIGH", False, "", "", "13.4.0..13.5.1"),
+        Advisory("CVE-2024-51479", "HIGH", False, "", "", "9.5.5..14.2.15"),
+        Advisory("CVE-2026-64649", "HIGH", False, "", "", "14.1.1..15.5.21 16.0.0..16.2.11"),
+        Advisory("CVE-2026-23870", "HIGH", False, "", "", "13.0.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2021-39178", "HIGH", False, "", "", "10.0.0..11.1.1"),
+        Advisory("CVE-2026-44578", "HIGH", False, "", "", "13.4.13..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2026-94483", "HIGH", False, "", "", "16.0.0..16.3.8"),
+        Advisory("CVE-2024-39693", "HIGH", False, "", "", "13.3.1..13.5.0"),
+        Advisory("CVE-2024-34351", "HIGH", False, "", "", "13.4.0..14.1.1"),
+        Advisory("CVE-2024-46982", "HIGH", False, "", "", "13.5.1..13.5.7 14.0.0..14.2.10"),
+        Advisory("CVE-2026-23864", "HIGH", False, "", "", "13.0.0..15.0.8 15.1.1-canary.0..15.1.12 15.2.0-canary.0..15.2.9 15.3.0-canary.0..15.3.9 15.4.0-canary.0..15.4.11 15.5.1-canary.0..15.5.10 15.6.0-canary.0..15.6.0-canary.61 16.0.0-beta.0..16.0.11 16.1.0-canary.0..16.1.5"),
+        Advisory("CVE-2018-6184", "HIGH", False, "", "", "1.0.0..4.2.3"),
+        Advisory("CVE-2026-64641", "HIGH", False, "", "", "13.0.0..15.5.21 16.0.0..16.2.11"),
+        Advisory("CVE-2026-44579", "HIGH", False, "", "", "15.0.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("GHSA-mwv6-3258-q52c", "HIGH", False, "", "", "13.3.0..14.2.34 15.0.0-canary.0..15.0.6 15.1.1-canary.0..15.1.10 15.2.0-canary.0..15.2.7 15.3.0-canary.0..15.3.7 15.4.0-canary.0..15.4.9 15.5.1-canary.0..15.5.8 15.6.0-canary.0..15.6.0-canary.59 16.0.0-beta.0..16.0.9 16.1.0-canary.0..16.1.0-canary.17"),
+        Advisory("CVE-2026-94482", "HIGH", False, "", "", "13.0.0..15.5.28 16.0.0..16.4.1"),
+        Advisory("CVE-2026-64645", "HIGH", False, "", "", "12.0.0..15.5.21 16.0.0..16.2.11"),
+        Advisory("GHSA-q4gf-8mx6-v5v3", "HIGH", False, "", "", "13.0.0..15.5.15 16.0.0-beta.0..16.2.3"),
+        Advisory("CVE-2026-94544", "MODERATE", False, "", "", "16.3.0..16.3.8"),
+        Advisory("CVE-2026-27980", "MODERATE", False, "", "", "16.0.0-beta.0..16.1.7 10.0.0..15.5.14"),
+        Advisory("CVE-2025-57822", "MODERATE", False, "", "", "0.9.9..14.2.32 15.0.0-canary.0..15.4.7"),
+        Advisory("CVE-2026-64647", "MODERATE", False, "", "", "13.0.0..15.5.21 16.0.0..16.2.11"),
+        Advisory("CVE-2026-64646", "MODERATE", False, "", "", "13.0.0..15.5.21 16.0.0..16.2.11"),
+        Advisory("CVE-2026-94543", "MODERATE", False, "", "", "15.0.0..15.5.27 16.0.0..16.3.8"),
+        Advisory("CVE-2025-59472", "MODERATE", False, "", "", "16.0.0-beta.0..16.1.5 15.0.0-canary.0..=15.0.0-canary.205 15.0.1-canary.0..=15.0.1-canary.3 15.0.2-canary.0..=15.0.2-canary.11 15.0.3-canary.0..=15.0.3-canary.9 15.0.4-canary.0..=15.0.4-canary.52 15.1.1-canary.0..=15.1.1-canary.27 15.2.0-canary.0..=15.2.0-canary.77 15.2.1-canary.0..=15.2.1-canary.6 15.2.2-canary.0..=15.2.2-canary.7 15.3.0-canary.0..=15.3.0-canary.46 15.3.1-canary.0..=15.3.1-canary.15 15.4.0-canary.0..=15.4.0-canary.130 15.4.2-canary.0..=15.4.2-canary.56 15.5.1-canary.0..=15.5.1-canary.39 15.6.0-canary.0..15.6.0-canary.61"),
+        Advisory("CVE-2026-64648", "MODERATE", False, "", "", "13.0.0..15.5.21 16.0.0..16.2.11"),
+        Advisory("CVE-2024-56332", "MODERATE", False, "", "", "13.0.0..13.5.8 14.0.0..14.2.21 15.0.0..15.1.2"),
+        Advisory("CVE-2026-119347", "MODERATE", False, "", "", "15.0.0..15.5.29 16.0.0..16.4.5"),
+        Advisory("CVE-2026-64643", "MODERATE", False, "", "", "13.0.0..15.5.21 16.0.0..16.2.11"),
+        Advisory("CVE-2025-59471", "MODERATE", False, "", "", "10.0.0..15.5.10 15.6.0-canary.0..16.1.5"),
+        Advisory("CVE-2026-119346", "MODERATE", False, "", "", "15.0.0..15.5.29 16.0.0..16.4.5"),
+        Advisory("CVE-2026-94485", "MODERATE", False, "", "", "16.0.0..16.3.8"),
+        Advisory("CVE-2026-44581", "MODERATE", False, "", "", "13.4.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2022-23646", "MODERATE", False, "", "", "10.0.0..12.1.0"),
+        Advisory("CVE-2020-5284", "MODERATE", False, "", "", "0.9.9..9.3.2"),
+        Advisory("CVE-2025-57752", "MODERATE", False, "", "", "0.9.9..14.2.31 15.0.0..15.4.5"),
+        Advisory("CVE-2024-47831", "MODERATE", False, "", "", "10.0.0..14.2.7"),
+        Advisory("CVE-2026-29057", "MODERATE", False, "", "", "16.0.0-beta.0..16.1.7 9.5.0..15.5.13"),
+        Advisory("CVE-2026-44580", "MODERATE", False, "", "", "13.0.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2026-27979", "MODERATE", False, "", "", "16.0.1..16.1.7"),
+        Advisory("CVE-2026-44577", "MODERATE", False, "", "", "10.0.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2026-103004", "MODERATE", False, "", "", "16.3.0..16.3.8"),
+        Advisory("CVE-2026-94484", "MODERATE", False, "", "", "16.0.0..16.3.8 15.0.0..15.5.27"),
+        Advisory("CVE-2026-119790", "MODERATE", False, "", "", "16.3.0..16.4.5"),
+        Advisory("CVE-2026-27978", "MODERATE", False, "", "", "16.0.1..16.1.7"),
+        Advisory("CVE-2026-119348", "MODERATE", False, "", "", "16.0.0..16.4.5 0..15.5.29"),
+        Advisory("CVE-2026-64644", "MODERATE", False, "", "", "15.5.0..15.5.21 16.0.0..16.2.11"),
+        Advisory("CVE-2018-18282", "MODERATE", False, "", "", "7.0.0..7.0.2"),
+        Advisory("CVE-2026-119349", "MODERATE", False, "", "", "16.0.0..16.4.5"),
+        Advisory("CVE-2026-119351", "MODERATE", False, "", "", "16.2.0..16.4.5"),
+        Advisory("CVE-2026-119350", "MODERATE", False, "", "", "16.4.0..16.4.5"),
+        Advisory("CVE-2021-37699", "MODERATE", False, "", "", "0.9.9..11.1.0"),
+        Advisory("GHSA-w37m-7fhw-fmv9", "MODERATE", False, "", "", "15.0.0-canary.0..15.0.6 15.1.1-canary.0..15.1.10 15.2.0-canary.0..15.2.7 15.3.0-canary.0..15.3.7 15.4.0-canary.0..15.4.9 15.5.1-canary.0..15.5.8 15.6.0-canary.0..15.6.0-canary.59 16.0.0-beta.0..16.0.9 16.1.0-canary.0..16.1.0-canary.17"),
+        Advisory("CVE-2026-44576", "MODERATE", False, "", "", "14.2.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2022-36046", "MODERATE", False, "", "", "12.2.3..12.2.4"),
+        Advisory("CVE-2022-21721", "MODERATE", False, "", "", "12.0.0..12.0.9"),
+        Advisory("CVE-2020-15242", "MODERATE", False, "", "", "9.5.0..9.5.4"),
+        Advisory("CVE-2025-55173", "MODERATE", False, "", "", "0.9.9..14.2.31 15.0.0..15.4.5"),
+        Advisory("CVE-2025-30218", "LOW", False, "", "", "12.3.5..12.3.6 13.5.9..13.5.10 14.2.25..14.2.26 15.2.3..15.2.4"),
+        Advisory("CVE-2026-44572", "LOW", False, "", "", "12.2.0..15.5.16 16.0.0..16.2.5"),
+        Advisory("CVE-2023-46298", "LOW", False, "", "", "0.9.9..13.4.20-canary.13"),
+        Advisory("CVE-2025-32421", "LOW", False, "", "", "0.9.9..14.2.24 15.0.0..15.1.6"),
+        Advisory("CVE-2025-49005", "LOW", False, "", "", "15.3.0..15.3.3"),
+        Advisory("CVE-2026-44582", "LOW", False, "", "", "13.4.6..15.5.16 16.0.0..16.2.5"),
+    ),
+    "sharp": (
+        Advisory("GHSA-54xq-cgqr-rpm3", "HIGH", False, "", "", "0..0.32.6"),
+        Advisory("CVE-2026-114113", "HIGH", False, "", "", "0..0.35.0"),
+        Advisory("CVE-2026-114112", "HIGH", False, "run", "open_avif", "0..0.35.4"),
+        Advisory("CVE-2026-114111", "HIGH", False, "run", "open_svg", "0..0.35.5"),
+        Advisory("CVE-2022-29256", "MODERATE", False, "", "", "0..0.30.5"),
+    ),
+    "react-server-dom-webpack": (
+        Advisory("CVE-2025-55182", "CRITICAL", True, "run", "", "19.0.0..19.0.1 19.1.0..19.1.2 19.2.0..19.2.1"),
+        Advisory("CVE-2026-126187", "CRITICAL", False, "", "", "19.0.0..19.0.9 19.1.0..19.1.10 19.2.0..19.2.9 19.3.0..19.3.1"),
+        Advisory("CVE-2025-55184", "HIGH", False, "", "", "19.0.0..19.0.2 19.1.0..19.1.3 19.2.0..19.2.2"),
+        Advisory("CVE-2026-23869", "HIGH", False, "", "", "19.0.0..19.0.5 19.1.0..19.1.6 19.2.0..19.2.5"),
+        Advisory("CVE-2025-67779", "HIGH", False, "", "", "19.0.2..19.0.3 19.1.3..19.1.4 19.2.2..19.2.3"),
+        Advisory("CVE-2026-23864", "HIGH", False, "", "", "19.2.0-canary-63779030-20250328..19.2.4 19.1.0-canary-7130d0c6-20241212..19.1.5 19.0.0..19.0.4"),
+        Advisory("CVE-2026-23870", "HIGH", False, "", "", "19.0.0..19.0.6 19.1.0..19.1.7 19.2.0..19.2.6"),
+        Advisory("CVE-2026-44907", "HIGH", False, "", "", "19.0.0..19.0.8 19.1.0..19.1.9 19.2.0..19.2.8"),
+        Advisory("CVE-2025-55183", "MODERATE", False, "", "", "19.0.0..19.0.2 19.1.0..19.1.3 19.2.0..19.2.2"),
+    ),
+    "react-server-dom-turbopack": (
+        Advisory("CVE-2025-55182", "CRITICAL", True, "run", "", "19.0.0..19.0.1 19.1.0..19.1.2 19.2.0..19.2.1"),
+        Advisory("CVE-2026-126187", "CRITICAL", False, "", "", "19.0.0..19.0.9 19.1.0..19.1.10 19.2.0..19.2.9 19.3.0..19.3.1"),
+        Advisory("CVE-2025-55184", "HIGH", False, "", "", "19.0.0..19.0.2 19.1.0..19.1.3 19.2.0..19.2.2"),
+        Advisory("CVE-2026-23869", "HIGH", False, "", "", "19.0.0..19.0.5 19.1.0..19.1.6 19.2.0..19.2.5"),
+        Advisory("CVE-2025-67779", "HIGH", False, "", "", "19.0.2..19.0.3 19.1.3..19.1.4 19.2.2..19.2.3"),
+        Advisory("CVE-2026-23864", "HIGH", False, "", "", "19.1.0-canary-7130d0c6-20241212..19.1.5 19.0.0..19.0.4 19.2.0-canary-63779030-20250328..19.2.4"),
+        Advisory("CVE-2026-23870", "HIGH", False, "", "", "19.0.0..19.0.6 19.1.0..19.1.7 19.2.0..19.2.6"),
+        Advisory("CVE-2026-44907", "HIGH", False, "", "", "19.0.0..19.0.8 19.1.0..19.1.9 19.2.0..19.2.8"),
+        Advisory("CVE-2025-55183", "MODERATE", False, "", "", "19.0.0..19.0.2 19.1.0..19.1.3 19.2.0..19.2.2"),
+    ),
+    "react-server-dom-parcel": (
+        Advisory("CVE-2025-55182", "CRITICAL", True, "run", "", "19.0.0..19.0.1 19.1.0..19.1.2 19.2.0..19.2.1"),
+        Advisory("CVE-2026-126187", "CRITICAL", False, "", "", "19.0.0..19.0.9 19.1.0..19.1.10 19.2.0..19.2.9 19.3.0..19.3.1"),
+        Advisory("CVE-2025-55184", "HIGH", False, "", "", "19.0.0..19.0.2 19.1.0..19.1.3 19.2.0..19.2.2"),
+        Advisory("CVE-2026-23869", "HIGH", False, "", "", "19.0.0..19.0.5 19.1.0..19.1.6 19.2.0..19.2.5"),
+        Advisory("CVE-2025-67779", "HIGH", False, "", "", "19.0.2..19.0.3 19.1.3..19.1.4 19.2.2..19.2.3"),
+        Advisory("CVE-2026-23864", "HIGH", False, "", "", "19.0.0..19.0.4 19.1.0-canary-7130d0c6-20241212..19.1.5 19.2.0-canary-63779030-20250328..19.2.4"),
+        Advisory("CVE-2026-23870", "HIGH", False, "", "", "19.0.0..19.0.6 19.1.0..19.1.7 19.2.0..19.2.6"),
+        Advisory("CVE-2026-44907", "HIGH", False, "", "", "19.1.0..19.1.9 19.2.0..19.2.8"),
+        Advisory("CVE-2025-55183", "MODERATE", False, "", "", "19.0.0..19.0.2 19.1.0..19.1.3 19.2.0..19.2.2"),
+    ),
+}
+
+VERSION_TEXT = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-((?:canary|rc|beta|alpha|preview|experimental|backport)(?:[.-][0-9a-f]{1,40}){0,3}))?(?:\+[\w.-]*)?", re.A)
+
+
+def version_key(text):
+    """Версия для сравнения по правилам semver: 15.0.0-canary.2 раньше 15.0.0-canary.10, а та раньше 15.0.0."""
+    match = VERSION_TEXT.fullmatch(text)
+    if not match:
+        return None
+    numbers = tuple(map(int, match.group(1, 2, 3)))
+    if not match.group(4):
+        return (*numbers, 1, ())
+    return (*numbers, 0, tuple((0, int(part), "") if part.isdigit() else (1, 0, part) for part in match.group(4).split(".")))
+
+
+def in_ranges(key, ranges):
+    for part in ranges.split():
+        start, _, end = part.partition("..")
+        if key >= (version_key(start) or (0, 0, 0, 0, ())) and (not end or key < version_key(end.lstrip("=")) or end[0] == "=" and key == version_key(end[1:])):
+            return True
+    return False
+
+
+def known_holes(package, version):
+    key = version_key(version)
+    return [a for a in ADVISORIES[package] if in_ranges(key, a.ranges)]
+
+
+def newer_versions(package, version):
+    """Версии новее этой, в которых что-то исправили, по порядку."""
+    ends = {part.partition("..")[2] for a in ADVISORIES[package] for part in a.ranges.split()}
+    fixed = sorted((version_key(end), end) for end in ends if end and end[0] != "=" and "-" not in end)
+    return [end for number, end in fixed if number > version_key(version)]
+
+
+def fixed_version(package, version):
+    """Ближайшая версия новее этой, в которой нет ни одной известной нам дыры, или пустая строка."""
+    return next((end for end in newer_versions(package, version) if not known_holes(package, end)), "")
+
+
+def same_line_version(package, version):
+    """Самая новая из известных версий с той же первой цифрой, через которую ещё не взламывают: на неё переходят без переделок."""
+    line = [end for end in newer_versions(package, version) if end.split(".")[0] == version.split(".")[0]]
+    return next((end for end in reversed(line) if not any(a.exploited for a in known_holes(package, end))), "")
+
+
+RSC = ("react-server-dom-webpack", "react-server-dom-turbopack", "react-server-dom-parcel")
+# Next.js пишет сюда свою версию, но название не длиннее команды запуска: от «node server.js» остаётся «next-server (v».
+NEXT_TITLE = re.compile(r"next-s(?:e(?:r(?:v(?:e(?:r(?: (?:\((?:v(?:[^\s()]{1,60}(\))?)?)?)?)?)?)?)?)?)?\s*$")
+NODE = re.compile(r"(?:node|nodejs|bun|deno|next)$")
+# Свой сервер на Next.js и server.js из standalone: до версии 13.5 там require("next/dist/server/…").
+USES_NEXT = re.compile(r"\b(?:require|import)\(\s{0,9}[\"']next(?:/dist/server/[\w./-]{1,80})?[\"']\s{0,9}\)|\bfrom\s{0,9}[\"']next[\"']")
+USES_RSC = re.compile(r"\breact-server-dom-(?:webpack|turbopack|parcel)\b")
+
+
+def load_json(text):
+    """Словарь из чужого файла или None, если там что угодно другое."""
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def at(value, *keys):
+    """Словарь по цепочке ключей. Чего нет или что не словарь — пустой словарь."""
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def find_package(server, pid, folders, name):
+    """Папка и версия пакета, который взял бы Node.js: node_modules в этой папке или выше. Нет нигде — None."""
+    blocked, seen = None, set()
+    for folder in folders:
+        for _ in range(40):
+            if folder in seen:
+                break
+            seen.add(folder)
+            path = os.path.join(folder, "node_modules", name, "package.json")
+            try:
+                real, text = server.read_inside(pid, path)
+                version = at(load_json(text)).get("version")
+                if isinstance(version, str) and version_key(version):
+                    return os.path.dirname(real), version
+                blocked = Skip("error", f"{path}: непонятная версия")
+            except Skip as why:
+                if why.reason != "absent":
+                    blocked = why
+            folder = os.path.dirname(folder)
+    if blocked:
+        raise blocked
+    return None
+
+
+class App(NamedTuple):
+    pid: str
+    folder: str
+    owner: str
+    # Версия из названия процесса, если она там поместилась целиком.
+    title: str
+    # Папка пакета и его версия на диске.
+    package: Optional[tuple]
+    # Для react-server-dom: видно ли, что программа им пользуется.
+    used: bool = True
+
+
+class Program(NamedTuple):
+    """Что запущено в Node.js. Для процесса, который переименовал сам Next.js, tool — next."""
+    pid: str
+    tool: str
+    script: str
+    rest: list
+    title: str
+    args: tuple = ()
+
+
+def node_programs(server):
+    for process in processes(server):
+        args = process.args
+        if NEXT_TITLE.match(args[0]):
+            version = re.search(r"\(v(.+)\)", args[0])
+            yield Program(process.pid, "next", "", [], version.group(1) if version and version_key(version.group(1)) else "")
+            continue
+        if len(args) == 1 and args[0].startswith("node /"):
+            # Так называет процессы pm2.
+            args = ("node", args[0][len("node "):])
+        if NODE.match(os.path.basename(args[0])):
+            tool, script, rest = ("next", "", list(args[1:])) if os.path.basename(args[0]) == "next" else launched(args)
+            yield Program(process.pid, tool, script, rest, "", tuple(args))
+
+
+def working_folder(server, pid):
+    """Рабочая папка глазами самого процесса и на месте ли она: при выкатке её могли удалить и создать заново."""
+    folder, top = server.link(f"/proc/{pid}/cwd"), server.link(f"/proc/{pid}/root").rstrip("/")
+    if top and (folder + "/").startswith(top + "/"):
+        folder = folder[len(top):] or "/"
+    gone = folder.endswith(" (deleted)")
+    return folder[:-len(" (deleted)")] if gone else folder, not gone
+
+
+def next_apps(server):
+    """Работающие приложения Next.js, программы с react-server-dom и то, чего не разглядели."""
+    def load():
+        apps, others, missed = {}, {}, collections.Counter()
+        for program in node_programs(server):
+            server.left()
+            pid, rest = program.pid, program.rest
+            command = next((arg for arg in rest if not arg.startswith("-")), "")
+            runs = program.tool == "next" and command in ("", "start", "dev")
+            owner, folder = container_name(server, container_id(server, pid)), ""
+            try:
+                folder, exists = working_folder(server, pid)
+                script = os.path.normpath(os.path.join(folder, program.script))
+                is_file = bool(SCRIPT.search(program.script))
+                folders = [os.path.dirname(script), folder] if is_file or "/" in program.script else [folder]
+                if runs and len(rest) > 1 and rest[-2] == command and not rest[-1].startswith("-"):
+                    # next start apps/web
+                    folder = os.path.normpath(os.path.join(folder, rest[-1]))
+                    folders.append(folder)
+                text = ""
+                if not runs and is_file:
+                    with contextlib.suppress(Skip):
+                        script, text = server.read_inside(pid, script)
+                        runs = bool(USES_NEXT.search(text))
+                        folders.insert(0, os.path.dirname(script))
+                if runs:
+                    # В пересозданной папке лежит уже другая версия: остаётся то, что в названии.
+                    package = find_package(server, pid, folders, "next") if exists else None
+                    # Один и тот же сайт — это и npm start, и сам сервер. Но старый процесс мог остаться рядом с новым.
+                    apps[folder, owner, program.title] = App(pid, folder, owner, program.title, package)
+                    continue
+                for name in RSC if exists else ():
+                    package = find_package(server, pid, folders, name)
+                    if package:
+                        used = bool(USES_RSC.search(text)) or bool({"react-server", "--conditions=react-server"} & set(program.args))
+                        used = used or others.get((folder, owner, name), (False,))[-1]
+                        others[folder, owner, name] = App(pid, folder, owner, "", package, used)
+            except Skip as why:
+                # absent — процесс уже закончился.
+                if why.reason != "absent" and runs:
+                    apps[folder or pid, owner, program.title] = App(pid, folder, owner, program.title, None)
+                elif why.reason != "absent":
+                    missed[why.reason] += 1
+        return list(apps.values()), list(others.values()), missed
+    return server.once("next apps", load)
+
+
+# В этих версиях Next.js не раскрывает AVIF старым sharp: закрылся от дыры в нём. Прочитано в image-optimizer.js.
+AVIF_OFF = "15.5.24..16.0.0 16.3.3..16.4.0"
+
+
+def build_file(server, app, name):
+    """Файл из сборки приложения. next dev с версии 16 складывает её отдельно."""
+    for folder in (".next", ".next/dev"):
+        with contextlib.suppress(Skip):
+            # Файл бывает и недописанным: сборка ещё идёт.
+            return load_json(server.read_inside(app.pid, f"{app.folder}/{folder}/{name}")[1])
+    return None
+
+
+def applies(server, app, needs):
+    """Есть ли в приложении то, без чего дыра не работает. None — не разглядели."""
+    if needs == "app_router":
+        pages = build_file(server, app, "server/app-paths-manifest.json")
+        if pages is None and build_file(server, app, "server/pages-manifest.json") is not None:
+            return False
+        return None if pages is None else bool(pages)
+    if needs == "middleware":
+        manifest = build_file(server, app, "server/middleware-manifest.json")
+        return None if manifest is None else bool(manifest.get("middleware"))
+    if needs in ("open_avif", "open_svg"):
+        # Картинку для взлома должен прислать сам взломщик: это выходит, если приложение берёт их с любого сайта.
+        images = image_settings(server, app)
+        patterns = images.get("remotePatterns")
+        if needs == "open_svg":
+            decodes = images.get("dangerouslyAllowSVG") is True
+        else:
+            decodes = not in_ranges(version_key(app.title or app.package[1]), AVIF_OFF)
+        return decodes and isinstance(patterns, list) and any(at(p).get("hostname") == "**" for p in patterns) and not on_musl(server, app)
+    return True
+
+
+def on_musl(server, app):
+    """Alpine: там взлом через sharp не описан."""
+    with contextlib.suppress(Skip):
+        return "ID=alpine" in server.read_inside(app.pid, "/etc/os-release")[1].splitlines()
+    return False
+
+
+def image_settings(server, app):
+    """Настройки картинок из next.config, с которыми собрали приложение. Не нашли — пустой словарь."""
+    return at(build_file(server, app, "required-server-files.json"), "config", "images")
+
+
+def holes_text(product, version, fixed, holes):
+    names = [a.name for a in sorted(holes, key=lambda a: (not a.exploited, ("CRITICAL", "HIGH", "MODERATE", "LOW").index(a.severity)))]
+    more = f" и ещё {len(names) - 3}" if len(names) > 3 else ""
+    return f"{product} {version}, обновить {fixed}, {', '.join(names[:3])}{more}"
+
+
+def advised(package, version):
+    """До какой версии обновиться. Когда меняется первая цифра, называем и ту, на которую перейти проще."""
+    best, near = fixed_version(package, version), same_line_version(package, version)
+    if best.split(".")[0] == version.split(".")[0] or not near:
+        return f"до {best or 'последней версии'}"
+    return f"хотя бы до {near}" + (f", лучше до {best}" if best else "")
+
+
+UPDATE = ("Обновить: в исходниках приложения `npm install next@ВЕРСИЯ` (или то же через pnpm, yarn, bun), версия написана рядом с папкой. Потом "
+          "`npm run build` и перезапустить, а контейнер собрать заново. Если это готовый чужой образ, скачать его новую версию. "
+          "Если меняется первая цифра версии, сначала прочитать, что придётся поправить в коде: nextjs.org/docs, раздел Upgrading.")
+UPDATE_SHARP = ("Обновить: в исходниках `npm install sharp@ВЕРСИЯ`, нужная версия написана рядом с папкой, ей нужен Node.js 20.9 или новее. Собрать приложение заново и "
+                "перезапустить. Одного обновления Next.js мало: старый sharp может остаться.")
+AFTER_BREAK_IN = ("Если сайт был открыт посетителям, считайте, что его уже могли взломать: замените пароли и ключи из `.env` и поищите чужие программы "
+                  "и задания cron.")
+RUN_RISK = "Любой посетитель может запустить на сервере свою программу: поставить майнер, забрать пароли и базу. Такие сайты ищут автоматически."
+
+
+@check("next_holes", "Уязвимости Next.js и React")
+def vulnerable_next(server):
+    apps, others, missed = next_apps(server)
+    old, minor, library, unknown = {True: [], False: []}, {True: [], False: []}, {"high": [], "low": []}, []
+    for app in apps:
+        # Название процесса точнее файлов: их могли обновить, а приложение не перезапустить.
+        version, sure = app.title or app.package and app.package[1], bool(app.package)
+        if not version:
+            unknown.append(" ".join(filter(None, (app.owner, app.folder))) or f"процесс {app.pid}")
+            continue
+        place = Evidence("app", app.folder or f"процесс {app.pid}", app.owner)
+        sharp = blocked = None
+        if sure:
+            try:
+                sharp = find_package(server, app.pid, [app.package[0], app.folder], "sharp")
+            except Skip as why:
+                blocked = why
+        state = {needs: applies(server, app, needs) if sure else None for needs in ("app_router", "middleware")}
+        # Дыры в sharp ищем по версии самого sharp: обновлённый Next.js мог оставить старый, а без sharp картинки не обрабатывает никто.
+        holes = [a for a in known_holes("next", version) if state.get(a.needs, True) is not False and not (a.needs == "sharp" and sure and not blocked)]
+        used = [a for a in holes if a.exploited]
+        note = place._replace(detail=holes_text("Next.js", version, advised("next", version), holes))
+        if sure and app.package[1] != version:
+            note = note._replace(detail=note.detail + f"; на диске уже {app.package[1]}, приложение не перезапустили")
+        confidence = "sure" if sure else "likely"
+        if any(a.effect == "run" for a in used):
+            yield Finding("app.next_exploited", "crit", "Через дыру в этой версии Next.js уже взламывают серверы", RUN_RISK, f"{UPDATE} {AFTER_BREAK_IN}", [note], confidence)
+        elif used:
+            # Без middleware обходить нечего, поэтому наверняка — только если мы его видели.
+            yield Finding(
+                "app.next_bypass", "crit" if state["middleware"] else "high", "Проверку входа в этой версии Next.js можно обойти, и этим уже пользуются",
+                "Если вход проверяет middleware (файл middleware.js или middleware.ts), закрытые страницы откроет любой посетитель без пароля.",
+                UPDATE + " Пока не обновили, убрать опасный заголовок в nginx: `proxy_set_header x-middleware-subrequest \"\";`.", [note], confidence)
+        elif holes:
+            (old if any(a.severity in ("CRITICAL", "HIGH") for a in holes) else minor)[sure].append(note)
+        images = image_settings(server, app)
+        # Без сжатия картинок и с чужим сервисом для него sharp не работает.
+        if sharp and not images.get("unoptimized") and images.get("loader", "default") == "default":
+            holes = known_holes("sharp", sharp[1])
+            note = place._replace(detail=holes_text("sharp", sharp[1], advised("sharp", sharp[1]), holes))
+            if any(a.effect == "run" and applies(server, app, a.needs) for a in holes):
+                yield Finding(
+                    "app.images_exploit", "crit", "Картинкой с чужого сайта можно взломать приложение",
+                    "Приложение сжимает картинки с любого сайта (`hostname: \"**\"` в next.config), а в библиотеке sharp, которая это делает, есть дыра. "
+                    "Взломщик подсунет свою картинку и запустит на сервере свою программу.",
+                    UPDATE_SHARP + " В next.config оставить только те сайты, откуда вы берёте картинки.", [note])
+            elif holes:
+                # Чужих картинок приложение не берёт: взломщику нужно ещё и загрузить свою.
+                library["low" if images and not images.get("remotePatterns") and not images.get("domains") else "high"].append(note)
+    for level, places in library.items():
+        if places:
+            yield Finding(
+                "app.sharp_old", level, "Устарела библиотека sharp, которая сжимает картинки в Next.js",
+                "В ней дыры: через особую картинку можно уронить приложение, а иногда и взломать сервер. Опаснее всего, если картинки загружают посетители.",
+                UPDATE_SHARP, places)
+    for sure, places in old.items():
+        if places:
+            yield Finding(
+                "app.next_old", "high", "В этой версии Next.js есть опасные дыры",
+                "Какие сработают, зависит от приложения. Одни дают уронить сайт, другие — обойти вход или прочитать чужие данные, а самые опасные — "
+                "запустить на сервере свою программу.",
+                UPDATE, places, "sure" if sure else "likely")
+    for sure, places in minor.items():
+        if places:
+            yield Finding(
+                "app.next_minor", "low", "Next.js пора обновить",
+                "В этой версии известны дыры поменьше: посетитель может увидеть чужую страницу из кэша или помешать работе сайта.", UPDATE,
+                places, "sure" if sure else "likely")
+    yield from vulnerable_react(server, others)
+    for place in unknown:
+        yield Skip("error" if server.is_root else "no_root", f"Next.js работает, но его версию не узнали: {place}")
+    for reason, count in sorted(missed.items()):
+        yield Skip(reason, f"программ на Node.js, папку которых не прочитали: {count}")
+
+
+def vulnerable_react(server, others):
+    """Серверные компоненты React без Next.js. Пакет часто лежит в node_modules просто так: его приносит, например, Expo."""
+    asked = []
+    for app in others:
+        name, version = os.path.basename(app.package[0]), app.package[1]
+        holes = known_holes(name, version)
+        if not holes:
+            continue
+        place = Evidence("app", app.folder, app.owner, holes_text(name, version, advised(name, version), holes))
+        if app.used:
+            used = any(a.exploited for a in holes)
+            yield Finding(
+                "app.react_holes", "crit" if used else "high",
+                "В серверных компонентах React этой версии есть опасные дыры",
+                RUN_RISK if used else "Посетитель особым запросом может уронить приложение, а в редких случаях и взломать его.",
+                "Обновить пакет, который назван рядом с папкой, вместе с react и react-dom той же версии. Потом собрать приложение заново и перезапустить."
+                + (" " + AFTER_BREAK_IN if used else ""), [place])
+            continue
+        with contextlib.suppress(Skip):
+            if name in at(load_json(server.read_inside(app.pid, f"{app.folder}/package.json")[1]), "dependencies"):
+                asked.append(place)
+    if asked:
+        yield Question("app.react_server", "Работают ли в этом приложении серверные компоненты React? Если да, обновите пакет, который назван рядом с папкой: "
+                       "в этой версии есть опасные дыры. Если React работает только в браузере, всё в порядке.", asked)
+
+
+MINER = re.compile(r"(?:xmrig|xmr-stak|cpuminer|srbminer|xmr_linux)[\w.-]*|minerd|[cn]?bminer|ccminer|cgminer|bfgminer|ethminer|gminer|lolminer|nanominer|"
+                   r"phoenixminer|teamredminer|kinsing\w*|kdevtmpfsi\w*", re.I | re.A)
+POOL = re.compile(r"stratum\d?(?:\+\w{1,9})?://|--donate-level\b|--nicehash$|--randomx-|(?:-a|--algo|--coin)[ =](?:rx/|randomx|cryptonight|cn/|monero)|"
+                  r"(?:[\w-]{1,60}\.){0,4}(?:supportxmr\.com|moneroocean\.stream|c3pool\.(?:com|org)|minexmr\.com|hashvault\.pro|nanopool\.org|herominers\.com|"
+                  r"2miners\.com|unmineable\.com|nicehash\.com|xmrpool\.eu):\d", re.I | re.A)
+# Эти слова бывают и у тех, кто майнер ищет или о нём читает.
+READERS = re.compile(r"(?:[ef]?grep|rg|ag|ack|less|more|cat|tail|head|find|sed|awk|vim?|nvim|nano|emacs|man|(?:ba|da|z|fi)?sh|ssh|sudo|su|docker|podman|"
+                     r"journalctl|tmux.*|screen|curl|wget|git|tcpdump|pkill|killall|pgrep|timeout|watch|xargs)$")
+# Имена потоков ядра. У настоящих нет ни команды, ни программы, поэтому в списке процессов с аргументами их не бывает.
+KERNEL_NAME = re.compile(r"\[(?:kworker|kswapd|ksoftirqd|kthreadd|kdevtmpfs|migration|rcu_\w{1,20}|khugepaged|kblockd|jbd2|watchdogd|kauditd|kcompactd|cpuhp)"
+                         r"\d{0,3}(?:/[\w:./-]{0,40})?\]$|kworker/[\w:.-]{1,40}$|kswapd\d$|ksoftirqd/\d{1,3}$", re.A)
+TEMPORARY = re.compile(r"/(?:tmp|var/tmp|dev/shm)/(?!go-build\d|\.mount_)|/memfd:(?!runc)")
+# Порты пулов, на которых почти не бывает ничего другого.
+POOL_PORTS = {3333, 5555, 7777, 10128, 13333, 14433, 14444, 20128, 45560, 45700}
+LOAD_SECONDS = 3600
+FULL_LOAD = 0.8
+TICK = os.sysconf("SC_CLK_TCK")
+
+
+def cpu_share(server, pid):
+    """Сколько ядер процесс занимал в среднем за свою жизнь и сколько секунд он живёт. Не поняли — нули."""
+    with contextlib.suppress(Skip, ValueError, IndexError):
+        fields = server.read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+        age = float(server.read("/proc/uptime").split()[0]) - int(fields[19]) / TICK
+        # В LXC время работы сервера своё, а у процессов оно от настоящего запуска: возраст выходит отрицательным.
+        return ((int(fields[11]) + int(fields[12])) / TICK / age, age) if age > 0 else (0.0, 0.0)
+    return 0.0, 0.0
+
+
+def far_ports(server, pid):
+    """Порты чужих серверов, к которым процесс подключился сам."""
+    sockets = set()
+    with contextlib.suppress(Skip):
+        for name in server.names(f"/proc/{pid}/fd")[:5000]:
+            with contextlib.suppress(Skip):
+                sockets.add(server.link(f"/proc/{pid}/fd/{name}"))
+    ports = set()
+    for table in ("tcp", "tcp6") if sockets else ():
+        with contextlib.suppress(Skip):
+            rows = [row for row in map(str.split, server.read(f"/proc/{pid}/net/{table}", part=True).splitlines()[1:]) if len(row) > 9]
+            # 0A — ждёт посетителей, 01 — соединение установлено. У посетителя порт случайный: он ничего не значит.
+            serving = {row[1].partition(":")[2] for row in rows if row[3] == "0A"}
+            for row in rows:
+                host, _, port = row[2].partition(":")
+                if row[3] == "01" and row[1].partition(":")[2] not in serving and f"socket:[{row[9]}]" in sockets and not is_own_address(raw_address(host)):
+                    ports.add(int(port, 16))
+    return ports
+
+
+def raw_address(text):
+    """Адрес из /proc/net/tcp: каждые четыре байта там записаны задом наперёд."""
+    data = b"".join(bytes.fromhex(text[i:i + 8])[::-1] for i in range(0, len(text), 8))
+    address = ipaddress.ip_address(data)
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+@check("miner", "Признаки майнера")
+def miner(server):
+    suspects, hidden = collections.defaultdict(list), 0
+    for process in processes(server):
+        server.left()
+        exe = ""
+        try:
+            exe = server.link(f"/proc/{process.pid}/exe")
+        except Skip as why:
+            hidden += why.reason == "no_root"
+        gone = exe.endswith(" (deleted)")
+        path = exe[:-len(" (deleted)")] if gone else exe
+        first = process.args[0].split(" ")[0]
+        # Признаки самого майнера. Остальное бывает и у обычных программ.
+        own = []
+        if MINER.fullmatch(os.path.basename(path)) or MINER.fullmatch(os.path.basename(first)):
+            own.append("называется как майнер")
+        if not READERS.match(os.path.basename(path) or process.program) and any(
+                POOL.match(arg) or POOL.match(arg.partition("=")[2]) for arg in (*process.args[1:], *map(" ".join, zip(process.args[1:], process.args[2:])))):
+            own.append("в команде настройки майнера")
+        if KERNEL_NAME.match(process.args[0]):
+            own.append("выдаёт себя за часть системы")
+        temporary = bool(TEMPORARY.match(path))
+        share, age = cpu_share(server, process.pid)
+        loaded = share >= FULL_LOAD and age >= LOAD_SECONDS
+        pooled = bool((own or temporary or loaded) and far_ports(server, process.pid) & POOL_PORTS)
+        if own and (len(own) > 1 or temporary or loaded or pooled):
+            kind = "crit"
+        elif own or temporary and pooled:
+            kind = "high"
+        elif loaded and (temporary or pooled):
+            # Бывает и у своей сборки или обработки видео, поэтому спрашиваем.
+            kind = "ask"
+        else:
+            continue
+        signs = [*own, *(text for seen, text in (
+            (temporary, "запущена из временной папки"), (gone and temporary, "её файл уже удалён"),
+            (loaded, f"давно занимает процессор: в среднем {round(share * 100)}% ядра"), (pooled, "соединена с портом, на котором работают пулы майнеров"),
+        ) if seen)]
+        owner = container_name(server, container_id(server, process.pid))
+        suspects[kind].append(Evidence("process", path or first, owner, ", ".join([*signs, f"процесс {process.pid}"])))
+    for level in ("crit", "high"):
+        if suspects[level]:
+            yield Finding(
+                "malware.process", level, "Похоже, на сервере работает майнер или другая чужая программа",
+                "Майнер ставят после взлома. Он забирает процессор, и сайт работает медленнее, но хуже другое: тот, кто его поставил, может читать ваши файлы "
+                "и базы. Если программу запустили вы сами, всё в порядке.",
+                "Посмотреть, что это: `ps -fp НОМЕР` и `ls -l /proc/НОМЕР/exe`, номер процесса написан рядом. Проверить расписание: `crontab -l` и папку "
+                "/etc/cron.d. Если программа чужая, остановить её мало: она вернётся. Надёжнее перенести данные на новый сервер, а пароли и ключи заменить.",
+                suspects[level], "sure" if level == "crit" else "likely")
+    if suspects["ask"]:
+        yield Question("malware.load", "Вы знаете эту программу? Она давно занимает процессор и ведёт себя необычно. Если это ваша сборка или обработка видео, "
+                       "всё в порядке. Если не знаете, что это, возможно, на сервер поставили майнер.", suspects["ask"])
+    if hidden:
+        yield Skip("no_root", f"процессов, программу которых не увидели: {hidden}")
+    yield from odd_jobs(server)
+
+
+FETCH = re.compile(r"\b(?:curl|wget)\b")
+IP_ADDRESS = re.compile(r"(?<![\w.@-])(?:https?://)?(\d{1,3}(?:\.\d{1,3}){3})(?![\w.-])")
+# Скачанное сразу выполняют: … | sh, sh -c "$(curl …)", sh <(curl …) или файл, который только что положили во временную папку.
+SHELL = re.compile(r"\s{0,9}(?:sudo\s{1,9}(?:-\w{1,9}\s{1,9}){0,3})?(?:/bin/|/usr/bin/)?(?:(?:ba|da|z)?sh|python3?|perl)\b")
+INNER_FETCH = re.compile(r"\b(?:ba|da|z)?sh\s[^|;]{0,40}(?:[$<]\(|`)\s{0,9}(?:curl|wget)\b")
+RUNS_TEMPORARY = re.compile(r"[;&|]\s{0,9}(?:(?:ba|da)?sh\s{1,9})?(?:(?:/var)?/tmp/|/dev/shm/)\w")
+DECODE = re.compile(r"\bbase64\s+(?:-d|-D|--decode)\b")
+MINER_WORD = re.compile(r"\b(?:xmrig|xmr-stak|kinsing|kdevtmpfsi|minerd|moneroocean|c3pool)\b|stratum\+(?:tcp|ssl)://", re.I)
+# С этими словами задание скорее ищет майнер и убирает его.
+AGAINST = re.compile(r"\b(?:p?kill(?:all)?|e?grep|pgrep|awk|iptables|ufw|clamscan|rkhunter)\b")
+CRON_TIME = r"(?:@\w{1,20}|(?:[\w*,/~-]{1,60}[ \t]{1,9}){4}[\w*,/~-]{1,60})"
+HIDDEN_FOLDER = r"(?:/dev/shm/|(?:/var)?/tmp/\.)[\w.]"
+FROM_HIDDEN = re.compile(r"(?:\s{0,9}" + CRON_TIME + r"[ \t]{1,9}(?:[\w-]{1,32}[ \t]{1,9})?|.*?[;&|]\s{0,9})(?:cd\s{1,9}|(?:(?:nohup|(?:/bin/|/usr/bin/)?(?:ba|da)?sh)[ \t]{1,9}){0,2})" + HIDDEN_FOLDER)
+
+
+def job_signs(text):
+    """Чем подозрительна команда из расписания."""
+    signs, against = set(), AGAINST.search(text)
+    for line in text.splitlines():
+        line = line[:4000]
+        parts = line.split("|")
+        piped = [a for a, b in zip(parts, parts[1:]) if SHELL.match(b)]
+        if any(not is_own_address(address) for address in IP_ADDRESS.findall(line)) and (
+                any(map(FETCH.search, piped)) or INNER_FETCH.search(line) or FETCH.search(line) and RUNS_TEMPORARY.search(line)):
+            signs.add("скачивает и сразу выполняет скрипт с сервера без имени")
+        if any(map(DECODE.search, piped)):
+            signs.add("скрывает команду: она записана в base64")
+        if MINER_WORD.search(line) and not against:
+            signs.add("упоминает майнер")
+        if FROM_HIDDEN.match(line):
+            signs.add("запускает скрытую программу из временной папки")
+    return sorted(signs)
+
+
+def odd_jobs(server):
+    planned = schedule(server)
+    found = {}
+    for job in planned.jobs:
+        for sign in job_signs(job.text):
+            found.setdefault(job.source, set()).add(sign)
+    if found:
+        yield Finding(
+            "malware.schedule", "high", "Задание в расписании похоже на чужое",
+            "Так майнер и другие чужие программы возвращаются после того, как их остановили. Задание выполнится снова, даже если сейчас ничего не работает.",
+            "Открыть расписание и прочитать команду. Если вы её не добавляли, удалить строку, заменить пароли и ключи и проверить, что ещё появилось на сервере. "
+            "Надёжнее перенести данные на новый сервер.",
+            [Evidence("cron", source, detail=", ".join(sorted(signs))) for source, signs in sorted(found.items())], "likely")
+    yield from planned.missed
 
 
 def main(argv=None):

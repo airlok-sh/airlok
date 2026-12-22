@@ -4824,11 +4824,13 @@ def security_updates(server):
     install = ("в спокойное время `apt update` и `apt upgrade`. Вопрос про изменённый файл настроек — оставить свой вариант. Если обновится Docker, контейнеры остановятся, и вернутся "
                "только те, у кого включён автозапуск: до обновления выполнить `docker update --restart unless-stopped ИМЯ`.")
     if not automatic:
+        switched_off = periodic(server).get("ALL") == "0"
         yield Finding(
             "updates.manual", "high" if waiting or age is None or age > LISTS_DAYS else "low", "Обновления безопасности не ставятся сами",
             "О новых дырах в программах узнают все сразу, и боты пробуют их в первые же дни. Без автоматических обновлений сервер остаётся с ними, пока о нём не вспомнят.",
             f"Поставить то, что накопилось: {install} Потом включить автоматические: `apt install unattended-upgrades`, `dpkg-reconfigure -plow unattended-upgrades` — ответить «да» — "
             "и `systemctl enable --now apt-daily.timer apt-daily-upgrade.timer`. "
+            + ("Сейчас их выключает ещё и строка `APT::Periodic::Enable`: найти её (`grep -r Periodic::Enable /etc/apt`) и удалить. " if switched_off else "") +
             "Сам сервер при этом не перезагружается.",
             [Evidence("packages", "обновления безопасности", detail=state)])
     elif waiting and age is not None and age > LISTS_DAYS:
@@ -5424,11 +5426,15 @@ def list_programs(server):
     yield Item("facts", facts)
 
 
+def periodic(server):
+    """Настройки автообновлений apt. ALL='0' выключает их все, что бы ни было в остальных."""
+    return dict(re.findall(r"^(\w+)='(.*)'$", server.run(
+        "apt-config", "shell", "ALL", "APT::Periodic::Enable", "LISTS", "APT::Periodic::Update-Package-Lists", "SETUP", "APT::Periodic::Unattended-Upgrade"), re.M))
+
+
 def updates_itself(server):
     """Ставит ли сервер исправления безопасности сам: включено ли это в настройках, есть ли чем и работают ли оба таймера."""
-    told = dict(re.findall(r"^(\w+)='(.*)'$", server.run(
-        "apt-config", "shell", "ALL", "APT::Periodic::Enable", "LISTS", "APT::Periodic::Update-Package-Lists", "SETUP", "APT::Periodic::Unattended-Upgrade"), re.M))
-    timers = ("apt-daily.timer", "apt-daily-upgrade.timer")
+    told, timers = periodic(server), ("apt-daily.timer", "apt-daily-upgrade.timer")
     states = show_units(server, "", *timers)
     return (told.get("ALL", "1") != "0" and all(told.get(name, "0") != "0" for name in ("LISTS", "SETUP")) and "unattended-upgrade" in server.names("/usr/bin")
             and all(states.get(name, {}).get("ActiveState") == "active" for name in timers))

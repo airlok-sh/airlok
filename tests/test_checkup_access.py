@@ -658,9 +658,9 @@ INST = ("Inst openssl [3.0.1] (3.0.2 Ubuntu:24.04/noble-updates, Ubuntu:24.04/no
 
 
 class UpdatesTest(FindingsTest):
-    def updates(self, automatic=True, plan="", days=1, reboot=None, **changes):
+    def updates(self, automatic=True, plan="", days=1, reboot=None, settings=None, **changes):
         timers = "\n".join("Id=%s\nLoadState=loaded\nActiveState=active\n" % name for name in ("apt-daily.timer", "apt-daily-upgrade.timer"))
-        programs = {"apt-config": "LISTS='1'\nSETUP='%d'\n" % automatic, "systemctl": timers, "apt-get": plan, "apt-cache": ""}
+        programs = {"apt-config": settings or "LISTS='1'\nSETUP='%d'\n" % automatic, "systemctl": timers, "apt-get": plan, "apt-cache": ""}
         stats = {"/var/lib/apt/periodic/update-success-stamp": Info(days=days)}
         if reboot is not None:
             stats["/run/reboot-required"] = Info(days=reboot)
@@ -677,6 +677,12 @@ class UpdatesTest(FindingsTest):
         self.assertEqual(self.last["findings"][0]["evidence"][0]["detail"], "ждут: 1")
         self.assertEqual(self.updates(automatic=False, plan=INST.replace("-security", "-updates"))["updates.manual"][0], "low")
         self.assertEqual(self.updates(automatic=False, **{"/var/lib/apt/lists/x_InRelease": None})["updates.manual"][0], "high")
+        self.assertNotIn("Periodic::Enable", self.last["findings"][0]["fix"])
+
+    def test_switched_off_at_once(self):
+        """Одна строка в настройках выключает автообновления, даже если всё остальное включено."""
+        self.assertEqual(self.updates(settings="ALL='0'\nLISTS='1'\nSETUP='1'\n"), {"updates.manual": ("low", ["обновления безопасности"])})
+        self.assertIn("`grep -r Periodic::Enable /etc/apt`", self.last["findings"][0]["fix"])
 
     def test_old_apt(self):
         """apt из Ubuntu 22.04 без временных файлов не работает, а писать на диск осмотр не даёт."""

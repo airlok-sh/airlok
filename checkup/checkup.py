@@ -19,10 +19,14 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 import argparse
+import base64
+import calendar
 import collections
 import contextlib
+import fnmatch
 import hashlib
 import io
+import ipaddress
 import json
 import re
 import resource
@@ -609,8 +613,11 @@ class Server:
         except OSError as e:
             raise Skip("error", f"{path}: {e.strerror}") from e
 
-    def read(self, path, limit=MAX_READ):
-        """Текст обычного файла. Канал или устройство не открываем: чтение зависло бы, а само открытие бывает действием."""
+    def read(self, path, limit=MAX_READ, part=False):
+        """Текст обычного файла. Канал или устройство не открываем: чтение зависло бы, а само открытие бывает действием.
+
+        Файл длиннее limit — ошибка, а с part хватит и его начала.
+        """
         self.left()
 
         def load():
@@ -624,7 +631,7 @@ class Server:
                 if os.lstat(path).st_uid not in (0, info.st_uid) and not info.st_mode & 0o004:
                     raise Skip("error", f"{path} — ссылка на чужой закрытый файл")
                 with open(f"/proc/self/fd/{handle}", "rb") as f:
-                    return f.read(limit + 1)
+                    return f.read(limit if part else limit + 1)
             finally:
                 os.close(handle)
 
@@ -637,6 +644,39 @@ class Server:
         """Что лежит в папке, по алфавиту."""
         self.left()
         return sorted(self.access(path, lambda: os.listdir(path)))
+
+    def real(self, path):
+        """Настоящий путь: все ссылки раскрыты, в том числе /proc/PID/cwd. Чужие диски не трогаем: на отвалившемся сетевом зависло бы всё."""
+        foreign = {m.point for m in self.mounts() if m.point != "/" and m.fstype not in LOCAL_DISKS and m.fstype not in PSEUDO_DISKS}
+        rest, done, links = path.split("/")[::-1], "", 0
+        while rest:
+            self.left()
+            name = rest.pop()
+            if name in ("", "."):
+                continue
+            if name == "..":
+                done = os.path.dirname(done).rstrip("/")
+                continue
+            here = f"{done}/{name}"
+            if here in foreign:
+                raise Skip("error", f"{here} — сетевой или незнакомый диск")
+            if stat.S_ISLNK(self.access(here, lambda here=here: os.lstat(here)).st_mode):
+                links += 1
+                if links > 40:
+                    raise Skip("error", f"{path}: ссылки по кругу")
+                target = self.access(here, lambda here=here: os.readlink(here))
+                rest += target.split("/")[::-1]
+                done = "" if target.startswith("/") else done
+            else:
+                done = here
+        return done or "/"
+
+    def usage(self, point):
+        """Место на диске. Спрашивать только про обычные диски: на отвалившемся сетевом ответа не будет."""
+        self.left()
+        disk = self.access(point, lambda: os.statvfs(point))
+        return Space((disk.f_blocks - disk.f_bfree) * disk.f_frsize, disk.f_bavail * disk.f_frsize, disk.f_files, disk.f_favail,
+                     bool(disk.f_flag & os.ST_RDONLY))
 
     def mounts(self):
         return self.once("mounts", lambda: parse_mounts(self.read("/proc/self/mountinfo")))
@@ -988,6 +1028,1382 @@ def readable_env(server, found):
             "Назначить владельцем пользователя, от которого работает приложение: `chown ПОЛЬЗОВАТЕЛЬ ФАЙЛ`. Потом закрыть файл от "
             "остальных: `chmod 600 ФАЙЛ`. Проверить, что приложение запускается.",
             [Evidence("file", path, detail=f"права {mode:o}") for _, path, mode in sorted(opened)])
+
+
+# Пороги диска и памяти — те же, что у уведомлений дашборда: осмотр и дашборд не должны спорить об одном сервере.
+GB = 1024 ** 3
+DAY = 86400
+DISK_HIGH, DISK_CRIT, INODES_HIGH, INODES_CRIT = 85, 95, 90, 98
+DISK_HIGH_FREE, DISK_CRIT_FREE = 10 * GB, GB
+MEMORY_HIGH = 92
+SWAP_BELOW_MB = 4096
+
+
+class Space(NamedTuple):
+    """Место на диске. used и free в сумме меньше размера: часть диска отложена для root."""
+    used: int
+    free: int
+    inodes: int
+    inodes_free: int
+    read_only: bool
+
+
+def percent(used, free):
+    """Как в df: без места, отложенного для root, и с округлением вверх."""
+    return -(-100 * used // (used + free)) if used + free else 0
+
+
+def disk_level(space, is_system):
+    """Уровень тревоги по месту. На небольшом отдельном диске меньше гигабайта свободно и тогда, когда он почти пуст."""
+    busy = percent(space.used, space.free)
+    if busy >= DISK_CRIT or space.free < DISK_CRIT_FREE and (is_system or busy >= DISK_HIGH):
+        return "crit"
+    return "high" if busy >= DISK_HIGH and space.free < DISK_HIGH_FREE else ""
+
+
+def inodes_level(space):
+    busy = percent(space.inodes - space.inodes_free, space.inodes_free)
+    return "crit" if busy >= INODES_CRIT else "high" if busy >= INODES_HIGH else ""
+
+
+def amount(size):
+    return volume(int(size // 2**20))
+
+
+def disks(server):
+    """Обычные диски сервера, каждый один раз: через mount --bind и подтомами btrfs один диск виден в нескольких местах."""
+    seen = set()
+    for mount in sorted(server.mounts(), key=lambda m: (len(m.point), m.point)):
+        if mount.point != "/" and (mount.fstype not in LOCAL_DISKS or mount.fstype in ("tmpfs", "ramfs")) or mount.device in seen:
+            continue
+        seen.add(mount.device)
+        yield mount.point
+
+
+@check("disk", "Место на диске")
+def disk_space(server):
+    risk = "Когда место кончится, база перестанет записывать данные, а сайт, обновления и вход на сервер могут сломаться."
+    fix = ("Посмотреть, что занимает место: `du -xh ДИСК --max-depth=2 | sort -h | tail -20`. Чаще всего это журналы (`journalctl "
+           "--vacuum-size=200M`), сборки Docker (`docker builder prune`) и старые копии. Папки баз и томов Docker не удалять: в них данные.")
+    tight, pools = [], set()
+    for point in disks(server):
+        try:
+            space = server.usage(point)
+        except Skip as why:
+            yield why
+            continue
+        # У разделов ZFS место общее, а номера дисков разные.
+        if space.read_only or (space.free, space.inodes_free) in pools:
+            continue
+        pools.add((space.free, space.inodes_free))
+        busy, level = percent(space.used, space.free), disk_level(space, point == "/")
+        place = Evidence("disk", point, detail=f"занято {busy}%, свободно {amount(space.free)}")
+        if point == "/boot":
+            if busy >= DISK_CRIT:
+                yield Finding(
+                    "disk.boot_full", "high", "Кончилось место в разделе /boot",
+                    "Новое ядро не поместится, и установка обновлений остановится на ошибке.",
+                    "Удалить старые ядра: `apt autoremove --purge`, в AlmaLinux — `dnf remove --oldinstallonly`. Ядро, которое работает сейчас, останется.", [place])
+        elif level == "crit":
+            yield Finding("disk.full", "crit", "Диск почти заполнен", risk, fix, [place])
+        elif level:
+            tight.append(place)
+        if level != "crit" and point != "/boot" and inodes_level(space):
+            busy = percent(space.inodes - space.inodes_free, space.inodes_free)
+            yield Finding(
+                "disk.inodes", inodes_level(space), "На диске почти кончились файлы: их число тоже ограничено",
+                "Новый файл не создать, даже если место есть: программы напишут «No space left on device», база и сайт остановятся.",
+                "Найти папку, где файлов больше всего: `du --inodes -x ДИСК | sort -n | tail -20`. Обычно это сессии, кэш или очередь почты.",
+                [Evidence("disk", point, detail=f"занято {busy}%")])
+    if tight:
+        yield Finding("disk.filling", "high", "На диске осталось мало места", risk, fix, tight)
+
+
+def in_container(server):
+    """Сам сервер — контейнер (LXC, OpenVZ): swap и журнал ядра у него не свои."""
+    for path in ("/run/systemd/container", "/proc/user_beancounters"):
+        with contextlib.suppress(Skip):
+            server.read(path)
+            return True
+    return False
+
+
+@check("memory", "Память")
+def memory(server):
+    fields = {name: int(kb) for name, kb in re.findall(r"^(\w+):\s+(\d+) kB", server.read("/proc/meminfo"), re.M)}
+    total, free = fields.get("MemTotal", 0), fields.get("MemAvailable")
+    if not total or free is None:
+        raise Skip("error", "/proc/meminfo")
+    with contextlib.suppress(Skip):
+        # Кэш ZFS занимает память, но отдаёт её, когда она нужна программам.
+        cache = re.search(r"^size\s+\d+\s+(\d+)", server.read("/proc/spl/kstat/zfs/arcstats"), re.M)
+        free += int(cache.group(1)) // 1024 if cache else 0
+    busy = 100 * (total - min(free, total)) // total
+    if busy >= MEMORY_HIGH:
+        yield Finding(
+            "memory.full", "high", "Память почти занята",
+            "Когда она кончится, система начнёт убивать программы: чаще всего базу или сам сайт. Мы видели только один момент: если "
+            "сейчас шла сборка, всё могло быть в порядке.",
+            "Посмотреть, кто занимает больше всех: `ps aux --sort=-%mem | head`. Если так всегда, убрать лишнее или взять тариф с большей памятью.",
+            [Evidence("memory", "память", detail=f"занято {busy}% из {volume(total // 1024)}")], "likely")
+    if fields.get("SwapTotal") == 0 and total // 1024 < SWAP_BELOW_MB and not in_container(server):
+        yield Finding(
+            "memory.no_swap", "low", "Нет файла подкачки (swap)",
+            "Памяти на сервере немного. При сборке или наплыве посетителей она кончится, и система убьёт одну из программ.",
+            "Нужно хотя бы 5 ГБ свободного места, иначе сначала освободить диск. Создать файл на 2 ГБ: `fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile`. Чтобы он остался "
+            "после перезагрузки, добавить в /etc/fstab строку `/swapfile none swap sw 0 0`.",
+            [Evidence("memory", "swap", detail=f"память {volume(total // 1024)}")])
+
+
+class Process(NamedTuple):
+    pid: str
+    # Аргументы бывают с паролями: по ним узнаём программу, а в отчёт не берём.
+    args: tuple
+
+    @property
+    def program(self):
+        return os.path.basename(self.args[0])
+
+
+def processes(server):
+    def load():
+        pids = [name for name in server.names("/proc") if name.isdigit()]
+        if "1" not in pids:
+            raise Skip("error" if server.is_root else "no_root", "список процессов")
+        found = []
+        for pid in pids:
+            with contextlib.suppress(Skip):
+                args = server.read(f"/proc/{pid}/cmdline").rstrip("\0").split("\0")
+                if args[0]:
+                    found.append(Process(pid, tuple(args)))
+            server.left()
+        return found
+    return server.once("processes", load)
+
+
+CONTAINER_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+
+
+def container_id(server, pid):
+    """Номер контейнера, в котором работает процесс, или пустая строка."""
+    with contextlib.suppress(Skip):
+        found = CONTAINER_ID.search(server.read(f"/proc/{pid}/cgroup"))
+        return found.group() if found else ""
+    return ""
+
+
+def docker_containers(server):
+    """Ответ docker inspect о работающих и остановленных контейнерах. Внутри есть и переменные с паролями: целиком в отчёт не отдавать."""
+    def load():
+        ids = server.run("docker", "ps", "-aq", "--no-trunc").split()
+        # Код 1 — пока спрашивали, один из контейнеров удалили. Об остальных ответ есть.
+        return json.loads(server.run("docker", "inspect", "--type", "container", "--", *ids, ok=(0, 1)) or "[]") if ids else []
+    try:
+        return server.once("docker inspect", load)
+    except ValueError as e:
+        raise Skip("error", "непонятный ответ docker inspect") from e
+
+
+def container_name(server, number):
+    """Чьё это — для подписи к находке. Без Docker хватит и начала номера."""
+    with contextlib.suppress(Skip):
+        for c in docker_containers(server):
+            if c.get("Id") == number:
+                return "docker:" + c.get("Name", "").lstrip("/")
+    return "docker:" + number[:12] if number else ""
+
+
+KILLED = re.compile(r"^(\d+)(?:\.\d+)? .*?kernel: .*?(memory cgroup )?out of memory: kill(?:ed)? process (\d+) \((.*?)\)(?:,| total-vm| score|$)", re.I)
+KILLED_WHERE = re.compile(r"oom-kill:.*?task_memcg=([^,]*),task=.*,pid=(\d+)")
+NO_JOURNAL = re.compile(r"insufficient permissions|not seeing messages", re.I)
+
+
+@check("oom", "Программы, убитые из-за нехватки памяти")
+def killed_for_memory(server):
+    if in_container(server):
+        raise Skip("absent", "журнал ядра: сервер — контейнер")
+    # Не -k: он показывает только время после последней перезагрузки. Код 1 — ничего не нашли.
+    log = server.run("journalctl", "_TRANSPORT=kernel", "--since=-7d", "--no-pager", "--output=short-unix",
+                     "--grep=out of memory|oom-kill:", ok=(0, 1), warnings=True)
+    if NO_JOURNAL.search(log):
+        raise Skip("error" if server.is_root else "no_root", "журнал ядра")
+    if re.search("pattern matching|unrecognized option", log):
+        raise Skip("error", "journalctl не умеет искать")
+    if "No journal files" in log:
+        raise Skip("absent", "журнал ядра")
+    groups, cases = {}, collections.defaultdict(list)
+    for line in log.splitlines():
+        where, killed = KILLED_WHERE.search(line), KILLED.match(line)
+        if where:
+            groups[where.group(2)] = where.group(1)
+        if killed:
+            when, limited, pid, name = killed.groups()
+            group = groups.get(pid, "")
+            number = CONTAINER_ID.search(group)
+            owner = container_name(server, number.group()) if number else next((p for p in reversed(group.split("/")) if p.endswith(".service")), "")
+            cases[name, owner, bool(limited)].append(int(when))
+    if cases:
+        latest = max(map(max, cases.values()))
+        yield Finding(
+            "memory.killed", "high" if latest > time.time() - DAY else "low", "Система убивала программы: им не хватило памяти",
+            "Сайт, бот или база падают посреди работы, а посетители видят ошибки. Запись, которая шла в этот момент, могла пропасть.",
+            "Если убивают одну и ту же программу, искать, на что она тратит память. Где сказано «упёрлась в свой предел», поднять предел контейнера "
+            "или службы (`mem_limit`, `MemoryMax`). В остальных случаях добавить swap или взять тариф с большей памятью.",
+            [Evidence("process", name, owner, f"случаев: {len(times)}, последний {day(max(times))}" + (", упёрлась в свой предел" if limited else ""))
+             for (name, owner, limited), times in sorted(cases.items(), key=lambda item: -max(item[1]))])
+
+
+def day(seconds):
+    return time.strftime("%d.%m.%Y", time.gmtime(seconds))
+
+
+def is_local(server, path):
+    """Лежит ли путь на обычном диске. На отвалившемся сетевом чтение зависло бы."""
+    points = [m for m in server.mounts() if path == m.point or path.startswith(m.point.rstrip("/") + "/")]
+    disk = max(points, key=lambda m: len(m.point), default=None)
+    return disk is None or disk.point == "/" or disk.fstype in LOCAL_DISKS
+
+
+def read_local(server, path):
+    path = server.real(path)
+    if not is_local(server, path):
+        raise Skip("error", f"{path} на сетевом или незнакомом диске")
+    return server.read(path)
+
+
+# Копия по расписанию.
+
+class Planned(NamedTuple):
+    source: str
+    # Команда вместе с текстом скриптов, которые она запускает. В отчёт не идёт: там бывают пароли.
+    text: str
+
+
+COMMENT = re.compile(r"(?:^|(?<=\s))#.*", re.M)
+SCRIPT = re.compile(r"\.(?:sh|bash|py|js|mjs|cjs|ts|rb|php|pl)$")
+# Программы из пакетов узнаём по имени, внутрь не смотрим.
+PACKAGED = re.compile(r"/(?:usr/(?!local/)|s?bin/|lib\w*/|dev/|proc/|sys/|snap/)")
+CRON_TABLES = ("/etc/cron.d", "/var/spool/cron/crontabs", "/var/spool/cron")
+# Папки рядом с расписаниями: atjobs и atspool заводит пакет at.
+NOT_CRON = {"crontabs", "atjobs", "atspool", "tabs", "lastrun"}
+CRON_SCRIPTS = ("/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly")
+
+
+def with_scripts(server, command, home, seen, depth=2):
+    """Команда и всё, что в скриптах, которые она запускает. Комментарии не в счёт: слово backup в них ничего не копирует."""
+    text = COMMENT.sub("", command)
+    words = re.findall(r"[^\s'\"`;|&()<>=]+", re.sub(r"~(?=/)|\$HOME\b|\$\{HOME\}", lambda m: home, text))
+    folders = [b for a, b in zip(words, words[1:]) if a == "cd" and b.startswith("/")] or [home]
+    for word in words:
+        paths = [word] if word.startswith("/") else [os.path.join(f, word) for f in folders] if SCRIPT.search(word) else []
+        for path in map(os.path.normpath, paths):
+            if depth and path not in seen and not PACKAGED.match(path) and (SCRIPT.search(path) or "." not in os.path.basename(path)):
+                seen.add(path)
+                with contextlib.suppress(Skip):
+                    text += "\n" + with_scripts(server, read_local(server, path), os.path.dirname(path), seen, depth - 1)
+    server.left()
+    return text
+
+
+class Schedule(NamedTuple):
+    jobs: List[Planned]
+    # Чего не увидели. Если список не пуст, «задания нет» утверждать нельзя.
+    missed: List[Skip]
+    systemd: bool
+
+
+def schedule(server):
+    """Всё, что сервер запускает по расписанию: cron и таймеры systemd."""
+    def load():
+        jobs, missed, systemd = [], [], False
+
+        def attempt_to(work, *args):
+            try:
+                return work(*args)
+            except Skip as why:
+                if why.reason != "absent":
+                    missed.append(why)
+                return None
+
+        homes = dict(re.findall(r"^([^:\n]+):(?:[^:\n]*:){4}([^:\n]*):", attempt_to(server.read, "/etc/passwd") or "", re.M))
+        tables = [("/etc/crontab", "/root")]
+        for folder in CRON_TABLES:
+            tables += [(f"{folder}/{name}", homes.get(name, "/root")) for name in attempt_to(server.names, folder) or () if name not in NOT_CRON]
+        for path, home in tables:
+            for line in COMMENT.sub("", attempt_to(server.read, path) or "").splitlines():
+                if line.strip():
+                    jobs.append(Planned(path, with_scripts(server, line, home, set())))
+        for folder in CRON_SCRIPTS:
+            for name in attempt_to(server.names, folder) or ():
+                text = attempt_to(server.read, f"{folder}/{name}")
+                if text and name not in ("dpkg", ".placeholder"):
+                    jobs.append(Planned(f"{folder}/{name}", with_scripts(server, text, "/root", set())))
+        timers = attempt_to(server.run, "systemctl", "list-timers", "--plain", "--no-legend", "--no-pager", "--full")
+        if timers is not None:
+            systemd = True
+            rows = [line.split()[-2:] for line in timers.splitlines() if len(line.split()) > 1]
+            units = [unit for timer, unit in rows if timer.endswith(".timer") and timer != "dpkg-db-backup.timer"]
+            shown = attempt_to(server.run, "systemctl", "show", "--property=Id,ExecStart", "--", *units) if units else ""
+            commands = {name: "\n".join(re.findall(r"argv\[\]=(.*?) ; ignore_errors=", unit))
+                        for unit in (shown or "").split("\n\n") for name in re.findall(r"^Id=(.*)", unit, re.M)}
+            jobs += [Planned(unit, with_scripts(server, commands.get(unit, ""), "/root", set())) for unit in units]
+        return Schedule(jobs, missed, systemd)
+    return server.once("schedule", load)
+
+
+COPY_TOOLS = {
+    "postgres": re.compile(r"\b(?:pg_dump(?:all)?|pg_basebackup|pgbackrest|barman|wal-g|databasus|postgresus|(?:postgres\w*|pg)-?backup\w*)\b", re.I),
+    "mysql": re.compile(r"\b(?:mysqldump|mysqlpump|mariadb-dump|mariabackup|mariadb-backup|xtrabackup|mydumper|automysqlbackup|mysql-?backup\w*)\b", re.I),
+    "mongo": re.compile(r"\b(?:mongodump|mongo\w*-?backup\w*)\b", re.I),
+    "sqlite": re.compile(r"\blitestream\b|\bsqlite3\b[^\n]{0,300}(?:\.backup|\.dump|\.clone|vacuum\s+into)", re.I),
+}
+# Что-то копируют, но базу ли — по одной команде не понять.
+MAYBE_COPY = re.compile(r"backup|бэкап|бекап|\b(?:restic|borg(?:matic)?|kopia|duplicity|duplicati|rclone|rsync|rsnapshot|scp|tar|zip|cp|s3cmd)\b|\baws s3\b|"
+                        r"\bmc (?:cp|mirror)\b|\b(?:coolify|dokploy|caprover|easypanel)\b", re.I)
+FAR_COPY = re.compile(r"\b(?:restic|borg(?:matic)?|kopia|duplicity|duplicati|rclone|scp|s3cmd|litestream|pgbackrest|wal-g|barman|curl|lftp)\b|\baws s3\b|"
+                      r"\bmc (?:cp|mirror)\b|s3://|\brsync\b[^\n]{0,300}?\s[\w.@-]{1,100}:|\bssh\b", re.I)
+DATABASES = {"postgres": "PostgreSQL", "postmaster": "PostgreSQL", "mysqld": "MySQL", "mariadbd": "MariaDB", "mongod": "MongoDB"}
+KINDS = {"PostgreSQL": "postgres", "MySQL": "mysql", "MariaDB": "mysql", "MongoDB": "mongo"}
+MYSQL_OWN = {"mysql", "sys", "performance_schema", "information_schema"}
+# Номера таблиц, которые создал не сам PostgreSQL.
+POSTGRES_USER_TABLES = 16384
+
+SQLITE = re.compile(r"\.(?:db3?|sqlite3?|s3db)$", re.I)
+SQLITE_LOG = re.compile(r"-(?:wal|journal)$")
+DUMP = re.compile(r"\.(?:sql|dump|pgdump|bson|archive|db3?|sqlite3?|s3db|rdb)(?:[._-](?:gz|zst|xz|bz2|zip|gpg|age|enc|bak|old|backup|[\d_-]+))*$", re.I)
+COPY_WORD = re.compile(r"(?:^|[^a-z])(?:backups?|bak|dumps?|snapshots?|copy|copies|old|бэкапы?|копи[яи])(?:[^a-z]|$)|20\d\d[-_.]?[01]\d[-_.]?[0-3]\d", re.I)
+# Чужие примеры и тестовые базы.
+NOT_DATA = re.compile(r"/(?:tests?|testdata|__tests__|spec|fixtures|examples?|samples?|templates?|migrations?)/|/src/crypto/|/pkg/mod/|/usr/local/(?:go|lib|share|src)/", re.I)
+# Профиль браузера, которым управляет бот.
+BROWSER_DATA = re.compile(r"/(?:Default|Crashpad)/|/(?:first_party_sets|heavy_ad_intervention_opt_out)\.db$")
+# Базы самой системы: копировать их незачем.
+SYSTEM_DATA = re.compile(r"/(?:usr|etc/(?!x-ui/)|var/(?!www/|lib/|opt/))|/var/lib/(?:command-not-found|fail2ban|PackageKit|fwupd|colord|"
+                         r"NetworkManager|snapd|netdata|man-db|m?locate|plocate|rpm|dnf|yum|sss|ubuntu-\w+|airlok|prometheus|crowdsec)/")
+# Здесь лежит то, что человек поставил сам, а в /var/lib — то, что поставили пакеты.
+OWN_DATA = re.compile(r"/(?!var/|etc/)|/var/www/|/var/lib/docker/volumes/|/var/opt/")
+HIDDEN = re.compile(r"/\.(?!n8n/|data/)[^/]+/")
+COPY_DAYS = 8
+SQLITE_LIVE_DAYS = 30
+
+
+def is_data_file(path, name, is_dir):
+    return not is_dir and bool(DUMP.search(SQLITE_LOG.sub("", name)))
+
+
+def is_copy(path):
+    """Похож ли файл на копию базы. Просто .sql — не копия: так хранят и схему, и миграции."""
+    name = os.path.basename(path)
+    return bool(DUMP.search(name)) and bool(COPY_WORD.search("/".join(path.split("/")[-4:]))
+                                            or re.search(r"\.(?:pgdump|dump|sql\.\w+)$", name, re.I))
+
+
+class Database(NamedTuple):
+    kind: str
+    evidence: Evidence
+    # Имена, по которым базу узнают в команде копирования.
+    names: tuple = ()
+    # Уверены ли, что внутри данные человека.
+    sure: bool = True
+
+
+def holds_data(server, process, kind):
+    """Есть ли в базе таблицы человека: в свежей и пустой терять нечего. None — не узнали.
+
+    Обе базы делают папку с данными своей рабочей, поэтому путь к ней не ищем, а в контейнер заглядываем через /proc.
+    """
+    top = f"/proc/{process.pid}/cwd"
+    if kind == "postgres":
+        folders = [f"{top}/base/{name}" for name in server.names(f"{top}/base") if name.isdigit()]
+        return any(name.isdigit() and int(name) >= POSTGRES_USER_TABLES for folder in folders for name in server.names(folder))
+    if kind == "mysql":
+        folders = [name for name in server.names(top) if name not in MYSQL_OWN and "." not in name and not name.startswith("#")]
+        for folder in folders:
+            with contextlib.suppress(Skip):
+                if any(re.search(r"\.(?:ibd|frm|MYD)$", name) for name in server.names(f"{top}/{folder}")):
+                    return True
+        return False
+    return None
+
+
+def running_databases(server):
+    """Базы, которые сейчас работают: и на самом сервере, и в контейнерах."""
+    for process in processes(server):
+        title = DATABASES.get(process.program)
+        if not title:
+            continue
+        number = container_id(server, process.pid)
+        try:
+            if not number:
+                # Папка базы на отвалившемся сетевом диске подвесила бы чтение.
+                server.real(f"/proc/{process.pid}/cwd")
+            full = holds_data(server, process, KINDS[title])
+        except Skip:
+            full = None
+        if full is not False:
+            owner = container_name(server, number)
+            yield Database(KINDS[title], Evidence("database", title, owner), tuple(filter(None, [owner.partition(":")[2]])), full is True)
+
+
+def sqlite_files(server, found):
+    """Файлы SQLite, с которыми сейчас работают, и время последней записи в них."""
+    logs = {SQLITE_LOG.sub("", f.path): f.mtime for f in found.files if SQLITE_LOG.search(f.path)}
+    turns = collections.Counter()
+    picked = []
+    for f in found.files:
+        if (not SQLITE.search(f.path) or not stat.S_ISREG(f.mode) or f.size < 8192 and f.path not in logs or is_copy(f.path)
+                or NOT_DATA.search(f.path) or SYSTEM_DATA.match(f.path) or HIDDEN.search(f.path) or BROWSER_DATA.search(f.path)):
+            continue
+        with contextlib.suppress(Skip):
+            if server.read(f.path, 16, part=True) == "SQLite format 3\0":
+                last = max(f.mtime, logs.get(f.path, 0))
+                turns[os.path.dirname(f.path)] += 1
+                picked.append((turns[os.path.dirname(f.path)], f.path, last))
+    for _, path, last in sorted(picked):
+        sure = bool(OWN_DATA.match(path)) and last > time.time() - SQLITE_LIVE_DAYS * DAY
+        yield Database("sqlite", Evidence("file", path, detail=f"SQLite, запись {day(last)}"), (path,), sure)
+
+
+def mentions(job, names):
+    return any(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", job.text) for name in names)
+
+
+def copied(database, jobs, rivals):
+    """Копируют ли эту базу по расписанию: True, False или None, если по командам не понять."""
+    tool = COPY_TOOLS[database.kind]
+    # Наша команда копирует только своё приложение, хотя внутри у неё тоже pg_dump.
+    airlok = [job for job in jobs if "airlok-backup" in job.text]
+    jobs = [job for job in jobs if job not in airlok]
+    if database.kind == "sqlite":
+        path, name = database.names[0], os.path.basename(database.names[0])
+        parents = [p for p in (path.rsplit("/", n)[0] for n in range(1, path.count("/"))) if p.count("/") > 1]
+        for job in jobs:
+            words = {w.rstrip("/") for w in re.findall(r"[^\s'\"`;|&()<>=:]+", job.text)}
+            named = path in job.text or any(os.path.basename(w) == name for w in words) or any(p in words for p in parents)
+            if named and (tool.search(job.text) or MAYBE_COPY.search(job.text)):
+                return True
+    else:
+        fits = [job for job in jobs if tool.search(job.text)]
+        others = [name for r in rivals if r is not database for name in r.names]
+        mentioned = any(mentions(job, database.names) for job in fits)
+        if mentioned or any(not mentions(job, others) for job in fits):
+            # Одна общая команда не доказывает, что скопированы все базы: их может быть несколько.
+            return True if mentioned or len(rivals) == 1 else None
+    for job in airlok:
+        app = re.search(r"airlok-backup\s+([\w-]+)", job.text)
+        if app and any(app.group(1) in name.split("/") or name.startswith(app.group(1) + "-") for name in database.names):
+            return True
+    return None if any(MAYBE_COPY.search(job.text) for job in jobs) else False
+
+
+def same_file(database, path):
+    """Копия ли это именно этого файла SQLite: bot.db → bot-2026-12-20.db."""
+    stem = os.path.basename(database.names[0]).rsplit(".", 1)[0]
+    return os.path.basename(path).startswith(stem)
+
+
+@check("backups", "Копии баз данных", wants=is_data_file)
+def backups(server, found):
+    if not server.is_root:
+        raise Skip("no_root", "базы и расписание копий")
+    plan = schedule(server)
+    jobs, missed = list(plan.jobs), list(plan.missed)
+    try:
+        jobs += [Planned("docker", c.get("Name", "") + " " + c.get("Config", {}).get("Image", "")) for c in docker_containers(server)
+                 if c.get("State", {}).get("Running")]
+    except Skip as why:
+        if why.reason != "absent":
+            missed.append(why)
+    yield from missed
+    jobs += [Planned("process", p.program) for p in processes(server) if p.program == "litestream"]
+    databases = [*running_databases(server), *sqlite_files(server, found)]
+    now, dumps = time.time(), {f.path: f.mtime for f in found.files if f.size > 100 and stat.S_ISREG(f.mode) and is_copy(f.path)}
+    bare, unclear, safe, late = [], [], [], []
+    for database in databases:
+        rivals = [d for d in databases if d.kind == database.kind]
+        copies = [when for path, when in dumps.items() if (same_file(database, path) if database.kind == "sqlite" else not SQLITE.search(path))]
+        age = int((now - max(copies)) // DAY) if copies else None
+        note = "" if age is None else f"последняя копия {day(max(copies))}"
+        evidence = database.evidence._replace(detail=", ".join(filter(None, (database.evidence.detail, note))))
+        state = copied(database, jobs, rivals)
+        if state:
+            (late if age is not None and age > COPY_DAYS else safe).append(evidence)
+        elif state is None or not database.sure or missed or age is not None and age <= COPY_DAYS:
+            unclear.append(evidence)
+        else:
+            bare.append(evidence)
+    if bare:
+        yield Finding(
+            "backup.none", "high", "Не нашли копий базы",
+            "Одна ошибка — ваша, ИИ-помощника или диска, — и данные пользователей не вернуть.",
+            "Делать копию каждый день и хранить её не на этом сервере. PostgreSQL: `pg_dump`, MySQL: `mysqldump`, SQLite: `sqlite3 ФАЙЛ \".backup "
+            "КОПИЯ\"`, простое копирование файла может дать испорченную копию. Если копии делает хостер или сама программа, проверьте, что последняя свежая.",
+            bare, "likely")
+    if late:
+        yield Question("backup.late", f"Копии настроены, но файлов новее {COPY_DAYS} дней мы не нашли. Они уходят в другое место или перестали делаться?", late)
+    if unclear:
+        yield Question("backup.unclear", "По расписанию не понять, копируются ли эти данные. Есть ли у них свежая копия и пробовали ли вы из неё восстановиться?", unclear)
+    if safe and not any(FAR_COPY.search(job.text) for job in jobs):
+        yield Question("backup.same_server", "Копии делаются. Хранятся ли они где-то ещё, кроме этого сервера? Если пропадёт сервер, пропадут и они.", safe)
+
+
+# Настройки nginx.
+
+class Directive(NamedTuple):
+    name: str
+    args: tuple = ()
+    block: Optional[list] = None
+
+
+NGINX_WORD = re.compile(r"\s+|#[^\n]*|([{};])|\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'|((?:\$\{[^}]{0,200}\}|\\.|[^\s;{}\\])+)", re.S)
+LUA_PART = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|--[^\n]*|[{}]", re.S)
+
+
+def parse_nginx(text):
+    """Дерево настроек nginx. include остаётся как есть: его раскрывает nginx_config."""
+    top, words, at = [], [], 0
+    stack = [top]
+    while at < len(text):
+        match = NGINX_WORD.match(text, at)
+        if not match:
+            at += 1
+            continue
+        at, mark = match.end(), match.group(1)
+        if mark is None:
+            words += [re.sub(r"\\([\"'\\])", r"\1", word) for word in match.group(2, 3, 4) if word is not None]
+            continue
+        if mark == "}":
+            if len(stack) > 1:
+                stack.pop()
+        elif words:
+            directive = Directive(words[0], tuple(words[1:]), [] if mark == "{" else None)
+            stack[-1].append(directive)
+            if mark == "{" and words[0].endswith("_by_lua_block"):
+                # Внутри программа на Lua, а не настройки.
+                depth = 1
+                for part in LUA_PART.finditer(text, at):
+                    at = part.end()
+                    depth += {"{": 1, "}": -1}.get(part.group(), 0)
+                    if not depth:
+                        break
+            elif mark == "{":
+                stack.append(directive.block)
+        words = []
+    return top
+
+
+MAX_INCLUDES = 1000
+
+
+class Nginx(NamedTuple):
+    folder: str
+    tree: list
+    # Файлы, которые не прочитали: без них о сайтах знаем не всё.
+    missed: List[Skip]
+
+
+def expand_path(server, pattern):
+    """Файлы по маске из include. Как и nginx, имена с точки звёздочкой не берём."""
+    paths = [""]
+    for part in pattern.strip("/").split("/"):
+        if not re.search(r"[*?\[]", part):
+            paths = [f"{path}/{part}" for path in paths]
+            continue
+        matched = []
+        for path in paths:
+            try:
+                names = server.names(path or "/") if is_local(server, path or "/") else []
+            except Skip as why:
+                if why.reason == "no_root":
+                    raise
+                continue
+            matched += [f"{path}/{name}" for name in names if fnmatch.fnmatchcase(name, part) and (part[0] == "." or name[0] != ".")]
+        paths = matched
+    return paths
+
+
+def nginx_config(server, path="/etc/nginx/nginx.conf"):
+    """Настройки nginx со всеми include. Сам nginx не спрашиваем: nginx -T создаёт на диске папки и файлы."""
+    def load():
+        missed, folder, left = [], os.path.dirname(path), [MAX_INCLUDES]
+
+        def expand(directives, parents):
+            result = []
+            for d in directives:
+                if d.name != "include" or not d.args:
+                    result.append(d if d.block is None else d._replace(block=expand(d.block, parents)))
+                    continue
+                try:
+                    files = expand_path(server, os.path.join(folder, d.args[0]))
+                except Skip as why:
+                    missed.append(why)
+                    continue
+                for file in files:
+                    left[0] -= 1
+                    if left[0] < 0:
+                        raise Skip("error", "в настройках nginx слишком много include")
+                    try:
+                        if file not in parents:
+                            result += expand(parse_nginx(read_local(server, file)), (*parents, file))
+                    except Skip as why:
+                        if left[0] < 0:
+                            raise
+                        if why.reason != "absent":
+                            missed.append(why)
+            return result
+        return Nginx(folder, expand(parse_nginx(read_local(server, path)), (path,)), missed)
+    return server.once(("nginx", path), load)
+
+
+class Listen(NamedTuple):
+    port: str
+    tls: bool
+    # Виден ли снаружи, если не мешает файрвол.
+    public: bool
+
+
+class Site(NamedTuple):
+    """Один блок server."""
+    names: tuple
+    listens: tuple
+    # Настройки, которые на него действуют: блок http и сам server.
+    blocks: tuple
+
+    @property
+    def title(self):
+        return next((name for name in self.names if name not in ("_", "")), "сайт по умолчанию")
+
+    @property
+    def is_open(self):
+        """Уверены ли, что сайт видят все. Другие порты часто закрыты файрволом, а его мы здесь не смотрим."""
+        return any(x.public and x.port in ("80", "443") for x in self.listens)
+
+
+def setting(blocks, name):
+    """Аргументы настройки из самого внутреннего блока, где она есть."""
+    return next((d.args for block in reversed(blocks) for d in block if d.name == name), None)
+
+
+# Домашние и облачные сети, Tailscale и сам сервер: из интернета сюда не попасть.
+OWN_NETS = [ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8",
+                                                  "fc00::/7", "fe80::/10", "::1/128")]
+
+
+def is_own_address(host):
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return host == "localhost"
+    return any(address.version == net.version and address in net for net in OWN_NETS)
+
+
+def parse_listen(args, ssl_on):
+    address = args[0] if args else "80"
+    host, _, port = address.rpartition(":") if re.search(r":\d+$", address) else ("", "", address) if address.isdigit() else (address, "", "80")
+    return Listen(port, ssl_on or "ssl" in args or "quic" in args, not (address.startswith("unix:") or is_own_address(host)))
+
+
+def nginx_sites(tree):
+    sites = []
+    for http in (d.block for d in tree if d.name == "http" and d.block is not None):
+        for block in (d.block for d in http if d.name == "server" and d.block is not None):
+            ssl_on = (setting((http, block), "ssl") or ("off",))[0] == "on"
+            listens = tuple(parse_listen(d.args, ssl_on) for d in block if d.name == "listen") or (Listen("80", ssl_on, True),)
+            names = tuple(name.lower().rstrip(".") for d in block if d.name == "server_name" for name in d.args)
+            sites.append(Site(names, listens, (http, block)))
+    return sites
+
+
+class Web(NamedTuple):
+    folder: str
+    sites: List[Site]
+    tree: list
+    missed: List[Skip]
+    # От чьего имени nginx читает файлы.
+    uid: Optional[int]
+
+
+OTHER_WEB = {"apache2", "httpd", "caddy", "traefik", "haproxy", "openresty", "angie", "litespeed", "lshttpd"}
+
+
+def owner_of(server, pid):
+    """Номер пользователя, от которого работает процесс."""
+    with contextlib.suppress(Skip):
+        owner = re.search(r"^Uid:\s+\d+\s+(\d+)", server.read(f"/proc/{pid}/status"), re.M)
+        return int(owner.group(1)) if owner else None
+    return None
+
+
+def web(server):
+    """Сайты работающего nginx. Настройки без запущенного nginx ничего не отдают, поэтому их не читаем."""
+    def load():
+        masters, others, uid = [], set(), None
+        for process in processes(server):
+            inside_container = None
+            if process.args[0].startswith("nginx: ") or process.program in OTHER_WEB:
+                inside_container = container_id(server, process.pid)
+            if process.args[0].startswith("nginx: master"):
+                if inside_container:
+                    others.add("nginx в контейнере")
+                elif owner_of(server, process.pid) == 0:
+                    masters.append(process)
+                else:
+                    # Назваться главным процессом nginx может любой, и настройки он подставил бы свои.
+                    others.add("nginx не от root")
+            elif process.args[0].startswith("nginx: worker") and not inside_container and uid is None:
+                uid = owner_of(server, process.pid)
+            elif process.program in OTHER_WEB:
+                others.add(process.program)
+        missed = [Skip("error", "их настройки пока не разбираем: " + ", ".join(sorted(others)))] if others else []
+        folder, sites, tree = "/etc/nginx", [], []
+        given = [re.search(r" -c (/\S+)", " ".join(process.args)) for process in masters]
+        for path in sorted({path.group(1) if path else "/etc/nginx/nginx.conf" for path in given}):
+            config = nginx_config(server, path)
+            folder, tree = config.folder, tree + config.tree
+            missed += config.missed
+        return Web(folder, nginx_sites(tree), tree, missed, uid)
+    return server.once("web", load)
+
+
+LOCAL_NAMES = {"local", "localhost", "localdomain", "internal", "lan", "home", "test", "example", "invalid", "corp", "intranet"}
+
+
+def is_domain(name):
+    """Настоящий домен, на который можно выпустить сертификат. Не адрес, не регулярное выражение и не имя для своей сети."""
+    name = re.sub(r"^\*?\.", "", name)
+    return bool(re.match(r"(?:[\w-]+\.)+[^\W\d_][\w-]*$", name)) and name.rsplit(".", 1)[1] not in LOCAL_NAMES
+
+
+def covers(name, known):
+    """Подходит ли имя под одно из известных, среди которых бывают *.example.ru и .example.ru."""
+    parent = name.lstrip("*.").partition(".")[2]
+    return name in known or f"*.{parent}" in known or f".{parent}" in known or f".{name}" in known
+
+
+def everything(block):
+    for d in block:
+        yield d
+        yield from everything(d.block or ())
+
+
+def leads_to_https(site):
+    return any(d.name in ("return", "rewrite") and any(arg.startswith("https://") for arg in d.args) for d in everything(site.blocks[1]))
+
+
+def port_busy(server, port):
+    """Слушает ли кто-нибудь этот порт."""
+    wanted, state = f"{port:04X}", "0A"
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with contextlib.suppress(Skip):
+            rows = [line.split() for line in server.read(path).splitlines()[1:]]
+            if any(len(row) > 3 and row[1].endswith(":" + wanted) and row[3] == state for row in rows):
+                return True
+    return False
+
+
+# Самоподписанные и платные сертификаты живут годами. По доле срока о них пришлось бы напоминать за несколько лет, поэтому считаем их девяностодневными.
+MAX_LIFE = 90 * DAY
+# У сертификата на шесть дней неделя не остаётся никогда.
+SHORT_LIFE = 28 * DAY
+
+
+class Certificate(NamedTuple):
+    start: float
+    end: float
+    self_signed: bool
+
+
+VALIDITY = re.compile(rb"0[\x1e\x20\x22](?:\x17\x0d(\d{12})|\x18\x0f(\d{14}))Z(?:\x17\x0d(\d{12})|\x18\x0f(\d{14}))Z", re.S)
+
+
+def parse_certificate(text):
+    """Сроки первого сертификата в файле PEM. Он стоит на диске как есть, поэтому openssl не нужен."""
+    body = re.search(r"-----BEGIN (?:TRUSTED |X509 )?CERTIFICATE-----([\sA-Za-z0-9+/=]+)-----END", text)
+    try:
+        der = base64.b64decode("".join(body.group(1).split())) if body else b""
+    except ValueError:
+        der = b""
+    found = VALIDITY.search(der)
+    if not found:
+        return None
+
+    def moment(short, full):
+        # Две цифры года: с 50 — прошлый век.
+        full = full or (b"19" if short[:2] >= b"50" else b"20") + short
+        return float(calendar.timegm(time.strptime(full.decode(), "%Y%m%d%H%M%S")))
+
+    # Имя владельца идёт сразу после сроков, имя издателя — прямо перед ними.
+    rest = der[found.end():]
+    size = rest[1] + 2 if len(rest) > 1 and rest[1] < 0x80 else 2
+    if len(rest) > 3 and rest[1] in (0x81, 0x82):
+        width = rest[1] - 0x80
+        size = int.from_bytes(rest[2:2 + width], "big") + 2 + width
+    try:
+        return Certificate(moment(*found.group(1, 2)), moment(*found.group(3, 4)), rest[:size] == der[max(0, found.start() - size):found.start()])
+    except ValueError:
+        return None
+
+
+def certificate_level(certificate, now):
+    """Доля срока, а не число дней: сертификаты живут всё меньше."""
+    life, left = min(certificate.end - certificate.start, MAX_LIFE), certificate.end - now
+    if left <= life / 10 or left <= 7 * DAY and life >= SHORT_LIFE:
+        return "crit"
+    return "high" if left <= life / 4 else ""
+
+
+def behind_proxy(tree):
+    """Есть ли в настройках следы Cloudflare или другого сервера впереди: что видит посетитель, тогда решает он."""
+    return any(d.name in ("real_ip_header", "set_real_ip_from") or "$http_cf_connecting_ip" in d.args for d in everything(tree))
+
+
+def unprotected_sites(server, site_list, tree):
+    """Сайты, у которых нет HTTPS, и те, где он есть, но с http:// на него не переводят."""
+    secured = {name for site in site_list for name in site.names if any(x.tls and x.public for x in site.listens)}
+    bare, loose = {}, {}
+    for site in site_list:
+        plain = any(x.port == "80" and x.public and not x.tls for x in site.listens)
+        answer = next((d.args for d in site.blocks[1] if d.name == "return"), None)
+        if plain and not leads_to_https(site) and (not answer or answer[0] == "200"):
+            for name in filter(is_domain, site.names):
+                (loose if covers(name, secured) else bare)[name] = Evidence("site", name)
+    if bare:
+        elsewhere = port_busy(server, 443) and not any(x.port == "443" and x.tls for site in site_list for x in site.listens)
+        if elsewhere or behind_proxy(tree):
+            yield Question("web.https_elsewhere", "В nginx у этих сайтов нет HTTPS, но похоже, что перед ним стоит другая программа или Cloudflare. "
+                           "Открываются ли они по https:// без предупреждений?", list(bare.values()))
+        else:
+            yield Finding(
+                "web.no_https", "high", "Сайт работает без HTTPS",
+                "Пароли и данные посетителей идут по сети открытым текстом, а браузер пишет «Не защищено».",
+                "Выпустить бесплатный сертификат: `apt install certbot python3-certbot-nginx` (в AlmaLinux — `dnf` и репозиторий EPEL), затем `certbot --nginx -d ДОМЕН`. Домен должен вести на этот "
+                "сервер. Если HTTPS включён раньше сервера, например в Cloudflare, шифрование до сервера всё равно нужно. Старый сайт убрать из настроек nginx.",
+                list(bare.values()), "likely")
+    if loose:
+        yield Finding(
+            "web.no_redirect", "low", "С http:// не переводит на https://",
+            "Кто откроет сайт по старой ссылке, останется без шифрования.",
+            "В блоке server для порта 80 оставить `return 301 https://$host$request_uri;`. Если на https:// переводит само приложение, делать ничего не нужно.",
+            list(loose.values()), "likely")
+
+
+def certificates(server, folder, site_list):
+    """Сертификаты, которые nginx показывает посетителям, по одному разу: файл, имена сайтов и сами сроки."""
+    users = collections.defaultdict(list)
+    for site in site_list:
+        if any(x.tls and x.public for x in site.listens):
+            for args in [d.args for d in site.blocks[1] if d.name == "ssl_certificate"] or [d.args for d in site.blocks[0] if d.name == "ssl_certificate"]:
+                users["".join(args[:1])].append(site)
+    for path, sites in sorted(users.items()):
+        if "$" in path or path.startswith("data:"):
+            yield Skip("error", "сертификат задан переменной nginx")
+            continue
+        path = os.path.join(folder, path)
+        try:
+            certificate = parse_certificate(read_local(server, path))
+        except Skip as why:
+            yield why
+            continue
+        if certificate is None:
+            yield Skip("error", f"{path}: не разобрали сертификат")
+        else:
+            yield path, sites, certificate
+
+
+def renewal(server, names):
+    """Почему сертификаты Let's Encrypt не продлятся сами: имена, для которых это видно."""
+    plan = schedule(server)
+    # Задание из пакета certbot при работающем systemd ничего не делает: там всё на таймере.
+    jobs = [job for job in plan.jobs if not (plan.systemd and job.source == "/etc/cron.d/certbot")]
+    planned = any(re.search(r"certbot|letsencrypt|acme|lego|dehydrated|airlok", job.source + " " + job.text) for job in jobs)
+    for name in names:
+        manual = False
+        with contextlib.suppress(Skip):
+            how = server.read(f"/etc/letsencrypt/renewal/{name}.conf")
+            manual = bool(re.search(r"^authenticator\s*=\s*manual\s*$", how, re.M)) and "manual_auth_hook" not in how
+        if manual or not planned and not plan.missed:
+            yield name, "выпущен вручную" if manual else "нет задания на продление"
+
+
+@check("sites", "HTTPS и сертификаты")
+def sites_https(server):
+    known = web(server)
+    yield from known.missed
+    yield from unprotected_sites(server, known.sites, known.tree)
+    now, soon, own, names = time.time(), [], [], []
+    for found in certificates(server, known.folder, known.sites):
+        if isinstance(found, Skip):
+            yield found
+            continue
+        path, sites, certificate = found
+        named = [name for site in sites for name in site.names if is_domain(name)]
+        # Заглушка для чужих доменов: свой сертификат там к месту.
+        if certificate.self_signed and not named:
+            continue
+        owner = named[0] if named else sites[0].title
+        left = int((certificate.end - now) // DAY)
+        place = Evidence("certificate", path, owner, f"до {day(certificate.end)}" + (f", осталось дней: {left}" if left >= 0 else ""))
+        level = certificate_level(certificate, now)
+        # Вне портов 80 и 443 или за Cloudflare посетители могут этого сертификата и не видеть.
+        confidence = "sure" if any(site.is_open for site in sites) and not behind_proxy(known.tree) else "likely"
+        if certificate.self_signed:
+            own.append(place)
+        elif certificate.end <= now:
+            yield Finding(
+                "cert.expired", "crit", "Сертификат сайта просрочен",
+                "Браузер вместо сайта показывает предупреждение об опасности, а приложения и платёжные системы не подключаются.",
+                "Продлить: `certbot renew`, затем `systemctl reload nginx`. Если выйдет ошибка, причина будет в её тексте: чаще всего домен больше не ведёт "
+                "на этот сервер или закрыт порт 80. Если сайт уже не нужен, убрать его из настроек nginx.", [place], confidence)
+        elif level == "crit":
+            yield Finding(
+                "cert.expiring", "crit", "Сертификат сайта вот-вот кончится",
+                "Он должен был продлиться раньше, значит, продление не работает. Когда срок выйдет, браузеры перестанут открывать сайт.",
+                "Узнать причину: `certbot renew --dry-run`. Исправить её, продлить: `certbot renew`, затем `systemctl reload nginx`. Платный сертификат выпустить "
+                "заново у продавца.", [place], confidence)
+        elif level:
+            soon.append(place)
+        lineage = re.match(r"/etc/letsencrypt/live/([^/]+)/", path)
+        if lineage:
+            names.append(lineage.group(1))
+    if soon:
+        yield Finding(
+            "cert.soon", "high", "Сертификат сайта пора продлить",
+            "Автопродление обычно срабатывает раньше. Если оно сломалось, через несколько дней сайт перестанет открываться.",
+            "Проверить продление: `certbot renew --dry-run`. Платный сертификат продлить у продавца.", soon)
+    if own:
+        yield Finding(
+            "cert.self_signed", "high", "Сайт работает с самодельным сертификатом",
+            "Браузер показывает посетителям предупреждение об опасном сайте, и многие уходят.",
+            "Выпустить бесплатный сертификат: `certbot --nginx -d ДОМЕН`. Если сайт открывают через Cloudflare, посетители предупреждения не видят.", own, "likely")
+    stuck = list(renewal(server, sorted(set(names)))) if names else []
+    if stuck:
+        yield Finding(
+            "cert.no_renewal", "high", "Сертификат сам не продлится",
+            "Сертификат Let's Encrypt живёт не больше 90 дней. Когда срок выйдет, браузеры перестанут открывать сайт.",
+            "Включить продление: `systemctl enable --now certbot.timer`, для certbot из snap — `snap start --enable certbot.renew`. Проверить: `certbot renew "
+            "--dry-run`. Выпущенный вручную сертификат выпустить заново через `certbot --nginx -d ДОМЕН`.",
+            [Evidence("certificate", name, detail=why) for name, why in stuck], "likely")
+
+
+# Что nginx отдаёт из папки сайта.
+
+HANDLERS = {"proxy_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass", "grpc_pass", "memcached_pass", "return", "internal", "stub_status", "empty_gif"}
+
+
+def split_location(args):
+    """Вид и адрес из location: `~ \\.php$`, `~\\.php$` и `/files/`."""
+    if len(args) > 1:
+        return args[0], args[1]
+    match = re.match(r"(=|\^~|~\*|~)?(.*)", args[0] if args else "", re.S)
+    return match.group(1) or "", match.group(2)
+
+
+def fits_regex(pattern, kind, uri):
+    return re.search(re.sub(r"\(\?<(?=[A-Za-z_])", "(?P<", pattern), uri, re.I if kind == "~*" else 0)
+
+
+def find_location(block, uri):
+    """Какие location сработают для адреса, от внешнего к внутреннему, и окончателен ли выбор. Порядок — как в самом nginx."""
+    places = [(*split_location(d.args), d.block) for d in block if d.name == "location" and d.block is not None]
+    for kind, address, inner in places:
+        if kind == "=" and address == uri:
+            return [inner], True
+    kind, _, best = max((p for p in places if p[0] in ("", "^~") and uri.startswith(p[1])), key=lambda p: len(p[1]), default=("", "", None))
+    chain = []
+    if best is not None:
+        inner, final = find_location(best, uri)
+        chain = [best, *inner]
+        if final:
+            return chain, True
+    if kind != "^~":
+        for kind, address, inner in places:
+            if kind in ("~", "~*") and fits_regex(address, kind, uri):
+                return [inner, *find_location(inner, uri)[0]], True
+    return chain, False
+
+
+def gives(blocks, uri):
+    """Отдаст ли nginx файл по этому адресу любому посетителю: True, False или None, если по настройкам не понять."""
+    http, site = blocks
+    if any(d.name == "return" for d in site):
+        return False
+    try:
+        chain = [http, site, *find_location(site, uri)[0]]
+        rewrites = [d.args for block in (site, chain[-1]) for d in block if d.name == "rewrite" and d.args and fits_regex(d.args[0], "~", uri)]
+        if rewrites:
+            return False if any(args[-1] in ("permanent", "redirect") or args[1:2] and args[1].startswith("http") for args in rewrites) else None
+    except re.error:
+        return None
+    here = {d.name for d in chain[-1]}
+    if here & HANDLERS or any(name.startswith("content_by_") for name in here):
+        return False
+    if setting(chain, "satisfy") == ("any",):
+        return None
+    if (setting(chain, "auth_basic") or ("off",))[0] != "off" or (setting(chain, "auth_request") or ("off",))[0] != "off":
+        return False
+    # Срабатывает первое подходящее правило, а внутренний блок отменяет правила внешнего целиком.
+    rules = next(filter(None, ([d for d in block if d.name in ("deny", "allow")] for block in reversed(chain))), [])
+    if next((d.name for d in rules if d.args == ("all",)), "") == "deny":
+        return False
+    tries = setting(chain[-1:], "try_files")
+    if tries and not any(re.search(r"\$(?:uri|request_uri|document_uri)$", way) for way in tries[:-1]):
+        return False
+    refusals = [" ".join(d.args) for block in chain[1:] for d in block if d.name == "if" and any(x.name in ("return", "rewrite") for x in d.block or ())]
+    if any("$remote_addr" in condition for condition in refusals):
+        return False
+    # Обычный запрос браузера под эти условия не попадает, об остальных судить не берёмся.
+    return None if any(not re.search(r"\$(?:scheme|host|request_method|server_port|http_\w+)\b", condition) for condition in refusals) else True
+
+
+def folders_of(block, address=""):
+    """Папки, из которых сайт отдаёт файлы: путь, адрес перед ним и сама настройка."""
+    for d in block:
+        if d.name in ("root", "alias") and d.args and "$" not in d.args[0]:
+            yield d.args[0], address if d.name == "alias" else "", d
+        elif d.name == "location":
+            yield from folders_of(d.block or (), split_location(d.args)[1])
+
+
+def site_giving(server, known, path):
+    """Сайт, который отдаёт этот файл посетителям, и уверены ли мы в этом. Никакой — None."""
+    maybe = None
+    for site in known.sites:
+        if not any(x.public for x in site.listens):
+            continue
+        for block in site.blocks:
+            outer = [d for d in block if d.name != "server"]
+            for folder, address, source in folders_of(outer):
+                try:
+                    real = server.once(("real", folder), lambda folder=folder: server.real(os.path.join(known.folder, folder)))
+                except Skip:
+                    # Папки нет или она на сетевом диске, куда обход не ходил.
+                    continue
+                top = real.rstrip("/") + ("/" if folder.endswith("/") and address else "")
+                if not path.startswith(top) or not address and path[len(top):len(top) + 1] != "/":
+                    continue
+                uri = address + path[len(top):]
+                try:
+                    chain = [*site.blocks, *find_location(site.blocks[1], uri)[0]]
+                except re.error:
+                    chain = list(site.blocks)
+                # Для этого адреса папка может быть другой: её заменил location.
+                nearest = next((d for inner in reversed(chain) for d in reversed(inner) if d.name in ("root", "alias")), None)
+                if nearest is not source:
+                    continue
+                answer = gives(site.blocks, uri)
+                if answer and site.is_open:
+                    return site, True
+                if answer is not False:
+                    maybe = site, False
+    return maybe
+
+
+def can_read(uid, f):
+    """Прочтёт ли файл nginx: True, False или None, если это зависит от группы."""
+    need = 0o005 if stat.S_ISDIR(f.mode) else 0o004
+    if uid == 0 or f.reachable and f.mode & need == need or f.uid == uid and f.mode & (need << 6) == need << 6:
+        return True
+    return None if f.mode & (need << 3) == need << 3 else False
+
+
+PUBLIC_NAME = re.compile(r"(?:NEXT_PUBLIC_|VITE_|REACT_APP_|EXPO_PUBLIC_|NUXT_PUBLIC_|PUBLIC_|GATSBY_|VUE_APP_)")
+
+
+def variables(text):
+    for line in text.splitlines():
+        name, _, value = line.strip().partition("=")
+        name = name.replace("export ", "", 1).strip()
+        value = value.partition(" #")[0].strip().strip("\"'")
+        if value and name.isidentifier():
+            yield name, value
+
+
+# Строже, чем у очистки: та лучше скроет лишнее, а здесь от ответа зависит «критично».
+PASSWORD_NAME = re.compile(r"(?:PASSWORD|PASSWD|PASS|PWD|SECRET|TOKEN|(?:API|APP|SECRET|PRIVATE|ACCESS|ENCRYPTION|SERVICE_ROLE)_?KEY)$", re.I)
+NO_PASSWORD = re.compile(r"(?:null|none|nil|true|false|changeme|x+|\*+)$|[$<{]|your|example", re.I)
+
+
+def has_secret(text):
+    """Есть ли среди переменных настоящий пароль или ключ."""
+    return any(not PUBLIC_NAME.match(name) and not NO_PASSWORD.match(value)
+               and (PASSWORD_NAME.search(name) or re.search(r"://[^/\s:@]*:[^\s@${]+@", value) or browser_keys(value)) for name, value in variables(text))
+
+
+REPO_PASSWORD = re.compile(r"https?://(?:[^/\s:@]*:[^/\s@]+|[^/\s:@]{20,})@")
+
+
+def is_private_file(path, name, is_dir):
+    return name == ".git" or is_env_file(path, name, is_dir) or is_data_file(path, name, is_dir)
+
+
+@check("web_files", "Закрытые файлы в папке сайта", wants=is_private_file)
+def private_files_in_web(server, found):
+    known = web(server)
+    yield from known.missed
+    git, unsure = [], []
+    # Файлы .sql и .db есть в каждой CMS, и трогать их нельзя: нужны только копии и базы, с которыми работают.
+    live = {d.names[0] for d in sqlite_files(server, found) if d.sure}
+    for f in found.files:
+        name = os.path.basename(f.path)
+        is_git, is_env = name == ".git", is_env_file(f.path, name, False)
+        if stat.S_ISLNK(f.mode) or is_git != stat.S_ISDIR(f.mode) or not is_git and not f.size:
+            continue
+        is_dump = f.path in live or is_copy("/" + name) and not NOT_DATA.search(f.path)
+        if not (is_git or is_env or is_dump):
+            continue
+        answer = site_giving(server, known, f.path + "/config" if is_git else f.path)
+        readable = can_read(known.uid, f)
+        if not answer or readable is False:
+            continue
+        site, sure = answer
+        place = Evidence("file", f.path, site.title)
+        text = ""
+        with contextlib.suppress(Skip):
+            text = server.read(f.path + "/config" if is_git else f.path) if is_git or is_env else ""
+        if not (sure and readable):
+            unsure.append(place)
+        elif is_env and has_secret(text) or is_git and REPO_PASSWORD.search(text):
+            yield Finding(
+                "web.secrets_public", "crit", "Файл с паролями лежит в папке сайта, и его может скачать любой",
+                "Боты проверяют адреса вроде /.env и /.git/config на всех сайтах подряд. Пароли и ключи из этого файла, скорее всего, уже чужие.",
+                "Сразу закрыть: добавить в блок server строку `location ~ /\\.(?!well-known) { deny all; }`, проверить `nginx -t` и выполнить `systemctl reload "
+                "nginx`. Потом выпустить новые ключи и пароли вместо тех, что в файле, и убрать файл из папки сайта.", [place])
+        elif is_env:
+            unsure.append(place)
+        elif is_git:
+            git.append(place)
+        else:
+            unsure.append(place)
+    if git:
+        yield Finding(
+            "web.git_public", "high", "Любой может скачать исходный код сайта: папка .git открыта",
+            "По ней восстановят весь код и его историю, вместе с паролями, которые когда-то в него попали.",
+            "Добавить в блок server строку `location ~ /\\.(?!well-known) { deny all; }`, проверить `nginx -t` и выполнить `systemctl reload nginx`. Если код и так "
+            "открыт на GitHub, вреда мало.", git)
+    if unsure:
+        yield Finding(
+            "web.private_files", "high", "В папке сайта лежат файлы, которые посетителям не нужны",
+            "Похоже, их можно скачать, если угадать адрес. В таких файлах бывают пароли и данные пользователей.",
+            "Открыть адрес файла в браузере. Если он скачивается, перенести его из папки сайта, а пароли из него сменить.", unsure, "likely")
+
+
+def unread_files(reasons):
+    """Без root таких файлов бывают сотни, поэтому говорим числом."""
+    return [Skip(reason, f"файлов не прочитали: {count}") for reason, count in sorted(reasons.items())]
+
+
+PRIVATE_NAMES = {".pgpass", ".my.cnf", ".netrc", ".git-credentials"}
+
+
+def is_key_file(path, name, is_dir):
+    return not is_dir and (name in PRIVATE_NAMES or bool(re.search(r"\.(?:pem|key)$|^id_(?:rsa|dsa|ecdsa|ed25519)$", name)))
+
+
+@check("key_files", "Права на файлы с ключами", wants=is_key_file)
+def readable_keys(server, found):
+    opened, turns, unread = [], collections.Counter(), collections.Counter()
+    for f in found.files:
+        if not (stat.S_ISREG(f.mode) and f.size and f.mode & 0o004 and f.reachable) or NOT_DATA.search(f.path):
+            continue
+        name = os.path.basename(f.path)
+        try:
+            # В .pem и .key чаще лежит сертификат или открытый ключ, а их прятать незачем.
+            secret = name in PRIVATE_NAMES or re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", server.read(f.path, 65536, part=True))
+        except Skip as why:
+            unread[why.reason] += 1
+            continue
+        if secret:
+            turns[f.uid] += 1
+            opened.append((turns[f.uid], f.path, stat.S_IMODE(f.mode)))
+    yield from unread_files(unread)
+    if opened:
+        yield Finding(
+            "files.key_readable", "high", "Закрытые ключи и пароли может прочитать любой пользователь сервера",
+            "Если взломают один сайт или программу на сервере, через неё заберут и эти ключи: от серверов, базы или HTTPS.",
+            "Закрыть файл от остальных: `chmod 600 ФАЙЛ`. Владельцем должен быть тот, от чьего имени работает программа: `chown ПОЛЬЗОВАТЕЛЬ ФАЙЛ`. "
+            "Проверить, что она запускается.",
+            [Evidence("file", path, detail=f"права {mode:o}") for _, path, mode in sorted(opened)])
+
+
+# Только ключи, которым в браузере не место никогда. Ключи Firebase, Google Maps и anon у Supabase туда кладут нарочно.
+BROWSER_KEYS = (
+    ("Anthropic", r"sk-ant-[\w-]{24,}"),
+    ("OpenAI", r"sk-(?:proj|svcacct)-[\w-]{24,}"),
+    ("OpenRouter", r"sk-or-v1-[0-9a-f]{40,}"),
+    ("Stripe", r"[sr]k_live_[0-9A-Za-z]{20,}"),
+    ("GitHub", r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_\w{40,}"),
+    ("AWS", r"AKIA[0-9A-Z]{16}(?=[\s\S]{1,200}?[\"'][A-Za-z0-9/+]{40}[\"'])"),
+    ("Telegram", r"(?<!\d)\d{8,10}:AA[\w-]{33}(?![\w-])"),
+    ("Yandex Cloud", r"AQVN[\w-]{35,}"),
+    ("Supabase", r"sb_secret_[\w-]{20,}|(?<![\w-])eyJ[\w-]{10,2000}\.eyJ[\w-]{10,4000}\.[\w-]{10,}"),
+    ("закрытый ключ", r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\\n|\s)*[A-Za-z0-9+/]{60}"),
+)
+BROWSER_KEY = re.compile("|".join(f"({pattern})" for _, pattern in BROWSER_KEYS))
+MAX_BUNDLE = 8 * 1024 * 1024
+
+
+def browser_keys(text):
+    """Чьи секретные ключи есть в тексте. Сами ключи не возвращаем."""
+    found = set()
+    for match in BROWSER_KEY.finditer(text):
+        owner, key = BROWSER_KEYS[match.lastindex - 1][0], match.group()
+        if key.startswith("eyJ"):
+            body = key.split(".")[1]
+            with contextlib.suppress(ValueError):
+                # Ключ anon открытый по замыслу, опасен только service_role.
+                if b'"service_role"' in base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).replace(b" ", b""):
+                    found.add(owner)
+        elif len(set(key[8:])) >= 10 and not re.search(r"(?i)x{5}|example|your|1234567890|^0?123456789:", key):
+            # Остальное — образец из подсказки в поле ввода: sk-ant-xxxxxxxx.
+            found.add(owner)
+    return sorted(found)
+
+
+# Здесь лежит код, который писал не человек, зато файлов тысячи: на свой не хватило бы предела обхода.
+READY_MADE = re.compile(r"/(?:wp-includes|wp-admin|plugins|bitrix|administrator|tinymce|ckeditor\w*|jquery[\w.-]*)/|^/usr/local/")
+SCRIPTS = re.compile(r"/(?:assets|static|js|scripts|public_html|web|site)/")
+BUILT = re.compile(r".*/(?:\.next/static|dist|build|out|public|www|html|htdocs)(?=/)")
+
+
+def is_browser_file(path, name, is_dir):
+    if is_dir or not name.endswith((".js", ".mjs", ".html")) or READY_MADE.search(path):
+        return False
+    return bool(BUILT.match(path)) or not name.endswith(".html") and bool(SCRIPTS.search(path))
+
+
+def projects(server):
+    """Рабочие папки программ, которые сейчас запущены на самом сервере."""
+    def load():
+        folders = set()
+        for process in processes(server):
+            if process.program in ("node", "bun", "deno") or process.args[0].startswith("next-server"):
+                with contextlib.suppress(Skip):
+                    if not container_id(server, process.pid):
+                        folders.add(server.real(f"/proc/{process.pid}/cwd"))
+        return folders - {"/"}
+    return server.once("projects", load)
+
+
+@check("browser_keys", "Ключи в коде сайта", wants=is_browser_file)
+def keys_in_browser_code(server, found):
+    known, live = Web("", [], [], [], None), set()
+    with contextlib.suppress(Skip):
+        known = web(server)
+    with contextlib.suppress(Skip):
+        live = projects(server)
+    pages = {os.path.dirname(f.path) for f in found.files if f.path.endswith("/index.html")}
+    maybe, unread = [], collections.Counter()
+    for f in found.files:
+        if server.left() < 5:
+            yield Skip("timeout", "просмотрели не все файлы сайтов")
+            break
+        if not stat.S_ISREG(f.mode) or not f.size:
+            continue
+        nextjs = "/.next/static/" in f.path
+        site = site_giving(server, known, f.path)
+        # dist бывает и у сервера: код для браузера узнаём по index.html в той же сборке.
+        built, parent = BUILT.match(f.path), os.path.dirname(f.path)
+        while built and parent not in pages and parent != built.group():
+            parent = os.path.dirname(parent)
+        if not (nextjs or site or built and parent in pages):
+            continue
+        try:
+            owners = browser_keys(server.read(f.path, MAX_BUNDLE))
+        except Skip as why:
+            unread[why.reason] += 1
+            continue
+        if not owners:
+            continue
+        place = Evidence("file", f.path, ", ".join(owners))
+        if site and site[1] and can_read(known.uid, f) or nextjs and any(f.path.startswith(folder + "/") for folder in live):
+            yield Finding(
+                "web.key_in_code", "crit", "Секретный ключ попал в код, который скачивает браузер",
+                "Любой посетитель откроет код страницы, заберёт ключ и потратит ваши деньги или прочитает ваши данные.",
+                "Отозвать ключ там, где его выдали, и выпустить новый. Запросы с ключом делать на сервере, а в браузер отдавать только ответ. Переменные с "
+                "началом NEXT_PUBLIC_ и VITE_ попадают в браузер всегда: ключу там не место. Потом собрать сайт заново.", [place])
+        else:
+            maybe.append(place)
+    yield from unread_files(unread)
+    if maybe:
+        yield Finding(
+            "web.key_in_build", "high", "В собранном сайте лежит секретный ключ",
+            "Если этот сайт открыт или когда-то был открыт посетителям, ключ мог забрать любой.",
+            "Если сайт публиковали, отозвать ключ и выпустить новый. Запросы с ключом делать на сервере. Старую сборку удалить.", maybe, "likely")
+
+
+@check("public_env", "Ключи в переменных для браузера", wants=is_env_file)
+def keys_in_public_env(server, found):
+    exposed, unread = [], collections.Counter()
+    for f in found.files:
+        if not stat.S_ISREG(f.mode) or not f.size:
+            continue
+        try:
+            text = server.read(f.path)
+        except Skip as why:
+            unread[why.reason] += 1
+            continue
+        # Судим по самому значению: в NEXT_PUBLIC_FIREBASE_API_KEY ключ открытый, хотя по имени так не скажешь.
+        names = sorted({name for name, value in variables(text) if PUBLIC_NAME.match(name) and browser_keys(value)})
+        if names:
+            exposed.append(Evidence("file", f.path, detail="переменные: " + ", ".join(names)))
+    yield from unread_files(unread)
+    if exposed:
+        yield Finding(
+            "files.env_public_key", "high", "Секретный ключ лежит в переменной, которая попадает в браузер",
+            "Переменные с началом NEXT_PUBLIC_, VITE_ и похожим при сборке вставляются в код страницы. Ключ оттуда заберёт любой посетитель.",
+            "Переименовать переменную без этого начала и обращаться к ней только на сервере. Если сайт с ней уже собирали, отозвать ключ и выпустить новый.",
+            exposed)
+
+
+INTERPRETERS = re.compile(r"(?:node|nodejs|bun|deno|npx|bunx|python[\d.]*|uv|poetry|pipenv)$")
+
+
+def dev_mode(args):
+    """Какой командой для разработки запущен процесс или пустая строка. Смотрим на саму программу, а не на слова в её аргументах."""
+    names = [re.sub(r"\.(?:c|m)?js$", "", os.path.basename(arg)) for arg in args]
+    if INTERPRETERS.match(names[0]):
+        # node -r dotenv/config next dev: у этих ключей значение — отдельное слово.
+        for flag in [i for i, arg in enumerate(args[:-1]) if arg in ("-r", "--require", "--import", "--loader", "-X", "-W")][:5]:
+            args = (*args[:flag], "-", "-", *args[flag + 2:])
+        names = [name if arg != "-" else "-" for name, arg in zip(names, args)]
+    at = 0
+    while at < len(names) and (at == 0 and INTERPRETERS.match(names[0]) or args[at].startswith("-") or names[at] == "run" and at and names[at - 1] in ("uv", "poetry", "pipenv")):
+        at += 1
+    if at >= len(names):
+        return ""
+    tool, rest = names[at], [arg for arg in args[at + 1:] if arg]
+    first = next((arg for arg in rest if not arg.startswith("-")), "")
+    if tool in ("next", "nuxt", "nuxi", "astro") and first == "dev" or tool == "ng" and first in ("serve", "s"):
+        return f"{tool} {first}"
+    if tool == "vite" and (not rest or rest[0] in ("dev", "serve") or rest[0].startswith("-")) and not {"build", "preview", "--version", "--help"} & set(rest):
+        return "vite"
+    if tool == "react-scripts" and first == "start" or tool == "webpack" and first == "serve":
+        return f"{tool} {first}"
+    if tool == "webpack-dev-server":
+        return tool
+    if tool == "manage.py" and first == "runserver":
+        return "manage.py runserver"
+    if tool == "flask" and "run" in rest:
+        return "flask run"
+    return "uvicorn --reload" if tool == "uvicorn" and "--reload" in rest else ""
+
+
+@check("dev_mode", "Приложения в режиме разработки")
+def development_mode(server):
+    found = {}
+    for process in processes(server):
+        tool = dev_mode(process.args)
+        if tool:
+            owner = container_name(server, container_id(server, process.pid))
+            if not owner:
+                with contextlib.suppress(Skip):
+                    owner = server.real(f"/proc/{process.pid}/cwd")
+            found[tool, owner] = Evidence("process", tool, owner)
+    if found:
+        yield Finding(
+            "app.dev_mode", "high", "Приложение запущено в режиме разработки",
+            "Так оно работает медленнее и занимает больше памяти. Если его открывают посетители, при ошибке они увидят куски кода и пути на сервере.",
+            "Собрать приложение и запустить обычной командой. Next.js: `npm run build` и `npm start`. Vite: `npm run build`, папку dist отдавать через nginx. "
+            "Python: `gunicorn` или `uvicorn` без `--reload`. Если вы запустили его на время, остановите, когда закончите.", list(found.values()), "likely")
 
 
 def main(argv=None):

@@ -169,7 +169,7 @@ CONTRACT = {
     "questions": [{"id": str, "text": str}],
     "skipped": [{"check": str, "reason": str}],
     "inventory": {"containers": list, "compose": list, "pm2": list, "services": list, "sites": list, "cron": list, "databases": list},
-    "connect": {"ready": bool, "blockers": [{"id": str, "detail": str}], "warnings": list},
+    "connect": {"ready": bool, "installed": bool, "blockers": [{"id": str, "detail": str, "fix": str}], "warnings": [{"id": str, "detail": str}], "changes": [str], "unchecked": [str]},
 }
 
 
@@ -1020,7 +1020,7 @@ class RenderTest(CheckTest):
             self.assertTrue(len(line) <= 60 or "`" in line, line)
         self.assertEqual(text.count("`systemctl disable --now ИМЯ`"), 5, "команду копируют целиком")
         for part in ("КРИТИЧНО, исправить сейчас (1)", "· 5432 — docker:db, открыт всем", "Это предположение, проверьте сами.", "Это ваш ключ?",
-                     "SSH и порты: нет нужной программы, службы или файла · ufw", "Проверено: первая.", "sudo python3 -I checkup.py",
+                     "Нет нужной программы, службы или файла: · SSH и порты — ufw", "Проверено: первая.", "sudo python3 -I checkup.py",
                      "Критичных: 1, важных: 1, желательных: 1, не проверено: 1."):
             self.assertIn(part, re.sub(r"\n +", " ", text))
         painted = checkup.render(report, 60, color=True)

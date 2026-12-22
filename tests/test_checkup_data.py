@@ -537,6 +537,15 @@ class SitesTest(FindingsTest):
         self.assertEqual(self.sites(plain % "", **{"/proc/net/tcp": tcp.replace("0A", "01")}), {"web.no_https": ("high", ["blog.ru"])})
         self.assertEqual(self.sites(plain % "real_ip_header CF-Connecting-IP;"), {"web.https_elsewhere": ("?", ["blog.ru"])})
 
+    def test_other_program_on_the_site_port(self):
+        """Не разобрали, что на 80-м порту, — не говорим, что HTTPS проверили."""
+        for program in "node", "python3":
+            row = 'tcp LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("%s",pid=70,fd=7))\n' % program
+            self.assertEqual(self.sites(self.TLS, programs={"ss": row}), {})
+            self.assertIn(program, self.last["skipped"][0]["detail"])
+        self.sites(self.TLS, programs={"ss": row.replace("python3", "nginx")})
+        self.assertEqual(self.last["skipped"], [])
+
     def test_expiry(self):
         for left, found in [(-3, "cert.expired"), (3, "cert.expiring"), (15, "cert.soon")]:
             with self.subTest(left=left):

@@ -703,10 +703,10 @@ curl:
         fake = server({"apt-get": self.PLAN, "apt-cache": self.POLICY})
         self.report(fake, "list_updates")
         for program in ("apt-get", "apt-cache"):
-            command = next(args for args in fake.known if args[0] == program)
+            command = next(args for args in fake.known if args[0] == program and "--version" not in args)
             for option in ("Dir::Cache::pkgcache=", "Dir::Cache::srcpkgcache=", "Dir::Log::Planner=", "Dir::Log::Solver=", "Debug::NoLocking=1"):
                 self.assertEqual(command[command.index(option) - 1], "-o")
-        self.assertIn("-s", next(args for args in fake.known if args[0] == "apt-get"))
+        self.assertIn("-s", next(args for args in fake.known if args[0] == "apt-get" and "--version" not in args))
 
 
 class DiskTest(TempTest):

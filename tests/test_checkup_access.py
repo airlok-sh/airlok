@@ -257,7 +257,7 @@ class AdviceTest(FindingsTest):
         self.assertOrder(self.fix("firewall", server, "firewall.open"), "--add-port=2222/tcp", "systemctl enable --now firewalld", "Не закрывая это окно")
 
     def test_running_but_open_ufw(self):
-        server = AccessServer(texts={"/etc/ufw/ufw.conf": "ENABLED=yes\n"}, programs={"iptables -t filter -S": OPEN})
+        server = AccessServer(texts={"/etc/ufw/ufw.conf": "ENABLED=yes\n", "/usr/sbin/ufw": ""}, programs={"iptables -t filter -S": OPEN})
         fix = self.fix("firewall", server, "firewall.open")
         self.assertOrder(fix, "`ufw allow 22/tcp`", "`ufw show added`", "`ufw default deny incoming`")
 
@@ -267,6 +267,48 @@ class AdviceTest(FindingsTest):
             return AccessServer(sockets=[("0.0.0.0:51820", "", "", "udp")], texts=texts, programs={"iptables -t filter -S": OPEN})
         self.assertOrder(self.fix("firewall", vpn(), "firewall.open"), "VPN", "`ufw route allow", "`ufw enable`")
         self.assertOrder(self.fix("firewall", vpn(**{"/etc/os-release": "ID=rocky\n"}), "firewall.open"), "VPN", "--add-masquerade", "enable --now firewalld")
+
+    def test_open_containers_are_not_forgotten(self):
+        """Рядом стоит находка об открытой базе: «лишнего не открыто» спорило бы с ней."""
+        shop = container("db", "postgres:16", [("5432/tcp", "0.0.0.0", 5432)])
+        self.look("firewall", AccessServer([shop], [("0.0.0.0:5432", "docker-proxy", 70)], programs={"iptables -t filter -S": OPEN}))
+        self.assertIn("Порты контейнеров Docker он не закроет", self.last["findings"][0]["risk"])
+        self.look("firewall", AccessServer(programs={"iptables -t filter -S": OPEN}))
+        self.assertIn("лишнего наружу не открыто", self.last["findings"][0]["risk"])
+
+    def test_own_networks_are_let_in_first(self):
+        """Файрвол закроет сервер и для своей сети: здесь это tailscale0, а мосты Docker не в счёт."""
+        open_to_all = {"iptables -t filter -S": OPEN}
+        fix = self.fix("firewall", AccessServer(programs=open_to_all), "firewall.open")
+        self.assertOrder(fix, "другие сети: tailscale0", "`ufw allow in on ИНТЕРФЕЙС`", "`ufw allow from АДРЕС`", "`ufw enable`")
+        self.assertNotIn("br-shop", fix)
+        rocky = AccessServer(programs=open_to_all, texts={"/etc/os-release": "ID=rocky\n"})
+        self.assertOrder(self.fix("firewall", rocky, "firewall.open"), "--zone=trusted --add-interface=ИНТЕРФЕЙС", "enable --now firewalld")
+        routes, addresses = ("".join(line for line in text.splitlines(True) if "tailscale" not in line) for text in (ROUTES, ADDRESSES))
+        alone = AccessServer(programs=dict(open_to_all, ip=addresses), texts={"/proc/net/route": routes})
+        self.assertNotIn("другие сети", self.fix("firewall", alone, "firewall.open"))
+
+    def test_kubernetes_has_its_own_rules(self):
+        server = AccessServer(programs={"iptables -t filter -S": OPEN}, rows=[(90, ["/usr/bin/kubelet"], "")])
+        fix = self.fix("firewall", server, "firewall.open")
+        self.assertIn("не включать", fix)
+        self.assertNotIn("`ufw", fix)
+
+    def test_removed_ufw(self):
+        """apt убрал ufw, а в его настройках осталось «включён»."""
+        server = AccessServer(programs={"iptables -t filter -S": OPEN}, texts={"/etc/ufw/ufw.conf": "ENABLED=yes\n", "/etc/iptables/rules.v4": ""})
+        self.assertIn("ufw не ставить", self.fix("firewall", server, "firewall.open"))
+
+    def test_database_behind_a_certificate(self):
+        for flag, expected in ((["--client-cert-auth=true"], {"port.known"}), ([], {"port.db_open"})):
+            found = self.look("ports", AccessServer(sockets=[("0.0.0.0:2379", "etcd", 90)], rows=[(90, ["etcd", *flag], "")], programs={"iptables -t filter -S": OPEN}))
+            self.assertEqual(set(found) | {q["id"] for q in self.last["questions"]}, expected)
+
+    def test_alma(self):
+        """Пакет fail2ban принёс бы firewalld, и после перезагрузки сайт бы закрылся."""
+        texts = {CONFIG: "PasswordAuthentication yes\n", "/etc/shadow": shadow(ivan="$6$a"), "/etc/os-release": 'ID="almalinux"\nID_LIKE="rhel centos fedora"\n'}
+        fix = self.fix("bruteforce", AccessServer(texts=texts), "ssh.no_guard")
+        self.assertOrder(fix, "`dnf install fail2ban-server`", "`banaction = nftables-multiport`")
 
     def test_docker_beside_the_firewall(self):
         shop = container("shop", "me/shop")
@@ -307,9 +349,10 @@ class AdviceTest(FindingsTest):
         sock = ["/var/run/docker.sock"]
         rows = [container("db", "postgres:16", [("5432/tcp", "0.0.0.0", 5432)]), container("adm", "adminer:5", [("8080/tcp", "0.0.0.0", 8089)]),
                 container("shop", "me/shop", [("3000/tcp", "0.0.0.0", 8088)], mounts=sock, log={}), container("vm", "me/vm", Privileged=True)]
-        fixes = [f["fix"] for name in ("ports", "containers") for f in self.report(AccessServer(rows), name)["findings"]]
+        fixes = {f["id"]: f["fix"] for name in ("ports", "containers") for f in self.report(AccessServer(rows), name)["findings"]}
         self.assertEqual(len(fixes), 6)
-        for fix in fixes:
+        self.assertIn("Пересоздавать контейнеры ради этого не нужно", fixes.pop("docker.logs"))
+        for fix in fixes.values():
             self.assertOrder(fix, "копия данных", "docker compose up -d")
 
     def test_not_a_word_about_being_reachable(self):
@@ -586,7 +629,7 @@ class FirewallTest(FindingsTest):
         self.assertEqual(self.look("firewall", both()), {"firewall.ipv6": ("low", ["IPv6"])})
         self.assertEqual(self.look("firewall", both([("*:3000", "node", 70)])), {"firewall.ipv6": ("high", ["IPv6"])})
         self.assertNotIn("ufw", self.last["findings"][0]["fix"])
-        self.look("firewall", both(texts={"/etc/ufw/ufw.conf": "ENABLED=yes\n"}))
+        self.look("firewall", both(texts={"/etc/ufw/ufw.conf": "ENABLED=yes\n", "/usr/sbin/ufw": ""}))
         fix = self.last["findings"][0]["fix"]
         self.assertLess(fix.index("IPV6=yes"), fix.index("`ufw allow 22/tcp`"))
         self.assertLess(fix.index("`ufw allow 22/tcp`"), fix.index("`ufw reload`"))
@@ -650,6 +693,8 @@ class ContainersTest(FindingsTest):
 
     def test_no_docker(self):
         self.assertEqual(self.look("containers", AccessServer()), {})
+        self.assertEqual(self.reasons(self.last), {}, "проверять нечего, и это не пробел в отчёте")
+        self.look("containers", AccessServer(programs={"docker --version": "Docker version 29", "docker": Skip("absent", "docker: служба не запущена")}))
         self.assertEqual(self.reasons(self.last), {"containers": "absent"})
 
 
@@ -686,7 +731,10 @@ class UpdatesTest(FindingsTest):
 
     def test_old_apt(self):
         """apt из Ubuntu 22.04 без временных файлов не работает, а писать на диск осмотр не даёт."""
-        refused, path = Skip("error", "apt-get хотел записать файл, осмотр ему не дал"), "/var/lib/update-notifier/updates-available"
+        def refused(args):
+            self.assertEqual(args, ("apt-get", "--version"), "и не пробуем: пустой временный файл он всё же создаст")
+            return "apt 2.4.15 (amd64)\n"
+        path = "/var/lib/update-notifier/updates-available"
         for text, level, detail, skipped in (
                 ("\n12 updates can be applied immediately.\n8 of these updates are standard security updates.\n", "high", "ждут: 8", {}),
                 ("1 update can be applied immediately.\n1 of these updates is a standard security update.\n", "high", "ждут: 1", {}),
@@ -724,7 +772,7 @@ class HostileTest(FindingsTest):
                     self.assertEqual({f["level"] for f in self.report(server, name)["findings"]} & {"crit"}, set())
 
     def test_nothing_is_there(self):
-        for name in self.NAMES:
+        for name in set(self.NAMES) - {"containers"}:
             server = AccessServer()
             server.texts, server.programs = {}, {}
             self.assertEqual(self.look(name, server), {}, name)

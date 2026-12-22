@@ -306,7 +306,7 @@ class InstallScriptTest(unittest.TestCase):
         s, n = re.subn(r"(release_signers\(\) \{\n\tcat <<'EOF'\n).*?EOF\n", lambda m: m.group(1) + "EOF\n", s, flags=re.S)
         self.assertEqual(n, 1, "release_signers")
         for old, new in (
-            ('[[ $EUID -eq 0 ]] || die "запустите через sudo"\n', ""),
+            ('[[ $EUID -eq 0 ]] || die_as not_root "запустите через sudo"\n', ""),
             ("\ncheck_os\n", "\n"),
             ("if ! installed_before; then\n", "if false; then\n"),
             ("DIR=/opt/airlok\n", "DIR=%s\n" % self.dir),

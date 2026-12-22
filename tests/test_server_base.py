@@ -39,6 +39,9 @@ def func(*names, src=SRC):
     return "\n".join(out)
 
 
+# Настоящие die и отметки install.sh; отметки идут в stdout, где их видно тесту.
+DIE = func("die", "install_mark", "die_as", src=INSTALL_SRC)
+MARKS = {"AIRLOK_INSTALL_FD": "1"}
 INSTALL_GIT = func("apt_reason", "apt_repair", "install_git", src=INSTALL_SRC)
 FUNC = func("apt_install", "apt_repair", "apt_reason", "apt_update", "apt_lists_fresh")
 # conf_set пишет через install -D, которого нет в BSD install на macOS.
@@ -81,7 +84,7 @@ class AptInstallTest(AptCase):
         script = ('source "$1"; eval "$2"; APT_LOG=$3 APT_LOCK_WAIT=$4 APT_STAMPS=("$5") APT_FRESH_MINUTES=10; sleep() { :; }; '
                   'apt_install certbot certbot; echo done')
         return subprocess.run(["bash", "-c", script, "bash", LIB, FUNC, self.log, str(wait), self.stamp], capture_output=True,
-                              text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+                              text=True, env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
     def fresh_stamp(self, age=0):
         os.makedirs(os.path.dirname(self.stamp), exist_ok=True)
@@ -133,6 +136,7 @@ class AptInstallTest(AptCase):
         out = self.install()
         self.assertEqual(out.returncode, 1)
         self.assertIn("занята другой установкой уже 10 мин", out.stderr)
+        self.assertTrue(out.stdout.endswith("fail apt_busy\n"), out.stdout)
         self.assertFalse([c for c in self.called() if c.startswith("apt-get")])
 
     def test_lock_taken_after_check_is_retried(self):
@@ -149,6 +153,7 @@ class AptInstallTest(AptCase):
         out = self.install(wait=0)
         self.assertEqual(out.returncode, 1)
         self.assertIn("занята другой установкой", out.stderr)
+        self.assertEqual(out.stdout, "fail apt_busy\n")
 
     def test_other_apt_failure_points_to_log(self):
         self.fake("python3", "exit 0")
@@ -156,6 +161,7 @@ class AptInstallTest(AptCase):
         out = self.install()
         self.assertEqual(out.returncode, 1)
         self.assertIn("не удалось установить certbot: пакеты не скачались", out.stderr)
+        self.assertEqual(out.stdout, "fail apt_failed\n")
         self.assertIn(self.log, out.stderr)
         self.assertEqual(len([c for c in self.called() if c.startswith("python3")]), 1, "сбой не из-за блокировки не повторяем")
 
@@ -197,9 +203,9 @@ class AptInstallTest(AptCase):
 
 class InstallGitTest(AptCase):
     def install(self, func=INSTALL_GIT):
-        script = 'die() { echo "$*" >&2; exit 1; }; sleep() { :; }; eval "$1"; install_git; echo done'
-        return subprocess.run(["bash", "-c", script, "bash", func], capture_output=True, text=True,
-                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+        script = 'sleep() { :; }; eval "$1"; install_git; echo done'
+        return subprocess.run(["bash", "-c", script, "bash", DIE + func], capture_output=True, text=True,
+                              env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
     def test_installs_when_apt_is_free(self):
         self.fake("apt-get", "exit 0")
@@ -219,12 +225,14 @@ class InstallGitTest(AptCase):
         out = self.install(func=INSTALL_GIT.replace("SECONDS + 600", "SECONDS"))
         self.assertEqual(out.returncode, 1)
         self.assertIn("занята другой установкой уже 10 мин", out.stderr)
+        self.assertTrue(out.stdout.endswith("fail apt_busy\n"), out.stdout)
 
     def test_other_failure_is_not_retried(self):
         self.fake("apt-get", "echo 'E: Failed to fetch'; exit 100")
         out = self.install()
         self.assertEqual(out.returncode, 1)
         self.assertIn("не удалось поставить git: пакеты не скачались", out.stderr)
+        self.assertEqual(out.stdout, "fail apt_failed\n")
         self.assertEqual(len(self.called()), 1)
 
 
@@ -250,7 +258,7 @@ class AptReasonTest(unittest.TestCase):
 
 class CheckServerTest(AptCase):
     """Проверки до установки: подходит ли сервер."""
-    SHARED = ("check_os", "check_resources", "port_busy", "apt_reason", "apt_repair")
+    SHARED = ("check_os", "check_resources", "port_program", "port_owner", "port_busy", "apt_reason", "apt_repair")
 
     def setUp(self):
         super().setUp()
@@ -270,14 +278,15 @@ class CheckServerTest(AptCase):
         self.fake("ss", "printf '%%s\\n' '%s'" % ss if ss else "exit 0")
 
     def check(self):
-        funcs = func("check_os", "check_resources", "port_busy", src=INSTALL_SRC).replace("/etc/os-release", self.root + "/os-release") \
+        funcs = func("check_os", "check_resources", "port_program", "port_owner", "port_busy", src=INSTALL_SRC).replace("/etc/os-release", self.root + "/os-release") \
             .replace("/proc/meminfo", self.root + "/meminfo").replace("/var/lib/airlok/setup-started", self.started)
-        script = 'set -euo pipefail; die() { echo "Ошибка: $*" >&2; exit 1; }; eval "$1"; check_os; check_resources; echo "$SERVER_FACTS"'
-        return subprocess.run(["bash", "-c", script, "bash", funcs], capture_output=True, text=True,
-                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+        script = 'set -euo pipefail; eval "$1"; check_os; check_resources; echo "$SERVER_FACTS"'
+        return subprocess.run(["bash", "-c", script, "bash", DIE + funcs], capture_output=True, text=True,
+                              env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
-    def refused(self, *parts):
+    def refused(self, code, *parts):
         out = self.check()
+        self.assertEqual(out.stdout, "fail %s\n" % code)
         self.assertEqual(out.returncode, 1, out.stdout)
         self.assertEqual(out.stderr.count("\n"), 1, "причина — одной строкой: " + out.stderr)
         for part in parts:
@@ -286,6 +295,10 @@ class CheckServerTest(AptCase):
     def test_same_functions_in_installer_and_recipe(self):
         for name in self.SHARED:
             self.assertEqual(func(name, src=INSTALL_SRC), func(name), name)
+        with open(LIB, encoding="utf-8") as f:
+            lib = f.read()
+        for name in ("install_mark", "die_as"):
+            self.assertEqual(func(name, src=INSTALL_SRC), func(name, src=lib), name)
 
     def test_good_server(self):
         out = self.check()
@@ -293,17 +306,17 @@ class CheckServerTest(AptCase):
 
     def test_other_system_is_named(self):
         self.os_release("debian", "12", "Debian GNU/Linux 12 (bookworm)")
-        self.refused("а здесь Debian GNU/Linux 12 (bookworm)", "переустановите")
+        self.refused("start/os_unsupported", "а здесь Debian GNU/Linux 12 (bookworm)", "переустановите")
         self.os_release("ubuntu", "20.04", "Ubuntu 20.04.6 LTS")
-        self.refused("а здесь Ubuntu 20.04.6 LTS")
+        self.refused("preflight/os_version", "а здесь Ubuntu 20.04.6 LTS")
         self.os_release("arch", "", "Arch Linux")
-        self.refused("а здесь Arch Linux")
+        self.refused("start/os_unsupported", "а здесь Arch Linux")
 
     def test_small_server(self):
         self.server(mem=480)
-        self.refused("а здесь 480 МБ", "увеличьте память")
+        self.refused("preflight/low_memory", "а здесь 480 МБ", "увеличьте память")
         self.server(disk=3000)
-        self.refused("а здесь 3000 МБ", "увеличьте диск")
+        self.refused("preflight/low_disk", "а здесь 3000 МБ", "увеличьте диск")
 
     def test_interrupted_install_does_not_fail_on_disk_it_used_itself(self):
         self.server(disk=3000)
@@ -312,18 +325,20 @@ class CheckServerTest(AptCase):
 
     def test_busy_port_names_program(self):
         line = 'LISTEN 0 511 %s 0.0.0.0:* users:(("%s",pid=812,fd=4),("%s",pid=813,fd=4))'
-        for prog, addr, want in (
-            ("apache2", "*:80", ("порт 80 ", "Apache", "systemctl disable --now apache2")),
-            ("caddy", "[::]:443", ("порт 443 ", "Caddy")),
-            ("docker-proxy", "0.0.0.0:80", ("контейнер Docker", "publish=80")),
-            ("xray-linux-amd6", "*:443", ("VPN (xray-linux-amd6)", "другой порт")),
-            ("lighttpd", "0.0.0.0:80", ("программа lighttpd",)),
+        for prog, owner, addr, want in (
+            ("apache2", "apache2", "*:80", ("порт 80 ", "Apache", "systemctl disable --now apache2")),
+            ("caddy", "caddy", "[::]:443", ("порт 443 ", "Caddy")),
+            ("docker-proxy", "docker-proxy", "0.0.0.0:80", ("контейнер Docker", "publish=80")),
+            ("xray-linux-amd6", "xray", "*:443", ("VPN (xray-linux-amd6)", "другой порт")),
+            ("3x-ui", "x-ui", "*:443", ("VPN (3x-ui)",)),
+            ("traefik", "traefik", "*:443", ("программа traefik",)),
+            ("lighttpd", "other", "0.0.0.0:80", ("программа lighttpd",)),
         ):
             self.server(ss=line % (addr, prog, prog))
-            self.refused(*want)
+            self.refused("preflight/ports_busy " + owner, *want)
             self.assertNotIn("pid=", self.check().stderr, "сырой вывод ss человеку не показываем")
         self.server(ss="LISTEN 0 511 0.0.0.0:80 0.0.0.0:*")
-        self.refused("другая программа", "ss -tlnp")
+        self.refused("preflight/ports_busy other", "другая программа", "ss -tlnp")
 
     def test_nginx_does_not_block(self):
         self.server(ss='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1,fd=6))')
@@ -337,10 +352,10 @@ class TokenTest(AptCase):
     def token(self, value, code=204, body=""):
         # curl печатает код ответа по -w, а свою ошибку — в stderr.
         self.fake("curl", "cat >'%s/stdin'; %s printf '\\n%s\\n'" % (os.path.dirname(self.bin), body, code))
-        script = ('set -euo pipefail; die() { echo "Ошибка: $*" >&2; exit 1; }; sleep() { :; }; eval "$1"; '
-                  'dashboard=https://d.ru token=$2; token_ok || die "$token_problem"')
-        return subprocess.run(["bash", "-c", script, "bash", func("token_ok", src=INSTALL_SRC), value], capture_output=True, text=True,
-                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+        script = ('set -euo pipefail; sleep() { :; }; eval "$1"; '
+                  'dashboard=https://d.ru token=$2; token_ok || die_as "$token_code" "$token_problem"')
+        return subprocess.run(["bash", "-c", script, "bash", DIE + func("token_ok", src=INSTALL_SRC), value], capture_output=True, text=True,
+                              env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
     def curls(self):
         return [c for c in self.called() if c.startswith("curl")] if os.path.exists(self.calls) else []
@@ -360,12 +375,14 @@ class TokenTest(AptCase):
             out = self.token(bad)
             self.assertEqual(out.returncode, 1, bad)
             self.assertIn("токен", out.stderr)
+            self.assertEqual(out.stdout, "fail %s\n" % ("token_format" if bad else "token_empty"))
         self.assertEqual(self.curls(), [])
 
     def test_rejected(self):
         out = self.token(self.GOOD, code=401)
         self.assertEqual(out.returncode, 1)
         self.assertIn("Выпустить новую команду", out.stderr)
+        self.assertEqual(out.stdout, "fail token_rejected\n")
         self.assertEqual(len(self.curls()), 1)
 
     def test_old_dashboard_and_its_failures_do_not_stop_install(self):
@@ -377,6 +394,7 @@ class TokenTest(AptCase):
         out = self.token(self.GOOD, code="000", body="echo 'curl: (6) Could not resolve host: d.ru' >&2;")
         self.assertEqual(out.returncode, 1)
         self.assertIn("не может связаться с дашбордом https://d.ru (curl: (6) Could not resolve host: d.ru)", out.stderr)
+        self.assertEqual(out.stdout, "fail dashboard_unreachable\n")
         self.assertEqual(len(self.curls()), 3)
 
 
@@ -556,9 +574,10 @@ class FirewallTest(AptCase):
         self.fake("ufw", '[[ $1 == status ]] && exit 0; [[ $1 == --force ]] || exit 0; printf "ERROR: problem running ufw-init\\niptables: No chain\\n" >&2; exit 1')
         script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=yes; firewall' % PORTABLE_WRITE
         out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "ufw_run"), self.conf], capture_output=True, text=True,
-                             env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+                             env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
         self.assertEqual(out.returncode, 1)
         self.assertIn("(ufw --force enable: iptables: No chain)", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail ufw_failed")
         self.assertIn("FIREWALL=off", out.stderr)
         self.assertFalse(os.path.exists(self.conf), "ufw не записан включённым: повторный запуск попробует снова")
 
@@ -611,7 +630,7 @@ class NginxTest(AptCase):
                   'NGINX_PENDING=$3 NGINX_DOWN="nginx не запускается"; web' % PORTABLE_WRITE)
         open(self.calls, "w").close()
         return subprocess.run(["bash", "-c", script, "bash", LIB, func("web", "nginx_test").replace("/etc/nginx", self.etc), self.pending],
-                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+                              capture_output=True, text=True, env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
     def test_rejected_config_is_explained_and_checked_again(self):
         bad = "echo 'nginx: [emerg] 51#51: unknown directive \"foo\" in /etc/nginx/sites-enabled/my:3' >&2; echo 'nginx: configuration file test failed' >&2; exit 1"
@@ -619,6 +638,7 @@ class NginxTest(AptCase):
             out = self.web(nginx=bad)
             self.assertEqual(out.returncode, 1, "повторный запуск не выдаёт непринятые настройки за готовые")
             self.assertIn('не принимает настройки (unknown directive "foo" in /etc/nginx/sites-enabled/my:3)', out.stderr)
+            self.assertEqual(out.stdout.splitlines()[-1], "fail nginx_config")
         self.assertEqual(self.web().returncode, 0)
         self.assertIn("systemctl reload-or-restart nginx", self.called())
         self.assertFalse(os.path.exists(self.pending))
@@ -629,6 +649,7 @@ class NginxTest(AptCase):
         out = self.web(systemctl="exit 1")
         self.assertEqual(out.returncode, 1)
         self.assertIn("nginx не запускается", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail nginx_config")
 
 
 class ExplainExitTest(unittest.TestCase):
@@ -715,7 +736,7 @@ class DockerDaemonTest(AptCase):
         funcs = func("docker_daemon", "docker_apply", "live_restore_on").replace("/etc/docker/daemon.json", self.path)
         script = 'source "$1"; eval "$2"; sleep() { :; }; FIRST_RUN=$3; docker_daemon'
         return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, "yes" if first_run else "no"], capture_output=True, text=True,
-                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"],
+                              env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"],
                                    "RELOADED": self.path + ".reloaded", **env})
 
     def write(self, conf):
@@ -752,6 +773,7 @@ class DockerDaemonTest(AptCase):
         out = self.run_daemon(RESTART_FAILS="1")
         self.assertEqual(out.returncode, 1)
         self.assertIn("вернули прежний", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail docker_start")
         self.assertEqual(self.read(), {"data-root": "/mnt/docker"})
 
     def test_running_containers_survive_via_live_restore(self):
@@ -795,7 +817,7 @@ class DockerPackagesTest(AptCase):
         funcs = func("pkg_installed", "apt_candidate", "docker_packages").replace("/snap/bin/docker", snap_docker)
         script = 'source "$1"; eval "$2"; docker_packages; echo "${DOCKER_PKGS[*]:-}|${DOCKER_NOTE}"'
         return subprocess.run([shutil.which("bash"), "-c", script, "bash", LIB, funcs],
-                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin, **env})
+                              capture_output=True, text=True, env={**os.environ, **MARKS, "PATH": self.bin, **env})
 
     def test_clean_server_gets_ubuntu_docker(self):
         self.assertEqual(self.packages().stdout, "docker.io docker-compose-v2 docker-buildx|docker\n")
@@ -808,6 +830,7 @@ class DockerPackagesTest(AptCase):
         out = self.packages(snap=True)
         self.assertEqual(out.returncode, 1)
         self.assertIn("Docker стоит из snap", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail docker_snap")
 
     def test_snap_docker_in_path_is_not_taken_for_own_docker(self):
         # Под sudo /snap/bin в PATH: snap-версия отвечает на command -v docker и умеет compose.
@@ -815,6 +838,7 @@ class DockerPackagesTest(AptCase):
         out = self.packages(snap=True)
         self.assertEqual(out.returncode, 1, out.stdout)
         self.assertIn("Docker стоит из snap", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail docker_snap")
 
     def test_snap_next_to_installed_docker_io_does_not_stop_update(self):
         self.docker()
@@ -854,12 +878,14 @@ class DockerPackagesTest(AptCase):
         out = self.packages(INSTALLED="docker-ce")
         self.assertEqual(out.returncode, 1)
         self.assertIn("docker-compose-plugin", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail docker_no_compose")
 
     def test_unknown_docker_without_compose(self):
         self.docker(works="")
         out = self.packages()
         self.assertEqual(out.returncode, 1)
         self.assertIn("Второй Docker рядом ставить не будем", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail docker_no_compose")
 
     def test_unknown_docker_with_compose(self):
         self.docker()

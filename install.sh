@@ -27,13 +27,17 @@
 # AIRLOK_SSH_CONFIRM=cli — установку запустил airlok CLI: вход по ключу он подтвердит сам,
 # просить человека открыть второе окно не нужно. Переменная, а не опция: старый install.sh её
 # просто не заметит, а неизвестную опцию отверг бы.
+# AIRLOK_INSTALL_ID — номер попытки из команды дашборда: с ним в дашборд уходит ход установки (report_start), без него
+# ничего не отправляется. AIRLOK_TELEMETRY=off — не отправлять и с ним.
 
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 
+DASHBOARD_RE='^https?://[A-Za-z0-9.-]+(:[0-9]+)?$'
 REPO=${AIRLOK_REPO:-https://github.com/airlok-sh/airlok}
 DIR=/opt/airlok
 SIGNERS_CONF=/etc/airlok/allowed_signers
+POLICY_CONF=/etc/airlok/policy.env
 
 # Открытые ключи подписи версий Airlok — те же, что в recipes/allowed_signers. Встроены в скрипт,
 # который отдаёт airlok.ru, а не берутся из клона: иначе новая версия из GitHub назначала бы
@@ -50,16 +54,158 @@ die() {
 	exit 1
 }
 
-# check_os — та ли система. Эта функция и четыре следующие слово в слово повторены в recipes/server-base.sh: рецептов
+# Ход установки для дашборда: на каком она шаге и по какой причине встала. install.sh и рецепты пишут отметки в канал
+# AIRLOK_INSTALL_FD, а отправляет их один фоновый процесс, поэтому установка сети не ждёт, а номер попытки не
+# достаётся ни рецептам, ни apt. install_mark и die_as слово в слово как в recipes/lib.sh, совпадение проверяет тест.
+install_mark() {
+	[[ -n ${AIRLOK_INSTALL_FD:-} ]] || return 0
+	{ printf '%s\n' "$*" >&"$AIRLOK_INSTALL_FD"; } 2>/dev/null || true
+}
+
+# die_as [ШАГ/]КОД СООБЩЕНИЕ — остановка, причину которой дашборд узнает по коду (docs/agent-api.md бэкенда).
+die_as() {
+	install_mark fail "$1"
+	die "${@:2}"
+}
+
+# report_start АРГУМЕНТЫ_УСТАНОВЩИКА… — начать отправку, если команду с номером попытки дал дашборд.
+report_start() {
+	local id=${AIRLOK_INSTALL_ID:-} dashboard=${1:-} strict=0 facts="" what tmp
+	unset AIRLOK_INSTALL_ID AIRLOK_INSTALL_FD
+	[[ ${AIRLOK_TELEMETRY:-on} == on && $id =~ ^[A-Z2-7]{26}$ && ${dashboard%/} =~ $DASHBOARD_RE ]] || return 0
+	command -v curl >/dev/null || return 0
+	# До разбора опций: в строгом режиме лишнее не должно уйти и тогда, когда сама команда с ошибкой. Какой режим
+	# записан, не разбираем: файл мог быть испорчен.
+	if [[ -e $POLICY_CONF || -L $POLICY_CONF || " $* " == *" --strict"* || " $* " == *" --allow-repo"* ]]; then
+		strict=1 what="только шаг и код ошибки"
+	else
+		facts=$(report_facts) || facts=""
+		what="шаг, его длительность, код ошибки, систему, объём памяти и диска и какая программа заняла порт"
+	fi
+	# /run — в памяти: канал создаётся и на переполненном диске.
+	tmp=$(mktemp -d /run/airlok-install.XXXXXX 2>/dev/null || mktemp -d 2>/dev/null) || return 0
+	if ! { mkfifo -m 600 "$tmp/marks" && exec 7<>"$tmp/marks"; } 2>/dev/null; then
+		rm -rf "$tmp"
+		return 0
+	fi
+	rm -rf "$tmp"
+	echo "Сообщаем Airlok ход установки, чтобы было видно, где она останавливается: ${what}. Не отправлять: выполните export AIRLOK_TELEMETRY=off и запустите ту же команду"
+	export AIRLOK_INSTALL_FD=7
+	(report_loop "$id" "${dashboard%/}/install/v1/events" "$(date +%s)" "$strict" "$facts") </dev/null >/dev/null 2>&1 &
+	REPORT_PID=$!
+	trap report_finish EXIT
+	# Коды — как у bash, убитого этим сигналом. Без своих trap код в EXIT остаётся от предыдущей команды, а при
+	# закрытом терминале bash 5.2 и новее обрывает и сам EXIT. На TERM trap нет: он ждал бы конца текущей команды.
+	trap 'exit 130' INT
+	trap 'exit 129' HUP
+}
+
+# report_facts — система, память и диск полями JSON; непонятное значение не отправляем.
+report_facts() {
+	local id version mem disk out=""
+	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || id=""
+	version=$(. /etc/os-release 2>/dev/null && echo "${VERSION_ID:-}") || version=""
+	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null) || mem=""
+	disk=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}') || disk=""
+	if [[ $id =~ ^[a-z0-9._-]{1,32}$ ]]; then
+		out+=",\"os\":\"${id}\""
+		[[ ! $version =~ ^[0-9]{1,4}(\.[0-9]{1,4}){0,2}$ ]] || out+=",\"os_version\":\"${version}\""
+	fi
+	[[ ! $mem =~ ^[0-9]{1,9}$ ]] || out+=",\"mem_mb\":${mem}"
+	[[ ! $disk =~ ^[0-9]{1,9}$ ]] || out+=",\"disk_mb\":${disk}"
+	echo "$out"
+}
+
+# report_loop НОМЕР АДРЕС ЗАПУСК СТРОГИЙ СВЕДЕНИЯ — читать отметки «step ШАГ», «fail [ШАГ/]КОД [ПРОГРАММА]», «connected»
+# и «end КОД_ВЫХОДА» и отправлять события. Работает, пока жива установка.
+report_loop() {
+	local id=$1 url=$2 run=$3 strict=$4 facts=$5 what value extra step="" reason="" owner="" connected=0 began=0 sent=0 i
+	set +e
+	trap '' HUP INT TERM
+	while :; do
+		if ! read -r -t 5 what value extra <&7; then
+			if kill -0 $$ 2>/dev/null; then
+				# Долгая установка подаёт признаки жизни, но не зависшая навсегда и не та, что ждёт токен от человека.
+				((connected || SECONDS - sent < 45 || SECONDS - began > 1800)) || [[ -z $step || $step == token ]] || report_send started
+				continue
+			fi
+			# Установщик пропал, не простившись, — его убили.
+			what=end value=143
+		fi
+		case $what in
+		step)
+			[[ $value =~ ^[a-z]+$ && $value != "$step" ]] || continue
+			[[ -z $step ]] || report_send "done"
+			step=$value began=$SECONDS reason="" owner=""
+			report_send started
+			;;
+		fail) reason=$value owner=$extra ;;
+		connected)
+			report_send "done"
+			connected=1
+			;;
+		end) break ;;
+		esac
+	done
+	if ((!connected)); then
+		case $reason in
+		*/*) step=${reason%%/*} reason=${reason#*/} ;;
+		"")
+			# 0 до подключения — установку оборвал TERM; 141 — пропал терминал, в который она писала.
+			case $value in 0 | 129 | 130 | 141 | 143) reason=interrupted ;; *) reason=unknown ;; esac
+			;;
+		esac
+		# Своего кода у занятого apt на этом шаге нет.
+		[[ $step/$reason != certbot/apt_busy ]] || reason=apt_failed
+		report_send failed "$reason"
+	fi
+	for ((i = 0; i < 28; i++)); do
+		[[ -n $(jobs -rp) ]] || return 0
+		sleep 0.1
+	done
+	# shellcheck disable=SC2046
+	kill -KILL $(jobs -rp) 2>/dev/null
+}
+
+# report_send СТАТУС [КОД] — отправить событие и не ждать ответа. Тело — через stdin: в нём номер попытки, а аргументы
+# видны в ps.
+report_send() {
+	local body="{\"install_id\":\"${id}\",\"run\":${run},\"step\":\"${step}\",\"status\":\"$1\""
+	[[ -z ${2:-} ]] || body+=",\"reason\":\"$2\""
+	if ((!strict)); then
+		# Отрицательной длительность бывает на новом сервере, где часы только что перевели.
+		[[ $1 == started ]] || ((SECONDS < began)) || body+=",\"duration_sec\":$((SECONDS - began))"
+		[[ ${2:-} != ports_busy || -z $owner ]] || body+=",\"port_owner\":\"${owner}\""
+		body+=$facts
+	fi
+	curl -s -o /dev/null --max-time 3 -H 'Content-Type: application/json' --data-binary @- "$url" <<<"${body}}" &
+	sent=$SECONDS
+}
+
+report_finish() {
+	local code=$? i
+	# sudo при обрыве связи шлёт HUP и сразу TERM, а человек жмёт Ctrl+C дважды: второй сигнал не должен оборвать итог.
+	trap '' INT HUP TERM
+	install_mark end "$code"
+	# Отправитель выходит сам не позже чем через 3 с; предел — на случай, если он завис.
+	for ((i = 0; i < 35; i++)); do
+		kill -0 "$REPORT_PID" 2>/dev/null || return 0
+		sleep 0.1
+	done
+	kill -KILL "$REPORT_PID" 2>/dev/null || true
+}
+
+# check_os — та ли система. Эта функция и шесть следующих слово в слово повторены в recipes/server-base.sh: рецептов
 # ещё нет, а отказать надо сразу, до вопроса о токене. Совпадение проверяет тест.
 check_os() {
-	local id name
+	local id name code=start/os_unsupported
 	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}-${VERSION_ID:-}") || id=""
 	case $id in
 	ubuntu-22.04 | ubuntu-24.04 | ubuntu-26.04) OS_VERSION=${id#ubuntu-} ;;
 	*)
 		name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
-		die "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
+		[[ $id != ubuntu-* ]] || code=preflight/os_version
+		die_as "$code" "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
 		;;
 	esac
 }
@@ -69,20 +215,36 @@ check_resources() {
 	local mem disk busy
 	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
 	disk=$(df -Pm / | awk 'NR==2{print $4}')
-	((mem >= 700)) || die "нужно хотя бы 1 ГБ памяти, а здесь ${mem} МБ: увеличьте память в панели хостера и запустите команду ещё раз"
+	((mem >= 700)) || die_as preflight/low_memory "нужно хотя бы 1 ГБ памяти, а здесь ${mem} МБ: увеличьте память в панели хостера и запустите команду ещё раз"
 	# Оборванная установка уже заняла место пакетами и swap: повторный запуск из-за этого не отказывает.
 	((disk >= 5000)) || [[ -e /var/lib/airlok/setup-started ]] ||
-		die "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
+		die_as preflight/low_disk "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
 	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | grep -v '"nginx"' || true)
-	[[ -z $busy ]] || die "$(port_busy "$busy")"
+	[[ -z $busy ]] || die_as "preflight/ports_busy $(port_owner "$busy")" "$(port_busy "$busy")"
 	SERVER_FACTS="Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
+}
+
+# port_program СТРОКИ_SS — имя программы, которая заняла порт.
+port_program() { sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' <<<"$1"; }
+
+# port_owner СТРОКИ_SS — она же для дашборда: только из короткого списка, чужих имён он не получает.
+port_owner() {
+	case $(port_program "$1") in
+	apache2) echo apache2 ;;
+	caddy) echo caddy ;;
+	traefik) echo traefik ;;
+	docker-proxy) echo docker-proxy ;;
+	x-ui | 3x-ui) echo x-ui ;;
+	xray*) echo xray ;;
+	*) echo other ;;
+	esac
 }
 
 # port_busy СТРОКИ_SS — кто занял порт сайтов и что с этим делать.
 port_busy() {
 	local port prog who
 	port=$(awk 'NR==1{n=split($4, a, ":"); print a[n]}' <<<"$1")
-	prog=$(sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' <<<"$1")
+	prog=$(port_program "$1")
 	case $prog in
 	apache2) who="веб-сервер Apache. Если он не нужен, выключите его: sudo systemctl disable --now apache2" ;;
 	caddy) who="веб-сервер Caddy. Если он не нужен, выключите его: sudo systemctl disable --now caddy" ;;
@@ -123,16 +285,18 @@ installed_before() {
 	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e /etc/airlok/dashboard.env || -e /etc/airlok/server.env ]]
 }
 
-# token_ok — годится ли токен из $token; нет — причина в $token_problem. Проверяем до установки, чтобы
+# token_ok — годится ли токен из $token; нет — причина в $token_problem и её код в $token_code. Проверяем до установки, чтобы
 # опечатка не всплыла через десять минут. Дашборд без этой ручки отвечает 404: отказ — только 401, а
 # окончательно токен проверит notify.sh.
 token_ok() {
 	local out code attempt
 	if [[ -z $token ]]; then
+		token_code=token_empty
 		token_problem="нет токена агента: вставьте токен из дашборда, когда установщик спросит"
 		return 1
 	fi
 	if [[ ! $token =~ ^airlok_srv_[A-Za-z0-9_-]{20,}$ ]]; then
+		token_code=token_format
 		token_problem="это не похоже на токен агента: он начинается с airlok_srv_ и показан в дашборде под командой установки. Скопируйте его целиком"
 		return 1
 	fi
@@ -146,8 +310,9 @@ header = \"Authorization: Bearer ${token}\"") || true
 		sleep 2
 	done
 	case $code in
-	000) die "сервер не может связаться с дашбордом ${dashboard} ($(grep -m1 '^curl:' <<<"$out" || echo "нет ответа")): проверьте на сервере интернет и DNS и запустите команду ещё раз" ;;
+	000) die_as dashboard_unreachable "сервер не может связаться с дашбордом ${dashboard} ($(grep -m1 '^curl:' <<<"$out" || echo "нет ответа")): проверьте на сервере интернет и DNS и запустите команду ещё раз" ;;
 	401)
+		token_code=token_rejected
 		token_problem="дашборд не принял токен: сервер удалён или ему уже выпустили новый токен. Возьмите новый в дашборде: «Серверы» → «Что делать» → «Выпустить новую команду»"
 		return 1
 		;;
@@ -162,9 +327,9 @@ install_git() {
 	while ! out=$(export LC_ALL=C.UTF-8; { apt-get update -qq && { apt_repair || true; } && apt-get install -y -qq git; } 2>&1); do
 		if ! grep -qE 'Could not get lock|dpkg frontend lock|locked by another process' <<<"$out"; then
 			tail -20 <<<"$out" >&2
-			die "не удалось поставить git: $(apt_reason "$out")"
+			die_as apt_failed "не удалось поставить git: $(apt_reason "$out")"
 		fi
-		((SECONDS < deadline)) || die "система занята другой установкой уже 10 мин (часто это автообновления). Ничего не сломалось: подождите несколько минут и запустите команду ещё раз"
+		((SECONDS < deadline)) || die_as apt_busy "система занята другой установкой уже 10 мин (часто это автообновления). Ничего не сломалось: подождите несколько минут и запустите команду ещё раз"
 		((told)) || echo "  система занята другой установкой (часто это автообновления), ждём…"
 		told=1
 		sleep 5
@@ -190,7 +355,7 @@ latest_signed() {
 	return 1
 }
 
-repo_failed() { die "не удалось скачать Airlok из ${REPO} (${1%%$'\n'*}): проверьте, что GitHub открывается с сервера (curl -I https://github.com), и запустите команду ещё раз"; }
+repo_failed() { die_as github_unreachable "не удалось скачать Airlok из ${REPO} (${1%%$'\n'*}): проверьте, что GitHub открывается с сервера (curl -I https://github.com), и запустите команду ещё раз"; }
 
 # Ключи на сервере не трогаем: их могла сменить подписанная версия, вышедшая после этого скрипта.
 install_signers() {
@@ -207,17 +372,17 @@ install_signers() {
 fresh_clone() {
 	local tmp=$DIR.new rev out
 	rmdir "$DIR" 2>/dev/null || true
-	[[ ! -e $DIR ]] || die "${DIR} уже есть, но это не git-клон: уберите его (sudo mv ${DIR} ${DIR}.old) и запустите команду ещё раз"
+	[[ ! -e $DIR ]] || die_as dir_not_git "${DIR} уже есть, но это не git-клон: уберите его (sudo mv ${DIR} ${DIR}.old) и запустите команду ещё раз"
 	rm -rf "$tmp"
-	if ! has_signers "$SIGNERS_CONF"; then
-		out=$(git clone -q --depth 1 "$REPO" "$tmp" 2>&1) || { rm -rf "$tmp"; repo_failed "$out"; }
-	else
+	if has_signers "$SIGNERS_CONF"; then
 		out=$(git clone -q --depth 50 --no-checkout "$REPO" "$tmp" 2>&1) || { rm -rf "$tmp"; repo_failed "$out"; }
 		if ! rev=$(latest_signed "$tmp" HEAD); then
 			rm -rf "$tmp"
-			die "в ${REPO} нет версии, подписанной ключом Airlok, и ставить её нельзя. Напишите в поддержку: https://app.airlok.ru/support"
+			die_as bad_signature "в ${REPO} нет версии, подписанной ключом Airlok, и ставить её нельзя. Напишите в поддержку: https://app.airlok.ru/support"
 		fi
 		git -C "$tmp" reset -q --hard "$rev"
+	else
+		out=$(git clone -q --depth 1 "$REPO" "$tmp" 2>&1) || { rm -rf "$tmp"; repo_failed "$out"; }
 	fi
 	mv "$tmp" "$DIR"
 }
@@ -234,14 +399,16 @@ update_clone() {
 	git -C "$DIR" merge -q --ff-only "$rev" || die "не удалось обновить ${DIR}: есть локальные правки? git -C ${DIR} status"
 }
 
-[[ $EUID -eq 0 ]] || die "запустите через sudo"
+report_start "$@" || true
+install_mark step start
+[[ $EUID -eq 0 ]] || die_as not_root "запустите через sudo"
 check_os
 
 dashboard=""
 if [[ -n ${1:-} && ${1:-} != --* ]]; then
 	dashboard=${1%/}
 	shift
-	[[ $dashboard =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "адрес дашборда — без пути, например https://app.airlok.ru, а здесь ${dashboard}"
+	[[ $dashboard =~ $DASHBOARD_RE ]] || die_as bad_option "адрес дашборда — без пути, например https://app.airlok.ru, а здесь ${dashboard}"
 fi
 letsencrypt=0 le_email="" keys_only=0 strict=0 allow=() ai="" ai_opts=()
 grep -qx 'AIRLOK_MODE=strict' /etc/airlok/policy.env 2>/dev/null && strict=1
@@ -258,36 +425,38 @@ while (($#)); do
 	--no-firewall) export AIRLOK_FIREWALL=off ;;
 	--strict) strict=1 ;;
 	--allow-repo)
-		[[ -n ${2:-} ]] || die "после --allow-repo нужен репозиторий"
+		[[ -n ${2:-} ]] || die_as bad_option "после --allow-repo нужен репозиторий"
 		allow+=(--allow-repo "$2")
 		shift
 		;;
 	--ai)
-		[[ ${2:-} =~ ^(claude|codex|gemini)(,(claude|codex|gemini))*$ ]] || die "после --ai — список через запятую: claude, codex, gemini"
+		[[ ${2:-} =~ ^(claude|codex|gemini)(,(claude|codex|gemini))*$ ]] || die_as bad_option "после --ai — список через запятую: claude, codex, gemini"
 		ai=$2
 		shift
 		;;
 	--ai-sudo) ai_opts+=(--sudo) ;;
 	--ai-bypass) ai_opts+=(--bypass) ;;
-	*) die "неизвестная опция: $1" ;;
+	*) die_as bad_option "неизвестная опция: $1" ;;
 	esac
 	shift
 done
-((strict || !${#allow[@]})) || die "--allow-repo работает только вместе с --strict"
-[[ -n $ai || ${#ai_opts[@]} -eq 0 ]] || die "--ai-sudo и --ai-bypass работают только вместе с --ai"
+((strict || !${#allow[@]})) || die_as bad_option "--allow-repo работает только вместе с --strict"
+[[ -n $ai || ${#ai_opts[@]} -eq 0 ]] || die_as bad_option "--ai-sudo и --ai-bypass работают только вместе с --ai"
 # Проверяем до установки: опечатка в email не должна обнаружиться через десять минут.
 if [[ -n $le_email && ! $le_email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
-	die "это не похоже на email: ${le_email}"
+	die_as bad_option "это не похоже на email: ${le_email}"
 fi
 
+install_mark step preflight
 if ! installed_before; then
 	echo "→ Проверяем сервер"
 	check_resources
 	echo "  ✓ ${SERVER_FACTS}"
 fi
 
-token="" token_problem=""
+token="" token_problem="" token_code=""
 if [[ -n $dashboard ]]; then
+	install_mark step token
 	# Токен читаем до apt: дальше stdin может понадобиться другим программам.
 	if [[ -t 0 ]]; then
 		for attempt in 1 2 3; do
@@ -295,16 +464,17 @@ if [[ -n $dashboard ]]; then
 			echo
 			token=${token//[[:space:]]/}
 			token_ok && break
-			((attempt < 3)) || die "$token_problem"
+			((attempt < 3)) || die_as "$token_code" "$token_problem"
 			echo "  ${token_problem}"
 		done
 	else
 		read -r token || true
 		token=${token//[[:space:]]/}
-		token_ok || die "$token_problem"
+		token_ok || die_as "$token_code" "$token_problem"
 	fi
 fi
 
+install_mark step fetch
 if ! command -v git >/dev/null; then
 	echo "→ Ставим git"
 	install_git
@@ -321,20 +491,31 @@ else
 	fresh_clone
 fi
 
+install_mark step packages
 "$DIR/recipes/server-base.sh" --skip-ssh
 
 # До подключения к дашборду: агент не должен успеть выполнить ни одной лишней команды.
 if ((strict)); then
-	python3 "$DIR/recipes/strict.py" enable "${allow[@]}"
+	python3 "$DIR/recipes/strict.py" enable "${allow[@]}" || {
+		code=$?
+		# Разбирает --allow-repo он, поэтому опечатка в репозитории всплывает только здесь.
+		install_mark fail start/bad_option
+		exit "$code"
+	}
 fi
 
 if ((letsencrypt)); then
+	install_mark step certbot
 	"$DIR/recipes/server-base.sh" letsencrypt ${le_email:+"$le_email"}
 fi
 
 if [[ -n $dashboard ]]; then
+	install_mark step connect
 	printf '%s\n' "$token" | "$DIR/recipes/notify.sh" dashboard "$dashboard"
+	install_mark connected
 fi
+# Сервер подключён: сбой ИИ-агента или SSH ниже — уже не сбой установки.
+export -n AIRLOK_INSTALL_FD
 
 # После подключения к дашборду: ИИ-агент ставится несколько минут и может не встать (Anthropic и
 # OpenAI не пускают серверы из России), а сервер к этому времени уже должен быть на связи.

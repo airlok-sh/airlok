@@ -33,6 +33,19 @@ die() {
 	exit 1
 }
 
+# install_mark ОТМЕТКА — ход установки для дашборда: install.sh передаёт канал в AIRLOK_INSTALL_FD и отправляет сам, а без
+# него (обновление, запуск руками) отметки никуда не пишутся.
+install_mark() {
+	[[ -n ${AIRLOK_INSTALL_FD:-} ]] || return 0
+	{ printf '%s\n' "$*" >&"$AIRLOK_INSTALL_FD"; } 2>/dev/null || true
+}
+
+# die_as [ШАГ/]КОД СООБЩЕНИЕ — остановка, причину которой дашборд узнает по коду (docs/agent-api.md бэкенда).
+die_as() {
+	install_mark fail "$1"
+	die "${@:2}"
+}
+
 # watch_exit — объяснить остановку: под set -e скрипт может закончиться и без die, а Ctrl+C и обрыв SSH
 # молчат, и человек не узнал бы, на чём всё встало и что делать дальше.
 watch_exit() {

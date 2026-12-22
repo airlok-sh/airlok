@@ -40,16 +40,17 @@ installed_before() {
 	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e $DASHBOARD_CONF || -e $SERVER_CONF ]]
 }
 
-# check_os — та ли система. Эта функция и четыре следующие слово в слово повторены в install.sh: там
+# check_os — та ли система. Эта функция и шесть следующих слово в слово повторены в install.sh: там
 # рецептов ещё нет, а отказать надо сразу, до вопроса о токене. Совпадение проверяет тест.
 check_os() {
-	local id name
+	local id name code=start/os_unsupported
 	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}-${VERSION_ID:-}") || id=""
 	case $id in
 	ubuntu-22.04 | ubuntu-24.04 | ubuntu-26.04) OS_VERSION=${id#ubuntu-} ;;
 	*)
 		name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
-		die "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
+		[[ $id != ubuntu-* ]] || code=preflight/os_version
+		die_as "$code" "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
 		;;
 	esac
 }
@@ -59,20 +60,36 @@ check_resources() {
 	local mem disk busy
 	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
 	disk=$(df -Pm / | awk 'NR==2{print $4}')
-	((mem >= 700)) || die "нужно хотя бы 1 ГБ памяти, а здесь ${mem} МБ: увеличьте память в панели хостера и запустите команду ещё раз"
+	((mem >= 700)) || die_as preflight/low_memory "нужно хотя бы 1 ГБ памяти, а здесь ${mem} МБ: увеличьте память в панели хостера и запустите команду ещё раз"
 	# Оборванная установка уже заняла место пакетами и swap: повторный запуск из-за этого не отказывает.
 	((disk >= 5000)) || [[ -e /var/lib/airlok/setup-started ]] ||
-		die "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
+		die_as preflight/low_disk "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
 	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | grep -v '"nginx"' || true)
-	[[ -z $busy ]] || die "$(port_busy "$busy")"
+	[[ -z $busy ]] || die_as "preflight/ports_busy $(port_owner "$busy")" "$(port_busy "$busy")"
 	SERVER_FACTS="Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
+}
+
+# port_program СТРОКИ_SS — имя программы, которая заняла порт.
+port_program() { sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' <<<"$1"; }
+
+# port_owner СТРОКИ_SS — она же для дашборда: только из короткого списка, чужих имён он не получает.
+port_owner() {
+	case $(port_program "$1") in
+	apache2) echo apache2 ;;
+	caddy) echo caddy ;;
+	traefik) echo traefik ;;
+	docker-proxy) echo docker-proxy ;;
+	x-ui | 3x-ui) echo x-ui ;;
+	xray*) echo xray ;;
+	*) echo other ;;
+	esac
 }
 
 # port_busy СТРОКИ_SS — кто занял порт сайтов и что с этим делать.
 port_busy() {
 	local port prog who
 	port=$(awk 'NR==1{n=split($4, a, ":"); print a[n]}' <<<"$1")
-	prog=$(sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' <<<"$1")
+	prog=$(port_program "$1")
 	case $prog in
 	apache2) who="веб-сервер Apache. Если он не нужен, выключите его: sudo systemctl disable --now apache2" ;;
 	caddy) who="веб-сервер Caddy. Если он не нужен, выключите его: sudo systemctl disable --now caddy" ;;
@@ -133,7 +150,7 @@ apt_install() {
 	busy="система занята другой установкой уже $((APT_LOCK_WAIT / 60)) мин (часто это автообновления). Ничего не сломалось: подождите несколько минут и запустите команду ещё раз"
 	apt_lists_fresh && fresh=1
 	while :; do
-		python3 "$RECIPES_DIR/osupdates.py" wait-lock "$((deadline - SECONDS))" || [[ $? != 3 ]] || die "$busy"
+		python3 "$RECIPES_DIR/osupdates.py" wait-lock "$((deadline - SECONDS))" || [[ $? != 3 ]] || die_as apt_busy "$busy"
 		{ { ((fresh)) || apt_update; } && { apt_repair || true; } && apt-get install -y -qq "$@"; } >"$APT_LOG" 2>&1 && return 0
 		if ! grep -qE 'Could not get lock|dpkg frontend lock|locked by another process' "$APT_LOG"; then
 			# Пакета могло не оказаться в недавних, но уже устаревших списках: один раз — с их обновлением.
@@ -142,9 +159,9 @@ apt_install() {
 				continue
 			fi
 			tail -20 "$APT_LOG" >&2
-			die "не удалось установить ${what}: $(apt_reason "$(tail -40 "$APT_LOG")"). Полный лог: ${APT_LOG}"
+			die_as apt_failed "не удалось установить ${what}: $(apt_reason "$(tail -40 "$APT_LOG")"). Полный лог: ${APT_LOG}"
 		fi
-		((SECONDS < deadline)) || die "$busy"
+		((SECONDS < deadline)) || die_as apt_busy "$busy"
 		sleep 5
 	done
 }
@@ -173,7 +190,7 @@ docker_packages() {
 	if pkg_installed docker-ce; then
 		DOCKER_NOTE="Docker CE оставлен как был"
 		if ! docker compose version >/dev/null 2>&1; then
-			apt_candidate docker-compose-plugin || die "у Docker CE нет docker compose, а пакета docker-compose-plugin в источниках apt не нашлось: поставьте его и запустите команду ещё раз"
+			apt_candidate docker-compose-plugin || die_as docker_no_compose "у Docker CE нет docker compose, а пакета docker-compose-plugin в источниках apt не нашлось: поставьте его и запустите команду ещё раз"
 			DOCKER_PKGS+=(docker-compose-plugin)
 		fi
 		# Без buildx сборка по Dockerfile идёт старым сборщиком, поэтому его отсутствие не ошибка.
@@ -184,7 +201,7 @@ docker_packages() {
 	fi
 	# snap смотрим до command -v docker: под sudo /snap/bin есть в PATH, и snap-версию нашло бы как «свой» Docker.
 	if [[ -e /snap/bin/docker ]] && ! pkg_installed docker.io; then
-		die "Docker стоит из snap, а Airlok работает с Docker из apt. Второй Docker рядом ставить не будем: перенесите контейнеры и уберите snap-версию (sudo snap remove docker) или возьмите чистый сервер"
+		die_as docker_snap "Docker стоит из snap, а Airlok работает с Docker из apt. Второй Docker рядом ставить не будем: перенесите контейнеры и уберите snap-версию (sudo snap remove docker) или возьмите чистый сервер"
 	fi
 	if pkg_installed docker.io || ! command -v docker >/dev/null; then
 		# Рядом с уже стоящим docker.io snap-версия ничего нового не добавляет, и ночное обновление
@@ -195,7 +212,7 @@ docker_packages() {
 		DOCKER_PKGS=(docker.io docker-compose-v2 docker-buildx)
 		return
 	fi
-	docker compose version >/dev/null 2>&1 || die "Docker на сервере поставлен не из пакетов docker.io или docker-ce и без docker compose. Второй Docker рядом ставить не будем: добавьте к нему docker compose или возьмите чистый сервер"
+	docker compose version >/dev/null 2>&1 || die_as docker_no_compose "Docker на сервере поставлен не из пакетов docker.io или docker-ce и без docker compose. Второй Docker рядом ставить не будем: добавьте к нему docker compose или возьмите чистый сервер"
 	DOCKER_NOTE="Docker оставлен как был"
 }
 
@@ -250,6 +267,7 @@ make_swap() { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap -q /swa
 # сами: data-root, зеркала и прочие ключи человека остаются. Битый файл не трогаем.
 docker_daemon() {
 	step "Docker"
+	install_mark step docker
 	local conf=/etc/docker/daemon.json backup="" added="" rc=0 containers args=()
 	args+=("--dockerd-flags=$(systemctl show docker.service -p ExecStart --value 2>/dev/null || true)")
 	[[ $(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null) == active ]] && args+=(--swarm)
@@ -271,7 +289,7 @@ docker_daemon() {
 			if [[ -n $backup ]]; then cp -p "$backup" "$conf"; else rm -f "$conf"; fi
 			rm -f "$backup"
 			systemctl restart docker || true
-			die "Docker не запустился с дополненным ${conf}, вернули прежний; подробности: journalctl -u docker"
+			die_as docker_start "Docker не запустился с дополненным ${conf}, вернули прежний; подробности: journalctl -u docker"
 		fi
 		ok "в ${conf} дописано: ${added}; остальные настройки не тронуты"
 		;;
@@ -284,7 +302,7 @@ docker_daemon() {
 	esac
 	rm -f "$backup"
 	systemctl enable --now docker >/dev/null 2>&1 ||
-		die "Docker не запускается: посмотрите причину (sudo journalctl -u docker -n 30), исправьте и запустите команду ещё раз"
+		die_as docker_start "Docker не запускается: посмотрите причину (sudo journalctl -u docker -n 30), исправьте и запустите команду ещё раз"
 }
 
 # docker_apply — применить новый daemon.json. Перезапуск Docker без live-restore останавливает
@@ -332,6 +350,7 @@ hub_check() {
 # включён, off — выключен.
 firewall() {
 	step "Файрвол"
+	install_mark step firewall
 	local state ports port
 	state=$(conf_value "$SERVER_CONF" FIREWALL)
 	if [[ $(ufw status 2>/dev/null) == "Status: active"* ]]; then
@@ -365,7 +384,7 @@ firewall() {
 ufw_run() {
 	local out
 	out=$(ufw "$@" 2>&1) && return 0
-	die "файрвол ufw не настроился (ufw $*: ${out##*$'\n'}), так бывает на OpenVZ и LXC. Возьмите сервер с KVM или продолжите без ufw: выполните echo FIREWALL=off | sudo tee -a ${SERVER_CONF} и запустите команду ещё раз"
+	die_as ufw_failed "файрвол ufw не настроился (ufw $*: ${out##*$'\n'}), так бывает на OpenVZ и LXC. Возьмите сервер с KVM или продолжите без ufw: выполните echo FIREWALL=off | sudo tee -a ${SERVER_CONF} и запустите команду ещё раз"
 }
 
 bruteforce() {
@@ -388,6 +407,7 @@ bruteforce() {
 
 web() {
 	step "nginx"
+	install_mark step nginx
 	local changed=no
 	nginx_lock
 	# Прошлый запуск записал настройки, но nginx их не принял или не успел перечитать.
@@ -436,10 +456,10 @@ EOF
 	if [[ $changed == yes ]]; then
 		mkdir -p "${NGINX_PENDING%/*}" && touch "$NGINX_PENDING"
 		nginx_test
-		systemctl reload-or-restart nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
+		systemctl reload-or-restart nginx >/dev/null 2>&1 || die_as nginx_config "$NGINX_DOWN"
 		rm -f "$NGINX_PENDING"
 	fi
-	systemctl enable --now nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
+	systemctl enable --now nginx >/dev/null 2>&1 || die_as nginx_config "$NGINX_DOWN"
 	nginx_unlock
 	ok "версия скрыта, общие заголовки безопасности готовы${default}"
 }
@@ -449,7 +469,7 @@ nginx_test() {
 	out=$(nginx -t -q 2>&1) && return 0
 	local re='\[emerg\] ([0-9]+#[0-9]+: )?(.*)'
 	[[ $out =~ $re ]] && out=${BASH_REMATCH[2]}
-	die "nginx не принимает настройки (${out%%$'\n'*}): исправьте названный файл, проверьте командой sudo nginx -t и запустите команду ещё раз"
+	die_as nginx_config "nginx не принимает настройки (${out%%$'\n'*}): исправьте названный файл, проверьте командой sudo nginx -t и запустите команду ещё раз"
 }
 
 # default_site_pristine — сайт по умолчанию такой, каким его поставил пакет nginx, и отдаёт только

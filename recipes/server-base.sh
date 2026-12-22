@@ -269,6 +269,7 @@ docker_daemon() {
 	step "Docker"
 	install_mark step docker
 	local conf=/etc/docker/daemon.json backup="" added="" rc=0 containers args=()
+	docker_socket
 	args+=("--dockerd-flags=$(systemctl show docker.service -p ExecStart --value 2>/dev/null || true)")
 	[[ $(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null) == active ]] && args+=(--swarm)
 	containers=$(docker ps -aq 2>/dev/null) || containers=unknown
@@ -288,7 +289,9 @@ docker_daemon() {
 		if ! docker_apply; then
 			if [[ -n $backup ]]; then cp -p "$backup" "$conf"; else rm -f "$conf"; fi
 			rm -f "$backup"
-			systemctl restart docker || true
+			systemctl reset-failed docker.service docker.socket 2>/dev/null || true
+			systemctl restart docker ||
+				die_as docker_start "Docker не запускается, и дело не в ${conf} (вернули прежний): посмотрите причину (sudo journalctl -u docker -n 30), исправьте и запустите команду ещё раз"
 			die_as docker_start "Docker не запустился с дополненным ${conf}, вернули прежний; подробности: journalctl -u docker"
 		fi
 		ok "в ${conf} дописано: ${added}; остальные настройки не тронуты"
@@ -303,6 +306,14 @@ docker_daemon() {
 	rm -f "$backup"
 	systemctl enable --now docker >/dev/null 2>&1 ||
 		die_as docker_start "Docker не запускается: посмотрите причину (sudo journalctl -u docker -n 30), исправьте и запустите команду ещё раз"
+}
+
+# docker_socket оживляет сокет, с которым Docker не запустится до перезагрузки: пакет Ubuntu при
+# удалении не останавливает docker.socket, и после повторной установки systemd держит его закрытым.
+docker_socket() {
+	systemctl is-active -q docker && return 0
+	systemctl reset-failed docker.service docker.socket 2>/dev/null || true
+	systemctl restart docker.socket 2>/dev/null || true
 }
 
 # docker_apply — применить новый daemon.json. Перезапуск Docker без live-restore останавливает

@@ -727,17 +727,18 @@ class DockerDaemonTest(AptCase):
         super().setUp()
         self.path = os.path.join(os.path.dirname(self.bin), "daemon.json")
         self.fake("systemctl", '[[ $1 == show ]] && echo "{ argv[]=/usr/bin/dockerd -H fd:// }"\n'
-                  '[[ $1 == restart && -n ${RESTART_FAILS:-} ]] && exit 1\n[[ $1 == reload ]] && touch "$RELOADED"\nexit 0')
+                  '[[ $1 == is-active && -n ${DOCKER_DOWN:-} ]] && exit 3\n'
+                  '[[ "$*" == "restart docker" && -n ${RESTART_FAILS:-} ]] && { (( RESTART_FAILS > $(grep -cx "systemctl restart docker" "$DOCKER_CALLS") - 1 )) && exit 1; }\n[[ $1 == reload ]] && touch "$RELOADED"\nexit 0')
         self.fake("docker", 'case "$*" in\n'
                   '*LiveRestoreEnabled*) [[ -n ${LIVE_RESTORE:-} || ( -e $RELOADED && -z ${NO_LIVE_RESTORE:-} ) ]] && echo true || echo false ;;\n'
                   '*Swarm*) echo inactive ;;\n"ps -aq") printf %s "${CONTAINERS:-}" ;;\n"ps -q") printf %s "${RUNNING:-}" ;;\nesac')
 
     def run_daemon(self, first_run=False, **env):
-        funcs = func("docker_daemon", "docker_apply", "live_restore_on").replace("/etc/docker/daemon.json", self.path)
+        funcs = func("docker_daemon", "docker_socket", "docker_apply", "live_restore_on").replace("/etc/docker/daemon.json", self.path)
         script = 'source "$1"; eval "$2"; sleep() { :; }; FIRST_RUN=$3; docker_daemon'
         return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, "yes" if first_run else "no"], capture_output=True, text=True,
                               env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"],
-                                   "RELOADED": self.path + ".reloaded", **env})
+                                   "RELOADED": self.path + ".reloaded", "DOCKER_CALLS": self.calls, **env})
 
     def write(self, conf):
         with open(self.path, "w") as f:
@@ -748,7 +749,7 @@ class DockerDaemonTest(AptCase):
             return json.load(f)
 
     def systemctl(self):
-        return [c for c in self.called() if c.startswith("systemctl ") and not c.startswith("systemctl show")]
+        return [c for c in self.called() if c.startswith("systemctl ") and c.split()[1] not in ("show", "is-active")]
 
     def test_merges_and_restarts_once(self):
         self.write({"data-root": "/mnt/docker"})
@@ -772,9 +773,25 @@ class DockerDaemonTest(AptCase):
         self.write({"data-root": "/mnt/docker"})
         out = self.run_daemon(RESTART_FAILS="1")
         self.assertEqual(out.returncode, 1)
-        self.assertIn("вернули прежний", out.stderr)
+        self.assertIn("не запустился с дополненным", out.stderr)
         self.assertEqual(out.stdout.splitlines()[-1], "fail docker_start")
         self.assertEqual(self.read(), {"data-root": "/mnt/docker"})
+
+    def test_docker_broken_before_us_is_not_blamed_on_the_file(self):
+        out = self.run_daemon(RESTART_FAILS="9")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("дело не в", out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1], "fail docker_start")
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_socket_left_from_removed_docker_is_revived_first(self):
+        self.assertEqual(self.run_daemon(DOCKER_DOWN="1").returncode, 0)
+        self.assertEqual(self.systemctl()[:3], ["systemctl reset-failed docker.service docker.socket", "systemctl restart docker.socket",
+                                                "systemctl restart docker"])
+
+    def test_working_docker_socket_is_not_touched(self):
+        self.assertEqual(self.run_daemon().returncode, 0)
+        self.assertFalse([c for c in self.systemctl() if "docker.socket" in c])
 
     def test_running_containers_survive_via_live_restore(self):
         self.write({"data-root": "/mnt/docker"})

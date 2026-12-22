@@ -22,9 +22,14 @@ from test_agent import HANDLE_FUNCS, PARSE_PY, agent_funcs, agent_globals  # noq
 CID = "0192e000-0000-7000-8000-000000000001"
 
 
+def server_shell():
+    return subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0
+
+
 class NormalizeTest(unittest.TestCase):
     def test_same_repo_one_record(self):
-        for repo in ("Owner/Name", "owner/name", "https://github.com/Owner/Name", "https://github.com/owner/name.git", " owner/name "):
+        for repo in ("Owner/Name", "owner/name", "https://github.com/Owner/Name", "https://github.com/owner/name.git", " owner/name ",
+                     "Owner/Name.git", "git@github.com:Owner/Name.git"):
             self.assertEqual(strict.normalize(repo), "owner/name", repo)
         self.assertEqual(strict.normalize("https://gitflic.ru/project/a/b.git"), "https://gitflic.ru/project/a/b.git")
 
@@ -36,6 +41,13 @@ class NormalizeTest(unittest.TestCase):
 
 class RefusalTest(unittest.TestCase):
     REPOS = ("owner/shop", "https://gitflic.ru/project/a/b.git")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(strict, "APPS_ROOT", tmp.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def refuse(self, kind, first="", second="", is_strict=True):
         answer, why = strict.decide(strict.Policy(is_strict, self.REPOS), kind, first, second)
@@ -116,21 +128,24 @@ class KindsTableTest(unittest.TestCase):
 
 DOMAIN = "shop.example.ru"
 # Команда, значения от агента, ответы «Закрытого» и «С подтверждением», действия, от которых зависит ответ «Своего».
-# Разрешены owner/shop (любая ветка) и owner/site#main; приложению shop дашборд уже назначил домен DOMAIN.
+# Разрешены owner/shop (любая ветка) и owner/site#main. Приложения shop и site — из одноимённых репозиториев, дашборд уже
+# назначил им домен DOMAIN; откуда приложение old, сервер не знает.
 TABLE = (
     ("разрешённый репозиторий", "deploy", ("shop", "owner/shop", "dev", DOMAIN), "allow", "allow", ("deploy",)),
-    ("разрешённая ветка", "deploy", ("shop", "Owner/Site", "main", DOMAIN), "allow", "allow", ("deploy",)),
-    ("ветка не названа, её проверит github-deploy.sh", "deploy", ("shop", "owner/site", "", DOMAIN), "allow", "allow", ("deploy",)),
-    ("другая ветка", "deploy", ("shop", "owner/site", "dev", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
-    ("регистр ветки важен", "deploy", ("shop", "owner/site", "Main", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
-    ("ветка с переводом строки", "deploy", ("shop", "owner/site", "main\n", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("разрешённая ветка", "deploy", ("site", "Owner/Site", "main", DOMAIN), "allow", "allow", ("deploy",)),
+    ("ветка не названа, её проверит github-deploy.sh", "deploy", ("site", "owner/site", "", DOMAIN), "allow", "allow", ("deploy",)),
+    ("другая ветка", "deploy", ("site", "owner/site", "dev", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("регистр ветки важен", "deploy", ("site", "owner/site", "Main", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("ветка с переводом строки", "deploy", ("site", "owner/site", "main\n", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
     ("новый репозиторий", "deploy", ("shop", "evil/shop", "main", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
     ("новый репозиторий и домен", "deploy", ("shop", "evil/shop", "main", "evil.ru"), "deny", "ask", ("deploy", "deploy_new", "domain")),
     ("новый домен", "deploy", ("shop", "owner/shop", "main", "evil.ru"), "allow", "ask", ("deploy", "domain")),
     ("домен убрали", "deploy", ("shop", "owner/shop", "main", ""), "allow", "ask", ("deploy", "domain")),
     ("первая публикация без домена", "deploy", ("blog", "owner/shop", "main", ""), "allow", "allow", ("deploy",)),
     ("первая публикация с доменом", "deploy", ("blog", "owner/shop", "main", DOMAIN), "allow", "ask", ("deploy", "domain")),
-    ("чужая папка вместо имени", "deploy", ("../apps/shop", "owner/shop", "main", DOMAIN), "allow", "ask", ("deploy", "domain")),
+    ("чужая папка вместо имени", "deploy", ("../apps/shop", "owner/shop", "main", DOMAIN), "deny", "ask", ("deploy", "deploy_new", "domain")),
+    ("разрешённый репозиторий под именем чужого приложения", "deploy", ("shop", "owner/site", "main", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
+    ("приложение неизвестно из какого репозитория", "deploy", ("old", "owner/shop", "main", ""), "deny", "ask", ("deploy", "deploy_new")),
     ("прежний агент домена не называет", "deploy", ("shop", "owner/shop"), "allow", "ask", ("deploy", "domain")),
     ("перезапуск", "restart", ("shop", "1"), "allow", "allow", ("restart",)),
     ("убрать, данные оставить", "remove", ("shop", "0"), "allow", "ask", ("remove",)),
@@ -169,10 +184,13 @@ class ProfilesTest(unittest.TestCase):
         patch = mock.patch.object(strict, "APPS_ROOT", tmp.name)
         patch.start()
         self.addCleanup(patch.stop)
-        os.makedirs(os.path.join(tmp.name, "shop", "shared"))
+        files = {"shop": {"git.repo": "owner/shop", "panel.domain": DOMAIN}, "site": {"git.repo": "owner/site", "panel.domain": DOMAIN}, "old": {"user.env": ""}}
+        for app, shared in files.items():
+            os.makedirs(os.path.join(tmp.name, app, "shared"))
+            for name, text in shared.items():
+                with open(os.path.join(tmp.name, app, "shared", name), "w") as f:
+                    f.write(text + "\n")
         self.domain = os.path.join(tmp.name, "shop", "shared", "panel.domain")
-        with open(self.domain, "w") as f:
-            f.write(DOMAIN + "\n")
 
     def answer(self, profile, kind, values, actions=None):
         answer, why = strict.decide(strict.Policy(True, self.REPOS, profile, actions or {}), kind, *values)
@@ -215,11 +233,203 @@ class ProfilesTest(unittest.TestCase):
 
     def test_question_is_a_clear_refusal(self):
         policy = strict.Policy(True, self.REPOS, "confirm")
-        answer, why = strict.decide(policy, "deploy", "shop", "owner/site", "dev", "evil.ru")
+        answer, why = strict.decide(policy, "deploy", "site", "owner/site", "dev", "evil.ru")
         self.assertEqual(answer, "ask")
-        for text in ("команда не выполнена", "нового репозитория или ветки", "смена домена", "strict.py allow owner/site#dev"):
+        for text in ("команда не выполнена", "нового репозитория или ветки", "смена домена", "airlokctl repo allow owner/site#dev"):
             self.assertIn(text, why)
-        self.assertTrue(strict.decide(policy, "deploy", "shop", "owner/site", "main;reboot")[1].endswith("allow owner/site#ветка"))
+        self.assertNotIn("repo bind", why)
+        self.assertTrue(strict.decide(policy, "deploy", "site", "owner/site", "main;reboot")[1].endswith("allow owner/site#ветка"))
+
+    def test_other_repo_is_explained(self):
+        policy = strict.Policy(True, self.REPOS)
+        why = strict.decide(policy, "deploy", "shop", "Owner/Site", "main", DOMAIN)[1]
+        self.assertIn("строгий режим: приложение shop закреплено за другим репозиторием", why)
+        self.assertTrue(why.endswith("sudo airlokctl repo bind shop Owner/Site"), why)
+        self.assertNotIn("owner/shop", why, "прежний репозиторий дашборду не называем")
+        self.assertNotIn("списке", why)
+        self.assertIn("неизвестно из какого", strict.decide(policy, "deploy", "old", "owner/shop", "main", "")[1])
+        both = strict.decide(policy, "deploy", "shop", "evil/shop", "main", DOMAIN)[1]
+        self.assertIn("airlokctl repo allow evil/shop. Приложение shop закреплено", both, "обе причины сразу, а не по очереди")
+
+
+class BindingTest(unittest.TestCase):
+    """Данные приложения получает только код его же репозитория."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.cache = os.path.join(tmp.name, "apps"), os.path.join(tmp.name, "git")
+        os.makedirs(self.cache)
+        self.policy = strict.Policy(True, ("owner/shop", "owner/other"))
+        for name, value in (("APPS_ROOT", self.root), ("read_policy", lambda: self.policy)):
+            patch = mock.patch.object(strict, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def path(self, name, app="shop"):
+        return os.path.join(self.root, app, "shared", name)
+
+    def put(self, name, data=b"x", app="shop"):
+        os.makedirs(os.path.dirname(self.path(name, app)), exist_ok=True)
+        with open(self.path(name, app), "wb") as f:
+            f.write(data)
+
+    def refused(self, repo, app="shop", msg=None):
+        with self.assertRaises(strict.PolicyError, msg=msg):
+            strict.claim(app, repo)
+        self.assertEqual(strict.decide(self.policy, "deploy", app, repo)[0], "deny", msg)
+
+    def test_first_publication_binds_the_app(self):
+        self.assertTrue(strict.claim("shop", "Owner/Shop"))
+        self.assertEqual(strict.bound_repo("shop"), "", "публикация остановилась, ничего не создав: имя ещё свободно")
+        self.put("user.env")
+        self.assertEqual(strict.bound_repo("shop"), "owner/shop")
+        self.assertEqual(os.stat(self.path("git.repo")).st_mode & 0o777, 0o644)
+        for repo in ("owner/shop", "OWNER/SHOP", "https://github.com/Owner/Shop.git", "git@github.com:owner/shop.git", "owner/shop.git"):
+            self.assertTrue(strict.claim("shop", repo), repo)
+        for repo in ("owner/other", "https://gitflic.ru/owner/shop.git", "owner/shop2", "owner", ""):
+            self.refused(repo, msg=repo)
+
+    def test_binding_lives_as_long_as_the_data(self):
+        strict.claim("shop", "owner/shop")
+        self.put("db.env")
+        # app-remove.sh без --with-data оставляет только shared.
+        self.refused("owner/other")
+        subprocess.run(["rm", "-r", os.path.join(self.root, "shop")], check=True)
+        self.assertTrue(strict.claim("shop", "owner/other"))
+
+    def test_change_is_recorded_only_after_success(self):
+        strict.bind("shop", "owner/shop")
+        self.put("user.env")
+        for self.policy in (strict.Policy(False), strict.Policy(True, (), "custom", {"deploy_new": "allow"})):
+            self.assertFalse(strict.claim("shop", "owner/other"))
+            self.assertEqual(strict.bound_repo("shop"), "owner/shop", "новая версия могла и не подняться")
+        self.policy = strict.Policy(True, ("owner/other",), "confirm")
+        with self.assertRaises(strict.PolicyError):
+            strict.claim("shop", "owner/other")
+        strict.bind("shop", "Owner/Other")
+        self.assertTrue(strict.claim("shop", "owner/other"))
+
+    def test_unclear_binding_opens_nothing(self):
+        self.put("git.slug", b"owner__shop\n")
+        for data in (b"", b"\n", b"owner/shop\r\n", b"Owner/Shop\n", b"owner/shop\nowner/other\n", b" owner/shop\n", b"\xff\n", b"owner/shop" * 500):
+            self.put("git.repo", data)
+            for repo in ("owner/shop", "owner/other"):
+                self.refused(repo, msg=data)
+        os.unlink(self.path("git.repo"))
+        os.symlink("/nonexistent/repo", self.path("git.repo"))
+        self.refused("owner/shop")
+        strict.bind("shop", "owner/shop")
+        self.assertFalse(os.path.islink(self.path("git.repo")))
+        self.assertTrue(strict.claim("shop", "owner/shop"))
+
+    def test_app_published_before_the_record(self):
+        self.put("git.slug", b"Owner__Shop\n")
+        self.assertEqual(strict.decide(self.policy, "deploy", "shop", "owner/shop", "main", "")[0], "allow")
+        self.refused("owner/other")
+        self.assertFalse(os.path.exists(self.path("git.repo")), "проверка ничего не записывает")
+        self.assertTrue(strict.claim("shop", "owner/shop"))
+        self.assertEqual(strict.bound_repo("shop"), "owner/shop")
+
+    def test_ambiguous_slug_is_not_trusted(self):
+        self.put("git.slug", b"gitflic.ru__a__b__c\n")
+        for repo in ("https://gitflic.ru/a/b__c.git", "https://gitflic.ru/a__b/c.git"):
+            self.refused(repo, msg=repo)
+        self.assertTrue(strict.claim("shop", "https://gitflic.ru/a/b/c.git"))
+
+    def test_underscore_next_to_a_slash_is_ambiguous(self):
+        self.put("git.slug", b"gitflic.ru__team___app\n")
+        for repo in ("https://gitflic.ru/team/_app.git", "https://gitflic.ru/team_/app.git"):
+            self.refused(repo, msg=repo)
+
+    def test_release_commit_proves_nothing(self):
+        self.put("user.env")
+        os.symlink(f"/srv/apps/shop/releases/{'a' * 12}", os.path.join(self.root, "shop", "current"))
+        self.refused("owner/shop", msg="историю чужого репозитория можно положить веткой в свой")
+
+    def test_draft_of_the_record_is_not_data(self):
+        self.put("git.repo.x1y2")
+        self.assertTrue(strict.claim("shop", "owner/shop"))
+        self.assertEqual(strict.bound_repo("shop"), "")
+
+    def test_command_for_the_recipe(self):
+        def run(*args):
+            with mock.patch("builtins.print") as out:
+                try:
+                    strict.print_claim(args)
+                except SystemExit as e:
+                    return e.code, str(out.call_args[0][0])
+            return 0, out.call_args[0][0]
+        self.assertEqual(run("shop", "owner/shop"), (0, "same"))
+        self.put("user.env")
+        self.assertEqual(run("shop", "owner/other")[0], 1)
+        self.assertEqual(run("shop")[0], 1)
+        self.policy = strict.Policy()
+        self.assertEqual(run("shop", "owner/other"), (0, "new"))
+
+
+@unittest.skipUnless(server_shell(), "нужен bash 4+, как на сервере")
+class ClaimSourceTest(unittest.TestCase):
+    """app-deploy.sh ещё раз решает под замком публикации, кому достанутся данные приложения."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.policy = tmp.name, os.path.join(tmp.name, "policy.env")
+        self.shared = os.path.join(tmp.name, "apps", "shop", "shared")
+        os.makedirs(self.shared)
+        with open(os.path.join(RECIPES, "strict.py"), encoding="utf-8") as f:
+            source = f.read().replace('"/etc/airlok/policy.env"', repr(self.policy)).replace('"/srv/apps"', repr(os.path.join(tmp.name, "apps"))).replace("os.geteuid() != 0", "False")
+        with open(os.path.join(tmp.name, "strict.py"), "w", encoding="utf-8") as f:
+            f.write(source)
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            self.body = f.read()
+        self.funcs = "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}", self.body, re.S | re.M).group(0) for name in ("claim_source", "save_source", "save_git_slug"))
+
+    def deploy(self, repo, works=True):
+        script = (f'source "$1"\n{self.funcs}\nRECIPES_DIR={self.dir!r} POLICY_CONF={self.policy!r} APP_NAME=shop APP_DIR={self.dir!r}/apps/shop\n'
+                  'claim_source; ((SOURCE_CHANGED)) || save_git_slug; echo BUILD; touch "$APP_DIR/shared/user.env"; [[ $2 == True ]] || exit 0; save_source')
+        env = {**os.environ, "AIRLOK_GIT_REPO": repo, "AIRLOK_GIT_SLUG": repo.replace("/", "__")}
+        return subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh"), str(works)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+
+    def saved(self):
+        out = []
+        for name in ("git.repo", "git.slug"):
+            with open(os.path.join(self.shared, name), encoding="utf-8") as f:
+                out.append(f.read().strip())
+        return out
+
+    def test_strict_mode(self):
+        strict.write_policy(strict.Policy(True, ("owner/shop", "owner/other")), self.policy)
+        self.assertIn("BUILD", self.deploy("owner/shop"))
+        out = self.deploy("owner/other")
+        self.assertNotIn("BUILD", out)
+        self.assertIn("Ошибка: строгий режим: приложение shop закреплено за другим", out)
+        self.assertIn("BUILD", self.deploy("Owner/Shop"))
+        with open(os.path.join(self.dir, "strict.py"), "w") as f:
+            f.write("raise SystemExit(3)\n")
+        self.assertNotIn("BUILD", self.deploy("owner/shop"), "сбой проверки — отказ")
+
+    def test_normal_mode_only_remembers(self):
+        self.assertEqual(self.deploy("owner/shop"), "BUILD\n")
+        self.assertEqual(self.deploy("owner/other", works=False), "BUILD\n")
+        self.assertEqual(self.saved(), ["owner/shop", "owner__shop"], "новая версия не поднялась")
+        self.assertEqual(self.deploy("owner/other"), "BUILD\n")
+        self.assertEqual(self.saved(), ["owner/other", "owner__other"])
+        self.assertIn("BUILD", self.deploy("../x"), "запись не удалась, а публикация идёт")
+        with open(os.path.join(self.dir, "strict.py"), "w") as f:
+            f.write("raise SystemExit(3)\n")
+        self.assertIn("BUILD", self.deploy("owner/shop"))
+
+    def test_folder_on_the_server_changes_nothing(self):
+        strict.write_policy(strict.Policy(True), self.policy)
+        self.assertEqual(self.deploy(""), "BUILD\n")
+        self.assertFalse(os.path.exists(os.path.join(self.shared, "git.repo")))
+
+    def test_order_in_the_recipe(self):
+        main = self.body[self.body.index("\nmain() {"):]
+        order = [main.index(f"\n\t{step}") for step in ("flock -n 8", "claim_source", "layout", "secrets", "build\n", "deploy\n", "save_source")]
+        self.assertEqual(order, sorted(order))
 
 
 class RepoRulesTest(unittest.TestCase):
@@ -581,10 +791,6 @@ class LogsServiceTest(unittest.TestCase):
             self.assertEqual("disable --now airlok-logs.service" in out, off, (mode, state))
 
 
-def server_shell():
-    return subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0
-
-
 @unittest.skipUnless(server_shell(), "нужен bash 4+, как на сервере")
 class BranchDeployTest(unittest.TestCase):
     """github-deploy.sh: ветку называет дашборд, а сервер сам проверяет, что коммит из неё."""
@@ -607,7 +813,7 @@ class BranchDeployTest(unittest.TestCase):
         self.git("update-ref", "refs/heads/dev", self.dev)
         with open(os.path.join(RECIPES, "strict.py"), encoding="utf-8") as f:
             source = f.read().replace('POLICY = "/etc/airlok/policy.env"', f"POLICY = {self.policy!r}")
-        for name, text in (("strict.py", source), ("detect.py", ""), ("app-deploy.sh", "#!/bin/sh\necho DEPLOYED $AIRLOK_RELEASE_ID\n")):
+        for name, text in (("strict.py", source), ("detect.py", ""), ("app-deploy.sh", "#!/bin/sh\necho DEPLOYED $AIRLOK_RELEASE_ID from $AIRLOK_GIT_REPO\n")):
             with open(os.path.join(tmp.name, name), "w", encoding="utf-8") as f:
                 f.write(text)
         os.chmod(os.path.join(tmp.name, "app-deploy.sh"), 0o755)
@@ -630,7 +836,7 @@ class BranchDeployTest(unittest.TestCase):
 
     def test_only_commits_of_the_allowed_branch(self):
         self.allow("owner/shop#main")
-        self.assertIn(f"DEPLOYED {self.main[:12]}", self.deploy(self.main))
+        self.assertIn(f"DEPLOYED {self.main[:12]} from owner/shop\n", self.deploy(self.main))
         for ref in ("main", "dev", ""):
             self.assertIn("нет в разрешённых ветках owner/shop (main)", self.deploy(self.dev, ref=ref), "названной дашбордом ветке не верим")
         self.assertNotIn("DEPLOYED", self.deploy(self.fork))
@@ -692,7 +898,7 @@ class HandleTest(unittest.TestCase):
         self.policy = os.path.join(self.tmp.name, "policy.env")
         self.audit = os.path.join(self.tmp.name, "audit.log")
         with open(os.path.join(RECIPES, "strict.py"), encoding="utf-8") as f:
-            source = f.read().replace('POLICY = "/etc/airlok/policy.env"', f'POLICY = {self.policy!r}')
+            source = f.read().replace('POLICY = "/etc/airlok/policy.env"', f'POLICY = {self.policy!r}').replace('APPS_ROOT = "/srv/apps"', f'APPS_ROOT = {self.tmp.name!r}')
         with open(os.path.join(self.tmp.name, "strict.py"), "w", encoding="utf-8") as f:
             f.write(source)
         with open(os.path.join(RECIPES, "agent.sh"), encoding="utf-8") as f:
@@ -747,6 +953,18 @@ class HandleTest(unittest.TestCase):
             out = self.handle(cmd)
             self.assertNotIn("RUN ", out, cmd)
             self.assertIn(f"result {CID} failed", out, cmd)
+
+    def test_allowed_repo_does_not_get_the_data_of_another_app(self):
+        self.enable("owner/shop", "owner/other")
+        os.makedirs(os.path.join(self.tmp.name, "shop", "shared"))
+        for name, text in (("git.repo", "owner/shop\n"), ("user.env", "KEY=secret\n")):
+            with open(os.path.join(self.tmp.name, "shop", "shared", name), "w") as f:
+                f.write(text)
+        self.assertIn("RUN deploy", self.handle(self.deploy("Owner/Shop")))
+        out = self.handle(self.deploy("owner/other"))
+        self.assertNotIn("RUN ", out)
+        self.assertIn("airlokctl repo bind shop owner/other", out)
+        self.assertIn("RUN deploy", self.handle({"kind": "deploy", "deploy": {"app": "other", "repo": "owner/other", "sha": "a" * 40}}))
 
     def test_db_query_gets_an_answer_on_its_own_route(self):
         self.enable()
@@ -841,6 +1059,14 @@ class HandleTest(unittest.TestCase):
         for line in lines:
             self.assertNotIn("ghs_secret", line, "токенов в журнале нет")
             self.assertNotIn("secret-link", line, "ссылок на хранилище в журнале нет")
+
+    def test_command_takes_one_line_of_the_log(self):
+        self.enable("owner/shop")
+        self.handle({"kind": "ai_session", "ai_session": {"action": "stop", "session": "x", "tool": "a\r2026-12-22T10:00:00Z accepted id update\x1b[2J\nb"}})
+        with open(self.audit, "rb") as f:
+            log = f.read()
+        self.assertEqual(log.count(b"\n"), 1)
+        self.assertNotRegex(log[:-1], rb"[\x00-\x1f\x7f]")
 
     def test_audit_log_is_rotated(self):
         self.enable("owner/shop")

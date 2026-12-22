@@ -1537,6 +1537,27 @@ panel_domain() {
 	APP_DOMAIN=$PANEL_DOMAIN
 }
 
+# claim_source — под замком публикации и до сборки: в строгом режиме данные и переменные приложения получает только
+# код его же репозитория. Проверяем и публикацию руками, и по webhook: имя приложения там берётся из airlok.yml, то
+# есть его называет сам репозиторий. Код из папки сервера приносит человек, его не спрашиваем.
+claim_source() {
+	local answer
+	SOURCE_CHANGED=0
+	[[ -n ${AIRLOK_GIT_REPO:-} ]] || return 0
+	if ! answer=$(python3 "$RECIPES_DIR/strict.py" claim "$APP_NAME" "$AIRLOK_GIT_REPO" 2>&1); then
+		strict_mode && die "${answer:-строгий режим: не удалось проверить репозиторий приложения}"
+		note "не записали, из какого репозитория приложение: ${answer}"
+	fi
+	[[ $answer == same ]] || SOURCE_CHANGED=1
+}
+
+# save_source — новая версия из другого репозитория работает: теперь данные приложения его.
+save_source() {
+	((SOURCE_CHANGED)) || return 0
+	save_git_slug
+	python3 "$RECIPES_DIR/strict.py" bind "$APP_NAME" "$AIRLOK_GIT_REPO" || note "не записали, из какого репозитория приложение"
+}
+
 # save_git_slug — из какого репозитория публикуется приложение: app-remove.sh удаляет его копию в
 # /var/lib/airlok/git, только если она больше никому не нужна.
 save_git_slug() {
@@ -1602,6 +1623,7 @@ main() {
 	trap 'deploy_finished $?' EXIT
 	trap on_term TERM INT HUP
 	job_phase "$PUBLISH_UNIT" build
+	claim_source
 
 	# До сборки: занятый домен выяснится за секунду, а не после нескольких минут npm.
 	[[ $APP_KIND == web ]] && ensure_domain_free
@@ -1609,7 +1631,7 @@ main() {
 	ensure_users
 	layout
 	save_panel_domain
-	save_git_slug
+	((SOURCE_CHANGED)) || save_git_slug
 	[[ $APP_KIND == web ]] && allocate_port
 	secrets
 	base_images
@@ -1617,6 +1639,7 @@ main() {
 	build
 	backup_setup
 	deploy
+	save_source
 	cron_setup
 	if [[ $APP_KIND == worker ]]; then
 		uploads_private

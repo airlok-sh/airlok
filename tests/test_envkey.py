@@ -90,9 +90,18 @@ class EnvKeyTest(unittest.TestCase):
 
 class DotenvTest(unittest.TestCase):
     def test_reads_what_it_writes(self):
-        for value in ("plain", "", "with $VAR # hash", "it's", 'back\\slash "q"\nnext $X\ttab\r', "$$"):
+        for value in ("plain", "", "with $VAR # hash", "it's", 'back\\slash "q"\nnext $X\ttab\r', "$$", "C:\\", "\\"):
             line = envkey.dotenv_line("A", value)
             self.assertEqual(envkey.dotenv_value(line.split("=", 1)[1]), value, line)
+
+    def test_value_does_not_become_another_variable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "user.env")
+            for sep in "\u2028\x0b\x0c\x1c\x85":
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(envkey.dotenv_line("A", f"1{sep}NEXT_PUBLIC_B=2") + "\n")
+                self.assertEqual(envkey.read_dotenv(path), {"A": f"1{sep}NEXT_PUBLIC_B=2"})
+        self.assertFalse(envkey.valid_name("DATABASE_URL\n"))
 
     def test_reads_hand_written(self):
         cases = {"x # comment": "x", "  spaced  ": "spaced", "'a # b'": "a # b", '"a\\nb"': "a\nb", "a=b": "a=b"}
@@ -121,6 +130,7 @@ class DotenvTest(unittest.TestCase):
             "it's": "A=\"it's\"",
             'back\\slash "q"\nnext $X': 'A="back\\\\slash \\"q\\"\\nnext $$X"',
             "": "A=''",
+            "C:\\": 'A="C:\\\\"',
         }
         for value, line in cases.items():
             self.assertEqual(envkey.dotenv_line("A", value), line, value)

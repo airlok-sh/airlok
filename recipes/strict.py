@@ -13,6 +13,10 @@
     strict.py set ДЕЙСТВИЕ allow|ask|deny — своё правило; имена действий показывает show
     strict.py check ВИД [ЗНАЧЕНИЕ]… — для агента: код 0 — можно, 10 — нужно подтверждение, другой — нельзя
     strict.py branches РЕПОЗИТОРИЙ  — для github-deploy.sh: ветки, из которых можно публиковать; * — любая
+    strict.py claim ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ — для app-deploy.sh, до сборки: можно ли этому коду к данным приложения
+    strict.py bind ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ  — закрепить приложение за репозиторием
+
+То же с меню и пояснениями — команда airlokctl.
 
 РЕПОЗИТОРИЙ — владелец/имя на GitHub или https://хост/путь.git, с #веткой — только эта ветка.
 Профили: closed — закрытый, confirm — с подтверждением, custom — свой, его создаёт set.
@@ -109,8 +113,8 @@ REFUSED = {
     "ai_session": "сессии ИИ-агента из дашборда",
 }
 PROFILES = {"closed": "закрытый", "confirm": "с подтверждением", "custom": "свой"}
-HINT = "Настройки строгого режима меняются только на самом сервере: sudo /opt/airlok/recipes/strict.py show"
-ALLOW_HINT = "Разрешить можно только на самом сервере: sudo /opt/airlok/recipes/strict.py allow"
+HINT = "Настройки строгого режима меняются только на самом сервере: sudo airlokctl policy"
+ALLOW_HINT = "Разрешить можно только на самом сервере: sudo airlokctl repo allow"
 UNCLEAR = (f"режим в {POLICY} записан непонятно: похоже, файл правили вручную. Пока он такой, агент не выполняет команды "
            "дашборда. Запишите режим заново на самом сервере: sudo /opt/airlok/recipes/strict.py enable или disable")
 
@@ -136,9 +140,12 @@ class Policy(NamedTuple):
 def normalize(repo):
     """Один репозиторий — одна запись: GitHub не различает регистр и пишется по-разному."""
     repo = repo.strip()
-    if repo.lower().startswith("https://github.com/"):
-        repo = repo[len("https://github.com/"):]
-        repo = repo[:-4] if repo.endswith(".git") else repo
+    for prefix in ("https://github.com/", "git@github.com:"):
+        if repo.lower().startswith(prefix):
+            repo = repo[len(prefix):]
+            break
+    if not repo.startswith("https://"):
+        repo = repo.removesuffix(".git")
     if repo.startswith("https://"):
         if not GIT_URL.fullmatch(repo) or ".." in repo:
             raise PolicyError(f"некорректная ссылка на репозиторий: {repo}")
@@ -298,6 +305,27 @@ def locked(path):
         os.close(fd)
 
 
+def write_atomic(path, text, mode):
+    fd, tmp = tempfile.mkstemp(prefix=f"{os.path.basename(path)}.", dir=os.path.dirname(path))
+    try:
+        # newline: \r внутри значения переменной должен остаться собой.
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    # Без этого отключение питания вернуло бы прежнее содержимое, а у политики — более свободные правила.
+    directory = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def write_policy(policy, path=POLICY):
     check_actions(policy.actions)
     os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
@@ -306,23 +334,7 @@ def write_policy(policy, path=POLICY):
     if policy.profile == "custom":
         lines += [f"ACTION_{name}={policy.answer(name)}" for name in ACTIONS]
     lines += [f"ALLOW_REPO={r}" for r in sorted(set(policy.repos))]
-    fd, tmp = tempfile.mkstemp(prefix=f"{os.path.basename(path)}.", dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-            f.flush()
-            os.fchmod(f.fileno(), 0o644)
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        os.unlink(tmp)
-        raise
-    # Без этого отключение питания вернуло бы прежние, более свободные правила.
-    directory = os.open(os.path.dirname(path), os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    write_atomic(path, "\n".join(lines) + "\n", 0o644)
 
 
 def salvage(path):
@@ -366,6 +378,89 @@ def current_domain(app):
         return None
 
 
+def shared_file(app, name):
+    return os.path.join(APPS_ROOT, app, "shared", name)
+
+
+def has_binding(app):
+    return os.path.lexists(shared_file(app, "git.repo"))
+
+
+def has_data(app):
+    """Есть ли рядом с записью о репозитории что-то ещё; git.repo.* — её черновик от оборванной публикации."""
+    return any(name != "git.repo" and not name.startswith("git.repo.") for name in os.listdir(shared_file(app, "")))
+
+
+def bound_repo(app):
+    """За каким репозиторием закреплены данные приложения; "" — данных ещё нет, None — не узнать. Запись лежит рядом с
+    данными и живёт столько же: удаление приложения без данных её не снимает."""
+    if not APP_NAME.fullmatch(app):
+        return None
+    try:
+        shared = os.path.join(APPS_ROOT, app, "shared")
+        # Одна запись без данных — от публикации, которая остановилась, ещё ничего не создав.
+        if not os.path.lexists(shared) or not has_data(app):
+            return ""
+        with open(shared_file(app, "git.repo"), encoding="utf-8", newline="") as f:
+            repo = f.read(1000)
+        repo = repo.removesuffix("\n")
+        return repo if normalize(repo) == repo else None
+    except (OSError, UnicodeDecodeError, PolicyError):
+        return None
+
+
+def published_before(app, repo):
+    """Для приложений, опубликованных до git.repo: тот ли это репозиторий по отметке прошлой публикации. Коммит релиза
+    не доказательство: чужую историю кладут веткой в любой репозиторий."""
+    parts = repo.removeprefix("https://").removesuffix(".git").split("/")
+    slug = "__".join(parts)
+    # В git.slug «/» записан как «__»: a/b__c и a__b/c там не различить, a_/b и a/_b тоже.
+    if slug.split("__") != parts or any(p.startswith("_") or p.endswith("_") for p in parts):
+        return False
+    try:
+        with open(shared_file(app, "git.slug"), encoding="utf-8") as f:
+            return f.read().removesuffix("\n").lower() == slug
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def is_own_repo(app, repo):
+    """Можно ли коду репозитория к данным приложения: они его же или их ещё нет."""
+    try:
+        repo = normalize(repo)
+    except PolicyError:
+        return False
+    bound = bound_repo(app)
+    if bound is not None:
+        return bound in ("", repo)
+    # Испорченная запись — не повод верить следам: они старше её.
+    return bool(APP_NAME.fullmatch(app)) and not has_binding(app) and published_before(app, repo)
+
+
+def bind(app, repo):
+    if not APP_NAME.fullmatch(app):
+        raise PolicyError(f"некорректное имя приложения: {repr(app)[:60]}")
+    repo = normalize(repo)
+    try:
+        os.makedirs(shared_file(app, ""), mode=0o755, exist_ok=True)
+        write_atomic(shared_file(app, "git.repo"), f"{repo}\n", 0o644)
+    except OSError as e:
+        raise PolicyError(f"не удалось записать, из какого репозитория приложение {app}: {e.strerror}") from e
+
+
+def claim(app, repo):
+    """Перед сборкой, под замком публикации. True — код из того же репозитория, приложение за ним закреплено; False — репозиторий
+    другой, но его можно: закреплять рано, данные пока прежнего, а новая версия может и не подняться."""
+    if is_own_repo(app, repo):
+        if bound_repo(app) != normalize(repo):
+            bind(app, repo)
+        return True
+    policy = read_policy()
+    if policy.strict and policy.answer("deploy_new") != "allow":
+        raise PolicyError(f"строгий режим: {other_repo(app, repo)}")
+    return False
+
+
 def requested(policy, kind, values):
     """Действия, из которых состоит команда: на неё нужны ответы на все. Пусто — такой команды сервер не знает.
     Значения те же, что разобрал агент: у публикации это приложение, репозиторий, ветка и домен."""
@@ -373,7 +468,7 @@ def requested(policy, kind, values):
     if kind == "deploy":
         branches = allowed_branches(policy.repos, second or "")
         # Ветку называет дашборд, и верить ему нельзя: что коммит из неё, проверит github-deploy.sh.
-        known = branches is not None and (not branches or not ref or ref in branches)
+        known = branches is not None and (not branches or not ref or ref in branches) and is_own_repo(first or "", second)
         found = ["deploy"] if known else ["deploy", "deploy_new"]
         return found if domain is not None and domain == current_domain(first) else [*found, "domain"]
     if kind == "remove":
@@ -386,12 +481,21 @@ def requested(policy, kind, values):
 
 
 def new_source(policy, repo, ref):
-    """Чего нет в списке разрешённых и какой командой это добавить."""
+    """Чего нет в списке разрешённых и какой командой это добавить; пусто — в списке всё есть."""
     branches = allowed_branches(policy.repos, repo)
     if branches is None:
         return f"репозитория {repo} нет в списке разрешённых. {ALLOW_HINT} {repo}"
-    rule = f"{repo}#{ref}" if valid_branch(ref) else f"{repo}#ветка"
-    return f"из {repo} разрешены только ветки: {', '.join(branches)}. {ALLOW_HINT} {rule}"
+    if branches and ref and ref not in branches:
+        rule = f"{repo}#{ref}" if valid_branch(ref) else f"{repo}#ветка"
+        return f"из {repo} разрешены только ветки: {', '.join(branches)}. {ALLOW_HINT} {rule}"
+    return ""
+
+
+def other_repo(app, repo):
+    """Почему коду не дают данные приложения. Прежний репозиторий не называем: причину видит и дашборд."""
+    known = "закреплено за другим репозиторием" if bound_repo(app) else "опубликовано неизвестно из какого репозитория"
+    return (f"приложение {app} {known}, а код из {repo} получил бы его базу, файлы и переменные. Если приложение публиковали "
+            f"вы и репозиторий меняете вы, разрешите это на самом сервере: sudo airlokctl repo bind {app} {repo}")
 
 
 def decide(policy, kind, *values):
@@ -407,7 +511,11 @@ def decide(policy, kind, *values):
     if answer == "allow":
         return answer, ""
     asked = [a for a in actions if policy.answer(a) == answer]
-    hint = new_source(policy, *(*values, "", "", "")[1:3]) if "deploy_new" in asked else HINT
+    hint = HINT
+    if "deploy_new" in asked:
+        app, repo, ref = (*values, "", "", "")[:3]
+        found = [new_source(policy, repo, ref), "" if is_own_repo(app, repo) else other_repo(app, repo)]
+        hint = ". ".join(f"{text[0].upper()}{text[1:]}" if i else text for i, text in enumerate(filter(None, found)))
     titles = "; ".join(ACTIONS[a].title for a in asked)
     if answer == "ask":
         return answer, (f"строгий режим: без подтверждения человека сервер этого не делает ({titles}). Подтверждать запросы эта "
@@ -508,7 +616,14 @@ def enable(args, path=POLICY):
         else:
             raise PolicyError(usage)
         args = args[2:]
+    notes = turn_on(profile, rules, path)
+    show(path)
+    for note in notes:
+        print(note)
 
+
+def turn_on(profile=None, rules=(), path=POLICY):
+    """Включает строгий режим и возвращает, что ещё сказать человеку."""
     def change(policy):
         repos = policy.repos
         for rule in rules:
@@ -521,32 +636,29 @@ def enable(args, path=POLICY):
     # Логи приложений бывают с секретами, а опись ключей дашборду больше незачем.
     service("disable", "--now", "airlok-logs.service")
     service("start", "--no-block", "airlok-healthcheck.service")
-    show(path)
-    if windows:
-        print(f"Закрыты окна ИИ, открытые из дашборда: {windows}. Сами сессии остались на сервере")
-    for key_file in device_keys():
-        print(f"Внимание: в {key_file} остались ключи, положенные через дашборд. Если они не ваши, уберите их: "
-              f"sudo sed -i '/airlok-device:/d' {key_file}")
+    return [*([f"Закрыты окна ИИ, открытые из дашборда: {windows}. Сами сессии остались на сервере"] if windows else []),
+            *(f"Внимание: в {key_file} остались ключи, положенные через дашборд. Если они не ваши, уберите их: "
+              f"sudo sed -i '/airlok-device:/d' {key_file}" for key_file in device_keys())]
 
 
-def disable(path=POLICY):
+def turn_off(path=POLICY):
     update_policy(lambda policy: policy._replace(strict=False), path, repair=True)
     if os.path.exists("/etc/systemd/system/airlok-logs.service"):
         service("enable", "--now", "airlok-logs.service")
     service("start", "--no-block", "airlok-healthcheck.service")
-    show(path)
 
 
 def set_action(name, answer, path=POLICY):
+    """Меняет одно правило и возвращает предупреждение, если оно опасное."""
     def change(policy):
         if not policy.strict:
             raise PolicyError("правила действуют только в строгом режиме, сначала включите его: strict.py enable")
         return policy._replace(profile="custom", actions={**{a: policy.answer(a) for a in ACTIONS}, name: answer})
 
     update_policy(change, path)
-    show(path)
     if answer == "allow" and ACTIONS[name].confirm != "allow":
-        print(f"Внимание: если Airlok взломают, это сделают без вашего ведома: {ACTIONS[name].title}")
+        return f"Внимание: если Airlok взломают, это сделают без вашего ведома: {ACTIONS[name].title}"
+    return ""
 
 
 def check(args):
@@ -569,16 +681,29 @@ def print_branches(repo):
     print("\n".join(branches or ["*"]))
 
 
+def print_claim(args):
+    """Для app-deploy.sh: same — приложение этого репозитория, new — закрепить после успешной публикации."""
+    try:
+        app, repo = args
+        print("same" if claim(app, repo) else "new")
+    except (PolicyError, ValueError) as e:
+        print(e)
+        sys.exit(1)
+
+
 def main():
     args = sys.argv[1:]
     command = args[0] if args else ""
     if command == "check":
         check(args[1:])
         return
+    if command == "claim":
+        print_claim(args[1:])
+        return
     if command == "show":
         show()
         return
-    if command not in ("enable", "disable", "allow", "deny", "set", "branches"):
+    if command not in ("enable", "disable", "allow", "deny", "set", "branches", "bind"):
         sys.exit(__doc__)
     if command != "branches" and os.geteuid() != 0:
         sys.exit("Ошибка: запустите через sudo")
@@ -586,11 +711,19 @@ def main():
         if command == "enable":
             enable(args[1:])
         elif command == "disable":
-            disable()
+            turn_off()
+            show()
         elif command == "set":
             if len(args) != 3:
                 raise PolicyError("использование: strict.py set ДЕЙСТВИЕ allow|ask|deny")
-            set_action(args[1], args[2])
+            warning = set_action(args[1], args[2])
+            show()
+            if warning:
+                print(warning)
+        elif command == "bind":
+            if len(args) != 3:
+                raise PolicyError("использование: strict.py bind ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ")
+            bind(args[1], args[2])
         else:
             if len(args) != 2:
                 raise PolicyError(f"использование: strict.py {command} РЕПОЗИТОРИЙ")

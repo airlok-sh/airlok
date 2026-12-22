@@ -636,12 +636,25 @@ ssh_open() {
 	die "вход по паролю выключен в настройках sshd хостера, airlok их не меняет"
 }
 
+# command_link — airlokctl: меню и команды для человека на сервере. Чужой файл с таким именем не трогаем.
+command_link() {
+	local link=/usr/local/bin/airlokctl target=$RECIPES_DIR/airlokctl.py
+	[[ $(readlink "$link" 2>/dev/null) == "$target" ]] && return 0
+	if [[ -e $link || -L $link ]]; then
+		note "${link} уже занят другой программой: запускайте ${target}"
+		return 0
+	fi
+	ln -s "$target" "$link"
+	ok "настройка сервера одной командой: sudo airlokctl"
+}
+
 main() {
 	need_root
 	watch_exit
 	FIRST_RUN=yes
 	installed_before && FIRST_RUN=no
 	preflight
+	command_link
 	packages
 	swap
 	docker_daemon

@@ -33,7 +33,7 @@ class EnvError(Exception):
 
 def valid_name(name):
     upper = name.upper()
-    return bool(NAME.match(name)) and upper not in RESERVED and not upper.startswith(("AIRLOK_", "DOCKER_"))
+    return bool(NAME.fullmatch(name)) and upper not in RESERVED and not upper.startswith(("AIRLOK_", "DOCKER_"))
 
 
 def decrypt(key, app, name, sealed):
@@ -70,7 +70,8 @@ def decrypt(key, app, name, sealed):
 def dotenv_line(name, value):
     """Строка env_file для docker compose: в одинарных кавычках значение берётся как есть,
     в двойных работают \\n и \\", а $ нужно удвоить, иначе compose подставит переменную хоста."""
-    if "'" not in value and "\n" not in value and "\r" not in value:
+    # Обратную черту перед закрывающей кавычкой compose принимает за её экранирование.
+    if "'" not in value and "\n" not in value and "\r" not in value and not value.endswith("\\"):
         return f"{name}='{value}'"
     escaped = (value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
                .replace("\r", "\\r").replace("$", "$$"))
@@ -121,7 +122,8 @@ def read_dotenv(path):
     values = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+            # splitlines порвал бы значение и на \u2028, и на \x0c, а остаток принял бы за другую переменную.
+            lines = f.read().split("\n")
     except OSError:
         return values
     for line in lines:

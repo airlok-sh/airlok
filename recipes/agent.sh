@@ -1149,7 +1149,7 @@ run_ai_session() {
 audit() {
 	local size line=$*
 	# Значения присылает дашборд: одной длинной строкой он вытеснил бы из журнала всё остальное.
-	line=${line//$'\n'/ }
+	line=${line//[[:cntrl:]]/ }
 	size=$(stat -c %s "$AUDIT_LOG" 2>/dev/null) || install -m 640 /dev/null "$AUDIT_LOG"
 	((${size:-0} < AUDIT_MAX_BYTES)) || { mv -f "$AUDIT_LOG" "$AUDIT_LOG.1"; install -m 640 /dev/null "$AUDIT_LOG"; }
 	printf '%s %s\n' "$(date -u +%FT%TZ)" "${line:0:1000}" >>"$AUDIT_LOG"

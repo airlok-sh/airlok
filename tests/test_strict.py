@@ -3,6 +3,8 @@
 Запреты проверяются на самом сервере, поэтому тесты идут от лица недобросовестного дашборда.
 """
 import ast
+import contextlib
+import io
 import json
 import os
 import re
@@ -250,6 +252,46 @@ class ProfilesTest(unittest.TestCase):
         self.assertIn("неизвестно из какого", strict.decide(policy, "deploy", "old", "owner/shop", "main", "")[1])
         both = strict.decide(policy, "deploy", "shop", "evil/shop", "main", DOMAIN)[1]
         self.assertIn("airlokctl repo allow evil/shop. Приложение shop закреплено", both, "обе причины сразу, а не по очереди")
+
+
+class AnswersTest(unittest.TestCase):
+    """Команда answers: что агент рассказывает дашборду о правилах сервера."""
+
+    def answers(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "policy.env")
+            if text is not None:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            out, err = io.StringIO(), None
+            with mock.patch.object(strict, "read_policy", lambda read=strict.read_policy: read(path)), \
+                    mock.patch.object(sys, "argv", ["strict.py", "answers"]), contextlib.redirect_stdout(out):
+                try:
+                    strict.main()
+                except SystemExit as e:
+                    err = e.code
+            return out.getvalue(), err
+
+    def test_strict_mode_answers_for_every_action(self):
+        out, _ = self.answers("AIRLOK_MODE=strict\nALLOW_REPO=me/shop#main\n")
+        got = json.loads(out)
+        self.assertEqual(list(got), list(strict.ACTIONS))
+        self.assertEqual((got["deploy"], got["update"]), ("allow", "deny"))
+        self.assertNotIn("me/shop", out, "репозитории и ветки остаются на сервере")
+        got = json.loads(self.answers("AIRLOK_MODE=strict\nPROFILE=custom\nACTION_update=allow\n")[0])
+        self.assertEqual((got["update"], got["deploy"]), ("allow", "deny"))
+
+    def test_normal_mode_has_nothing_to_say(self):
+        self.assertEqual((self.answers(None), self.answers("AIRLOK_MODE=normal\n")), (("{}\n", None), ("{}\n", None)))
+
+    def test_unclear_policy_prints_nothing(self):
+        out, err = self.answers("AIRLOK_MODE=strict\nACTION_update=allow\n")
+        self.assertEqual(out, "")
+        self.assertTrue(err)
+
+    def test_dashboard_accepts_names(self):
+        for name in strict.ACTIONS:
+            self.assertRegex(name, r"^[a-z_]{1,32}$", "другое имя дашборд отбросит")
 
 
 class BindingTest(unittest.TestCase):
@@ -970,6 +1012,45 @@ class AppTailTest(unittest.TestCase):
                 source = f.read()
             self.assertIn("app_tail ", source, name)
             self.assertNotIn("compose logs", source, name)
+
+
+class EnvWhereTest(unittest.TestCase):
+    """env_where из lib.sh: в строгом режиме дашборд переменных не принимает, и посылать человека туда нельзя."""
+
+    def where(self, mode, ctl=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            link = os.path.join(tmp, "airlokctl")
+            os.symlink(os.path.realpath(os.path.join(RECIPES, "airlokctl.py")) if ctl else "/opt/other", link)
+            policy = os.path.join(tmp, "policy.env")
+            with open(policy, "w", encoding="utf-8") as f:
+                f.write(f"AIRLOK_MODE={mode}\n")
+            script = 'source "$1"; POLICY_CONF=$2 CTL_LINK=$3; env_where shop BOT_TOKEN; echo; env_where shop'
+            return subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh"), policy, link],
+                                  capture_output=True, text=True, check=True).stdout.splitlines()
+
+    def test_strict_names_only_the_server_command(self):
+        named, general = self.where("strict")
+        self.assertIn("sudo airlokctl env set shop BOT_TOKEN,", named)
+        self.assertIn("sudo airlokctl env set shop ПЕРЕМЕННАЯ,", general)
+        self.assertNotIn("дашборд", named + general)
+
+    def test_name_taken_by_another_program(self):
+        named, _ = self.where("strict", ctl=False)
+        self.assertIn("/recipes/airlokctl.py env set shop BOT_TOKEN,", named)
+        self.assertNotIn("sudo airlokctl", named)
+
+    def test_normal_mode_points_to_dashboard(self):
+        named, general = self.where("normal")
+        self.assertEqual(named, general)
+        self.assertIn("в дашборде", named)
+        self.assertIn("/srv/apps/shop/shared/user.env", named)
+
+    def test_recipes_advise_only_through_env_where(self):
+        for name, times in (("app-deploy.sh", 3), ("app-restart.sh", 1)):
+            with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
+                source = f.read()
+            self.assertEqual(source.count("задайте их $(env_where ") + source.count("Задайте их $(env_where "), times, name)
+            self.assertNotIn("на странице приложения в дашборде", source, name)
 
 
 class PrivateLogTest(unittest.TestCase):

@@ -84,10 +84,14 @@ class CacheTest(unittest.TestCase):
             osupdates.counts(self.dir, count=broken, sources=(self.source,))
         self.assertFalse(os.path.exists(os.path.join(self.dir, osupdates.CACHE)))
 
-    def test_report_says_nothing_when_count_fails(self):
-        with tempfile.TemporaryDirectory() as empty:
-            cache = os.path.join(empty, "no-such-dir", "x")
-            self.assertEqual(osupdates.report(cache), {})
+    def test_report_tells_about_reboot_when_count_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache, flag = os.path.join(tmp, "no-such-dir", "x"), os.path.join(tmp, "reboot-required")
+            with mock.patch.object(osupdates, "REBOOT_FLAG", flag):
+                self.assertEqual(osupdates.report(cache), {"reboot_required": False})
+                with open(flag, "w", encoding="utf-8"):
+                    pass
+                self.assertEqual(osupdates.report(cache), {"reboot_required": True})
 
 
 class LockTest(unittest.TestCase):

@@ -539,14 +539,15 @@ class LinkTest(unittest.TestCase):
         self.assertTrue(os.access(os.path.join(RECIPES, "airlokctl.py"), os.X_OK))
         with tempfile.TemporaryDirectory() as tmp:
             link = os.path.join(tmp, "airlokctl")
-            func = re.search(r"^command_link\(\) \{\n.*?^\}", source, re.S | re.M).group(0).replace("/usr/local/bin/airlokctl", link)
-            script = f"set -euo pipefail\nok() {{ :; }}; note() {{ echo \"$*\"; }}; RECIPES_DIR=/opt/airlok/recipes\n{func}\ncommand_link; command_link"
-            run = lambda: subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+            func = re.search(r"^command_link\(\) \{\n.*?^\}", source, re.S | re.M).group(0)
+            script = (f"source '{RECIPES}/lib.sh'; ok() {{ :; }}; note() {{ echo \"$*\"; }}; CTL=/opt/airlok/recipes/airlokctl.py CTL_LINK=$1\n"
+                      f"{func}\ncommand_link; command_link; ctl_installed || echo чужая")
+            run = lambda: subprocess.run(["bash", "-c", script, "bash", link], capture_output=True, text=True, check=True).stdout
             self.assertEqual((run(), os.readlink(link)), ("", "/opt/airlok/recipes/airlokctl.py"))
             os.unlink(link)
             with open(link, "w") as f:
                 f.write("чужое")
-            self.assertIn("занят", run())
+            self.assertRegex(run(), r"занят[\s\S]*чужая")
             with open(link) as f:
                 self.assertEqual(f.read(), "чужое")
 

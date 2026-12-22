@@ -444,7 +444,7 @@ def show_policy(as_json):
     name, policy = mode()
     if as_json:
         emit({"mode": name, "profile": policy.profile if name == "strict" else None,
-              "actions": {a: policy.answer(a) for a in strict.ACTIONS} if name == "strict" else {}, "approvals": False})
+              "actions": strict.answers(policy) if policy else {}, "approvals": False})
         return 0 if policy else 1
     if name == "unclear":
         say(f"Файл {strict.POLICY} не понять: похоже, его правили вручную. Пока он такой, агент не выполняет ни одной команды дашборда. "

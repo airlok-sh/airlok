@@ -82,11 +82,12 @@ def counts(state_dir, count=simulate, sources=SOURCES, now=None):
 
 
 def report(state_dir):
-    # Перезагрузку смотрим всегда: её флаг ничего не стоит и снимается без смены пакетов.
+    # Перезагрузку смотрим всегда: её флаг ничего не стоит, снимается без смены пакетов и не зависит от сломанного apt.
+    reboot = {"reboot_required": os.path.exists(REBOOT_FLAG)}
     try:
-        return {**counts(state_dir), "reboot_required": os.path.exists(REBOOT_FLAG)}
+        return {**counts(state_dir), **reboot}
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {}
+        return reboot
 
 
 def busy(paths):

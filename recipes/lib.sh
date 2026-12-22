@@ -72,6 +72,9 @@ AGENT_RESTART_FLAG=/run/airlok-agent/restart
 SERVER_CONF=/etc/airlok/server.env
 # Строгий режим (strict.py): файл меняет только человек на сервере, дашборду он недоступен.
 POLICY_CONF=/etc/airlok/policy.env
+# Команда для человека на сервере; ссылку ставит server-base.sh.
+CTL=$RECIPES_DIR/airlokctl.py
+CTL_LINK=/usr/local/bin/airlokctl
 # Закрытый ключ для переменных окружения из дашборда (envkey.py): сервер он не покидает.
 ENV_KEY=/etc/airlok/env.key
 
@@ -86,6 +89,20 @@ strict_mode() {
 	[[ $(LC_ALL=C grep -av '^[[:space:]]*#' "$POLICY_CONF" 2>/dev/null | LC_ALL=C grep -ac AIRLOK_MODE) != 1 ]] ||
 		! LC_ALL=C grep -aqx 'AIRLOK_MODE=normal' "$POLICY_CONF" 2>/dev/null ||
 		! iconv -f UTF-8 -t UTF-8 "$POLICY_CONF" >/dev/null 2>&1
+}
+
+# ctl_installed — есть ли на сервере команда airlokctl и наша ли она: имя могла занять другая программа.
+ctl_installed() { [[ $(readlink "$CTL_LINK" 2>/dev/null) == "$CTL" ]]; }
+
+# env_where ПРИЛОЖЕНИЕ [ПЕРЕМЕННАЯ] — где человеку задать переменные: из дашборда строгий режим их не принимает.
+env_where() {
+	local ctl=$CTL
+	ctl_installed && ctl=airlokctl
+	if strict_mode; then
+		printf 'на самом сервере (sudo %s env set %s %s, каждую отдельно)' "$ctl" "$1" "${2:-ПЕРЕМЕННАЯ}"
+	else
+		printf 'на странице приложения в дашборде airlok или впишите в %s/%s/shared/user.env в виде ИМЯ=значение' "$APPS_ROOT" "$1"
+	fi
 }
 
 # private_log ЛОГ — журнал публикации читает только root: в выводе приложений и сборки бывают пароли.

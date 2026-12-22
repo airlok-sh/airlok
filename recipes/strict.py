@@ -12,6 +12,7 @@
     strict.py deny РЕПОЗИТОРИЙ
     strict.py set ДЕЙСТВИЕ allow|ask|deny — своё правило; имена действий показывает show
     strict.py check ВИД [ЗНАЧЕНИЕ]… — для агента: код 0 — можно, 10 — нужно подтверждение, другой — нельзя
+    strict.py answers               — для отметки агента: ответы дашборду по действиям, JSON; в обычном режиме пусто
     strict.py branches РЕПОЗИТОРИЙ  — для github-deploy.sh: ветки, из которых можно публиковать; * — любая
     strict.py claim ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ — для app-deploy.sh, до сборки: можно ли этому коду к данным приложения
     strict.py bind ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ  — закрепить приложение за репозиторием
@@ -27,6 +28,7 @@
 """
 import contextlib
 import fcntl
+import json
 import os
 import pwd
 import re
@@ -142,6 +144,11 @@ class Policy(NamedTuple):
         if self.profile == "custom":
             return self.actions.get(action, "deny")
         return ACTIONS[action].confirm if self.profile == "confirm" else ACTIONS[action].closed
+
+
+def answers(policy):
+    """Ответы дашборду по действиям; в обычном режиме пусто: запретов нет. Репозитории, ветки и домены сюда не попадают."""
+    return {action: policy.answer(action) for action in ACTIONS} if policy.strict else {}
 
 
 def normalize(repo):
@@ -801,6 +808,12 @@ def main():
         return
     if command == "show":
         show()
+        return
+    if command == "answers":
+        try:
+            print(json.dumps(answers(read_policy())))
+        except PolicyError as e:
+            sys.exit(f"Ошибка: {e}")
         return
     if command not in ("enable", "disable", "allow", "deny", "set", "branches", "bind"):
         sys.exit(__doc__)

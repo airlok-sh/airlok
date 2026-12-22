@@ -639,13 +639,12 @@ ssh_open() {
 
 # command_link — airlokctl: меню и команды для человека на сервере. Чужой файл с таким именем не трогаем.
 command_link() {
-	local link=/usr/local/bin/airlokctl target=$RECIPES_DIR/airlokctl.py
-	[[ $(readlink "$link" 2>/dev/null) == "$target" ]] && return 0
-	if [[ -e $link || -L $link ]]; then
-		note "${link} уже занят другой программой: запускайте ${target}"
+	ctl_installed && return 0
+	if [[ -e $CTL_LINK || -L $CTL_LINK ]]; then
+		note "${CTL_LINK} уже занят другой программой: запускайте ${CTL}"
 		return 0
 	fi
-	ln -s "$target" "$link"
+	ln -s "$CTL" "$CTL_LINK"
 	ok "настройка сервера одной командой: sudo airlokctl"
 }
 

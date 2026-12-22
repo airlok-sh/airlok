@@ -675,29 +675,60 @@ class UploadsLayoutTest(unittest.TestCase):
 
 
 class HeartbeatTest(unittest.TestCase):
-    def test_reports_caps(self):
+    def setUp(self):
         with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
-            code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
+            self.source = f.read()
+        self.code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", self.source, re.S).group(1)
+
+    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None):
+        if not os.path.exists("/proc/meminfo"):
+            self.skipTest("отметка читает /proc, как на сервере")
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name, value in (("os", os_report), ("ai", ai_report)):
+                paths.append(os.path.join(tmp, name))
+                with open(paths[-1], "w", encoding="utf-8") as f:
+                    json.dump(value or {}, f)
+            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy],
+                                 capture_output=True, text=True, check=True)
+        return json.loads(out.stdout)
+
+    def test_every_call_passes_all_values(self):
+        names = re.search(r"^(.*) = sys\.argv\[1:(\d+)\]$", self.code, re.M)
+        count = len(names.group(1).split(", "))
+        self.assertEqual(int(names.group(2)), count + 1)
+        calls = re.findall(r'python3 -c "\$HEARTBEAT_PY" (.*?) >"\$body"', self.source)
+        self.assertEqual([len(shlex.split(c.replace("$(agent_version)", "v"))) for c in calls], [count, count])
+
+    def test_policy_is_sent_only_in_strict_mode(self):
+        answers = {"update": "deny", "os_upgrade": "allow"}
+        self.assertEqual(self.beat(strict="1", policy=json.dumps(answers))["policy"], answers)
+        self.assertNotIn("policy", self.beat(strict="1"), "правила не прочитались — дашборд о них не гадает")
+        self.assertNotIn("policy", self.beat(policy=json.dumps(answers)))
+
+    def test_airlokctl_cap_only_when_command_is_there(self):
+        self.assertIn("airlokctl", self.beat(ctl="1")["caps"])
+        self.assertNotIn("airlokctl", self.beat()["caps"])
+
+    def test_reboot_flag_does_not_wait_for_apt(self):
+        counted = self.beat(os_report={"total": 3, "security": 1, "reboot_required": True})
+        self.assertEqual((counted["os_updates"], counted["os_reboot_required"]), ({"total": 3, "security": 1, "reboot_required": True}, True))
+        broken = self.beat(os_report={"reboot_required": False})
+        self.assertNotIn("os_updates", broken, "прежний дашборд не примет обновления без числа")
+        self.assertIs(broken["os_reboot_required"], False)
+        self.assertIsNone(self.beat()["os_reboot_required"])
+
+    def test_reports_caps(self):
+        code = self.code
         compile(code, "HEARTBEAT_PY", "exec")
         self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files"]', code)
-        if not os.path.exists("/proc/meminfo"):
-            self.skipTest("отметка читает /proc, как на сервере")
-        out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", os.devnull],
-                             capture_output=True, text=True, check=True)
-        self.assertIn("release_links", json.loads(out.stdout)["caps"])
-        self.assertNotIn("ai_agent", json.loads(out.stdout), "без агента поля нет: дашборд не покажет пустой блок")
+        beat = self.beat()
+        self.assertIn("release_links", beat["caps"])
+        self.assertNotIn("ai_agent", beat, "без агента поля нет: дашборд не покажет пустой блок")
 
     def test_reports_ai_agent(self):
-        with open(os.path.join(os.path.dirname(AGENT), "healthcheck.sh"), encoding="utf-8") as f:
-            code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", f.read(), re.S).group(1)
-        if not os.path.exists("/proc/meminfo"):
-            self.skipTest("отметка читает /proc, как на сервере")
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as ai:
-            json.dump({"tools": {"claude": "2.1.0"}, "login": "yes", "remote": "running"}, ai)
-            ai.flush()
-            out = subprocess.run([sys.executable, "-c", code, "v", "null", "false", "", os.devnull, os.devnull, "0", ai.name],
-                                 capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(out.stdout)["ai_agent"]["remote"], "running")
+        beat = self.beat(ai_report={"tools": {"claude": "2.1.0"}, "login": "yes", "remote": "running"})
+        self.assertEqual(beat["ai_agent"]["remote"], "running")
 
 
 class StageMarkTest(unittest.TestCase):

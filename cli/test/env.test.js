@@ -166,20 +166,20 @@ test('env set refuses a key that does not match its fingerprint', { timeout: 30_
   assert.match(nokey.errLines.join('\n'), /ещё не прислал ключ/)
 })
 
-test('env on a strict server points to the file on the server', { timeout: 30_000 }, async (t) => {
+test('env on a strict server points to the command on the server', { timeout: 30_000 }, async (t) => {
   const dash = await fakeDashboard(await agentKey())
   t.after(dash.close)
   dash.state.key = null
   dash.state.strict = true
   const set = captureIO({ stdin: 'v' })
   assert.equal(await main(['env', 'set', 'A', '--app', 'blog'], set, dash.env), 1)
-  assert.match(set.errLines.join('\n'), /строгий режим.*shared\/user\.env/)
+  assert.match(set.errLines.join('\n'), /строгий режим.*sudo airlokctl env set blog.*shared\/user\.env/)
   assert.doesNotMatch(set.errLines.join('\n'), /обновите агента/)
   assert.equal(dash.state.put, null)
 
   const list = captureIO()
   assert.equal(await main(['env', 'list', '--app', 'blog'], list, dash.env), 0)
-  assert.match(list.errLines.join('\n'), /строгий режим/)
+  assert.match(list.errLines.join('\n'), /строгий режим.*sudo airlokctl env set blog/)
   assert.doesNotMatch(list.errLines.join('\n'), /не прислал ключ/)
 })
 

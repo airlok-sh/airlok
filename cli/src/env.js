@@ -121,7 +121,8 @@ export async function envCommand(api, sub, names, opts, io) {
 }
 
 const strictHint = (app) =>
-  `На сервере ${app.server_name} строгий режим: переменные задаются только там, в /srv/apps/${app.name}/shared/user.env.`
+  `На сервере ${app.server_name} строгий режим: переменные задаются только на нём самом: sudo airlokctl env set ${app.name} ПЕРЕМЕННАЯ, убрать — env unset. ` +
+  `Ответ «command not found» — агент там старый: впишите ПЕРЕМЕННАЯ=значение в /srv/apps/${app.name}/shared/user.env и опубликуйте снова.`
 
 async function listHosted(api, app, io, json, asJSON) {
   const vars = await api.env(app.id)

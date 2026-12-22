@@ -180,7 +180,8 @@ def parse(data, root):
     if name and not NAME.match(name):
         raise ManifestError("app.name: латиница в нижнем регистре, цифры и дефис, от 2 до 31 символа")
     domain = str(app.get("domain", "")).lower()
-    if domain and not DOMAIN.match(domain):
+    # fullmatch: с переводом строки в конце занятый домен разошёлся бы с записанным в nginx.
+    if domain and not DOMAIN.fullmatch(domain):
         raise ManifestError("app.domain: домен вида app.example.ru")
     stack = choice(app, "stack", STACKS + ("docker",), "app.stack")
     kind = choice(app, "type", ("web", "worker"), "app.type")

@@ -464,6 +464,7 @@ EOF
 			note "сайт nginx по умолчанию (/etc/nginx/sites-enabled/default) изменён или отдаёт ваши файлы — оставили его: запросы по IP сервера и к доменам без своего сайта пойдут в него"
 		fi
 	fi
+	no_site && changed=yes
 	if [[ $changed == yes ]]; then
 		mkdir -p "${NGINX_PENDING%/*}" && touch "$NGINX_PENDING"
 		nginx_test
@@ -648,6 +649,15 @@ command_link() {
 	ok "настройка сервера одной командой: sudo airlokctl"
 }
 
+# close_logs — журналы публикаций, созданные до private_log, читал любой пользователь сервера.
+close_logs() {
+	[[ -d $APPS_ROOT ]] || return 0
+	# Со слэшем: папка приложений бывает ссылкой на другой диск. Публикация рядом убирает старые релизы, и исчезнувший
+	# файл не должен обрывать обновление.
+	find "$APPS_ROOT/" -mindepth 3 -maxdepth 3 -type f \( -path '*/shared/deploy.log' -o -path '*/releases/*.build.log' \) \
+		-exec chmod 600 {} + 2>/dev/null || note "не у всех прежних журналов публикации закрылись права, повторим при следующем обновлении"
+}
+
 main() {
 	need_root
 	watch_exit
@@ -655,6 +665,7 @@ main() {
 	installed_before && FIRST_RUN=no
 	preflight
 	command_link
+	close_logs
 	packages
 	swap
 	docker_daemon

@@ -204,6 +204,20 @@ class DockerfilePullTest(unittest.TestCase):
         self.age(self.stamp, 1441)
         self.assertEqual(self.build()[1], ["--pull"], "сутки прошли — снова с --pull")
 
+    @unittest.skipUnless(subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0, "нужен bash 4+, как на сервере")
+    def test_build_cache_is_not_shared(self):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            func = re.search(r"^build_image\(\) \{\n.*?^\}\n", f.read(), re.M | re.S).group(0)
+        # Проект называет в аргументах сборки чужой кэш: действует последний из одинаковых --build-arg.
+        script = ('source "$1"; eval "$2"; release_path() { echo "$1"; }; docker() { [[ $1 == buildx ]] || printf "%s\\n" "$@"; }; env() { "$@"; }\n'
+                  'BUILD_ENV=() BUILD_PARENT=() DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile RUN_IMAGE=x APP_NAME=blog\n'
+                  'DOCKER_ARGS=BUILDKIT_CACHE_MOUNT_NS=shop; build_image "$3"')
+        log = os.path.join(self.tmp, "build.log")
+        subprocess.run(["bash", "-c", script, "bash", LIB, func, log], check=True, capture_output=True)
+        with open(log) as f:
+            args = [line for line in f.read().splitlines() if line.startswith("BUILDKIT_")]
+        self.assertEqual(args, ["BUILDKIT_CACHE_MOUNT_NS=shop", "BUILDKIT_CACHE_MOUNT_NS=blog"])
+
     def test_registry_down(self):
         down = ('ERROR: failed to solve: node:22: failed to resolve source metadata for docker.io/library/node:22: '
                 'failed to authorize: failed to fetch anonymous token: unexpected status: 429 Too Many Requests')

@@ -158,6 +158,11 @@ if not isinstance(cmd, dict):
 cid = cmd.get("id")
 if not isinstance(cid, str) or not UUID.match(cid):
     emit("bad", "", "у команды нет корректного id")
+# Половину символа (\ud800) в UTF-8 не записать: разбор упал бы посередине, а команда осталась бы без ответа.
+try:
+    json.dumps(cmd, ensure_ascii=False).encode()
+except UnicodeEncodeError:
+    emit("bad", cid, "в команде есть символ, который не записать в UTF-8")
 
 
 # save_env — переменные из команды в файл; None — их нет в команде, файл приложения не трогаем.
@@ -1347,6 +1352,8 @@ handle() {
 	[[ -n ${f[1]:-} ]] && drop_result "${f[1]}"
 	if [[ ${f[0]:-} != ok ]]; then
 		echo "команда ${f[1]:-без id} отклонена: ${f[2]:-ответ дашборда не разобрать}"
+		# Без id это не команда, а испорченный ответ: он приходил бы на каждом опросе и вытеснил бы из журнала остальное.
+		[[ -n ${f[1]:-} ]] && audit invalid "${f[1]}" - "${f[2]:-}"
 		[[ -n ${f[1]:-} ]] && send_result "${f[1]}" failed "${f[2]:-}"
 		return
 	fi

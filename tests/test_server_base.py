@@ -948,15 +948,98 @@ class DefaultSiteTest(AptCase):
         self.assertFalse(self.pristine())
 
 
+@unittest.skipUnless(subprocess.run(["install", "--version"], capture_output=True).returncode == 0, "нужны GNU coreutils, как на сервере")
+class NoSiteTest(AptCase):
+    """Домен без сайта не достаётся первому приложению по алфавиту."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.dirname(self.bin)
+        self.conf = os.path.join(self.root, "etc/nginx/conf.d/airlok-no-site.conf")
+        # nginx -T печатает файлы с заголовком, как настоящий; nginx-fails — не принимает конфиг.
+        self.fake("nginx", f"""cd {self.root}
+case $1 in
+-v) echo "nginx version: nginx/${{NGINX:-1.24.0}} (Ubuntu)" >&2 ;;
+-T) $0 -t || exit 1; cat person.conf 2>/dev/null; [ ! -f {self.conf} ] || {{ echo "# configuration file {self.conf}:"; cat {self.conf}; }} ;;
+-t) [ ! -e nginx-fails ] && ! {{ [ -f {self.conf} ] && grep -qE 'listen (80|443|0\\.0\\.0\\.0|\\[::\\]).* default' person.conf 2>/dev/null; }} ;;
+esac""")
+        self.fake("dpkg", '[[ $(printf "%s\\n" "$2" "$4" | sort -V | head -1) == "$4" ]]')
+
+    def run_it(self, person="", **env):
+        with open(os.path.join(self.root, "person.conf"), "w") as f:
+            f.write("# configuration file /etc/nginx/sites-enabled/my:\n" + person)
+        with open(LIB, encoding="utf-8") as f:
+            text = re.search(r"^no_site\(\) \{\n.*?^\}\n", f.read(), re.S | re.M).group(0).replace("=/etc/", f"={self.root}/etc/")
+        out = subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; if no_site; then echo CHANGED; fi', "bash", LIB, text], capture_output=True, text=True,
+                             env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stderr, "")
+        return out.stdout
+
+    def text(self):
+        if not os.path.exists(self.conf):
+            return ""
+        with open(self.conf) as f:
+            return f.read()
+
+    def test_closes_both_ports_once(self):
+        self.assertEqual(self.run_it(), "CHANGED\n")
+        for line in ("listen 80 default_server;", "listen [::]:80 default_server;", "listen 443 ssl http2 default_server;", "listen [::]:443 ssl http2 default_server;"):
+            self.assertIn(f"    {line}\n", self.text())
+        self.assertEqual(self.text().count("return 444;"), 2)
+        self.assertEqual(os.stat(os.path.join(self.root, "etc/ssl/airlok/_none.key")).st_mode & 0o777, 0o600)
+        self.assertEqual(self.run_it(), "", "второй раз менять нечего")
+        self.assertEqual(self.run_it(NGINX="1.28.0"), "CHANGED\n", "сервер обновили до Ubuntu 26.04")
+        self.assertIn("    listen 443 ssl default_server;\n    listen [::]:443 ssl default_server;\n    http2 on;\n", self.text())
+
+    def test_default_server_of_the_person_stays(self):
+        self.run_it()
+        self.assertEqual(self.run_it("server {\n  listen 0.0.0.0 default;\n  listen [::] default;\n  listen 443 ssl default_server;\n  listen [::]:443 ssl default_server;\n}\n"), "CHANGED\n")
+        self.assertEqual(self.text(), "")
+        self.assertEqual(self.run_it("server { listen 80; listen [::]:80; listen 443 ssl; listen [::]:443 ssl; }\n"), "")
+
+    def test_first_site_of_the_person_stays(self):
+        """Без default_server nginx отдаёт чужие домены первому сайту: если это сайт человека, так и остаётся."""
+        mine = "server { listen 80; listen [::]:80; root /srv/my; }  # listen 443;\n#server { listen 443; }\n"
+        shop = "# configuration file /etc/nginx/sites-enabled/airlok-shop.conf:\nserver {\n    listen 80;\n    listen [::]:80;\n    listen 443 ssl;\n    server_name shop.ru;\n}\n"
+        self.run_it(mine + shop)
+        self.assertNotIn("listen 80", self.text())
+        self.assertIn("    listen 443 ssl http2 default_server;\n    listen [::]:443 ssl http2 default_server;\n", self.text())
+        self.assertEqual(self.run_it(shop + "# configuration file /etc/nginx/sites-enabled/my:\n" + mine), "CHANGED\n", "первым стало приложение")
+        self.assertIn("    listen 80 default_server;\n    listen [::]:80 default_server;\n", self.text())
+
+    def test_each_address_on_its_own(self):
+        self.run_it("server {\n  listen *:80;\n  listen 1.2.3.4:443 ssl default_server;\n  listen [::]:443 ssl;\n}\n")
+        self.assertEqual([line.strip() for line in self.text().splitlines() if "listen" in line], ["listen [::]:80 default_server;", "listen 443 ssl http2 default_server;"])
+
+    def test_nginx_refuses(self):
+        self.run_it()
+        was = self.text()
+        fails = os.path.join(self.root, "nginx-fails")
+        open(fails, "w").close()
+        self.assertIn("оставили как было", self.run_it(NGINX="1.28.0"))
+        self.assertEqual(self.text(), was)
+        os.unlink(self.conf)
+        out = self.run_it()
+        self.assertIn("оставили как было", out)
+        self.assertNotIn("CHANGED", out)
+        self.assertEqual(self.text(), "")
+
+    def test_web_runs_it_before_the_check(self):
+        text = func("web")
+        self.assertLess(text.index("sites-enabled/default"), text.index("no_site"))
+        self.assertLess(text.index("no_site"), text.index("nginx_test"))
+
+
 def site_with_uploads(app_dir):
     """Конфиг сайта из шаблона app-deploy.sh с публичными загрузками png."""
     with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
         src = f.read()
     tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF; then\n(.*?)\nEOF\n',
-                    src, re.S).group(1)
+                    src, re.S).group(1).replace("$(tls_listen)", "    listen 443 ssl;")
     block = re.search(r'\t\tuploads_block="\n(.*?)"\n', src, re.S).group(1) + "\n        return 404;\n    }"
     values = {"APP_NAME": "shop", "APP_DOMAIN": "shop.example.ru", "APP_PORT": "3100", "cert": "/c", "key": "/k",
-              "UPLOAD_MAX_MB": "10", "tls_listen": "    listen 443 ssl;", "APP_DIR": app_dir}
+              "UPLOAD_MAX_MB": "10", "APP_DIR": app_dir}
     values["uploads_block"] = "\n" + re.sub(r"\$\{(\w+)\}", lambda m: values[m.group(1)], block)
     out = re.sub(r"\$\{(\w+)\}", lambda m: values[m.group(1)], tpl)
     return out.replace("\\$", "$").replace("\\\\", "\\")

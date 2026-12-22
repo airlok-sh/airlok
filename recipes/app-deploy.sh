@@ -705,6 +705,9 @@ build_image() {
 	while IFS= read -r line; do
 		[[ -n $line ]] && args+=(--build-arg "$line")
 	done <<<"$DOCKER_ARGS"
+	# Кэш RUN --mount=type=cache у BuildKit общий на весь сервер: через него одно приложение подложило бы файлы в
+	# сборку другого. Последним: из двух одинаковых --build-arg действует последний, а прежние называет сам проект.
+	args+=(--build-arg "BUILDKIT_CACHE_MOUNT_NS=${APP_NAME}")
 	[[ -n $DOCKER_TARGET ]] && args+=(--target "$DOCKER_TARGET")
 	local context file
 	context=$(release_path "$DOCKER_CONTEXT") || die "каталог сборки ${DOCKER_CONTEXT} — ссылка за пределы проекта, так нельзя"
@@ -791,6 +794,7 @@ build() {
 	local log=${RELEASE}.build.log pair names=() line
 	for pair in "${BUILD_ENV[@]}"; do names+=("${pair%%=*}"); done
 	((${#names[@]})) && note "переменные сборки: ${names[*]}"
+	private_log "$log"
 	build_limits
 	build_slice
 	if [[ $APP_STACK == docker ]]; then
@@ -1181,6 +1185,7 @@ deploy() {
 	fi
 
 	[[ $APP_STACK == static ]] && static_conf
+	private_log "$log"
 	listen_port
 	save_compose
 	write_compose
@@ -1297,16 +1302,6 @@ nginx_site() {
     }"
 	fi
 
-	# С nginx 1.25.1 (Ubuntu 26.04) HTTP/2 включается директивой http2, а параметр listen … http2
-	# устарел; в 1.24 (Ubuntu 24.04) директивы ещё нет.
-	local tls_listen="    listen 443 ssl http2;
-    listen [::]:443 ssl http2;"
-	if dpkg --compare-versions "$(nginx -v 2>&1 | sed -n 's|^nginx version: nginx/\([0-9.]*\).*|\1|p')" ge 1.25.1; then
-		tls_listen="    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;"
-	fi
-
 	# Прежний конфиг — на случай, если новый nginx не примет: сайт тогда остаётся на нём.
 	local site=/etc/nginx/sites-available/airlok-${APP_NAME}.conf enabled=/etc/nginx/sites-enabled/airlok-${APP_NAME}.conf linked=0
 	rm -f "${site}.prev"
@@ -1323,7 +1318,7 @@ server {
 }
 
 server {
-${tls_listen}
+$(tls_listen)
     server_name ${APP_DOMAIN};
 
     ssl_certificate ${cert};
@@ -1383,6 +1378,8 @@ EOF
 		reload=yes
 	fi
 	rm -f "${site}.prev"
+	# Новый сайт мог встать первым по алфавиту и получать все чужие домены.
+	no_site && reload=yes
 	# Формат лога мог смениться и без правки сайта, а nginx перечитывает его только по reload.
 	[[ $reload == no ]] || systemctl reload nginx
 	ok "https://${APP_DOMAIN} → 127.0.0.1:${APP_PORT}, сертификат ${TLS_KIND}, HTTP перенаправляется на HTTPS"
@@ -1457,6 +1454,14 @@ ensure_project_free() {
 	if ((DB_ENABLED)) && [[ ! -s $APP_DIR/shared/db.env ]] && docker volume inspect "${APP_NAME}_pgdata" >/dev/null 2>&1; then
 		die "на сервере уже есть том Docker ${APP_NAME}_pgdata, который создал не Airlok: в нём могут быть чужие данные. Создайте приложение под другим именем или удалите том сами, если он точно не нужен: docker volume rm ${APP_NAME}_pgdata"
 	fi
+}
+
+# claim_domain — домен закреплён за приложением, пока целы его данные: иначе взломанный дашборд снял бы его с одного
+# приложения и отдал другому. Вызывать после ensure_domain_free: приложение, которое домен ещё отдаёт, записывает его
+# за собой раньше, чем меняет конфиг (hold_domains).
+claim_domain() {
+	[[ -n ${AIRLOK_GIT_REPO:-} ]] || return 0
+	domain_record claim-domain "$APP_NAME" "$AIRLOK_GIT_REPO" "$APP_DOMAIN"
 }
 
 deploy_finished() {
@@ -1625,8 +1630,12 @@ main() {
 	job_phase "$PUBLISH_UNIT" build
 	claim_source
 
+	hold_domains "$APP_NAME"
 	# До сборки: занятый домен выяснится за секунду, а не после нескольких минут npm.
-	[[ $APP_KIND == web ]] && ensure_domain_free
+	if [[ $APP_KIND == web ]]; then
+		ensure_domain_free
+		claim_domain
+	fi
 	ensure_project_free
 	ensure_users
 	layout
@@ -1647,7 +1656,11 @@ main() {
 		return
 	fi
 	nginx_lock
+	# Пока шла сборка, домен могло занять другое приложение.
+	ensure_domain_free
+	claim_domain
 	nginx_site
+	domain_record give-domain "$APP_NAME" "$APP_DOMAIN"
 	nginx_unlock
 	uploads_private
 	nginx_lock

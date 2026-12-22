@@ -614,6 +614,9 @@ class ManifestTest(unittest.TestCase):
                        project({"package.json": "{}"}))
         self.assertEqual((values["APP_DOMAIN"], values["RUN_CMD"], values["NODE_VERSION"]),
                          ("shop.example.ru", "exec node dist/server.js", "20"))
+        # Такой домен разошёлся бы с записанным в nginx, и занятый показался бы свободным.
+        with self.assertRaises(ManifestError):
+            parse({"version": 1, "app": {"domain": "shop.example.ru\n"}}, project({"package.json": "{}"}))
 
     def test_env_from_example(self):
         # Как .env.example у PonchesDev/favicon-uploader; правила те же, что у сборщика хостинга.

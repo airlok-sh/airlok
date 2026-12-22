@@ -154,6 +154,9 @@ main() {
 
 	local kept=""
 	step "Убираем ${NAME} с сервера"
+	# Данные остаются — домены тоже остаются за приложением: иначе дашборд убрал бы его и отдал домен другому. До
+	# остановки: отказ не должен застать сайт уже без контейнеров.
+	((WITH_DATA)) || hold_domains "$NAME"
 	stop_jobs
 	((WITH_DATA)) || last_backup
 	stop_containers
@@ -170,6 +173,7 @@ main() {
 	rm -f "/run/airlok-deploy-${NAME}.lock"
 
 	if ((WITH_DATA)); then
+		python3 "$RECIPES_DIR/strict.py" drop-domains "$NAME" || note "домены приложения остались записаны за ним"
 		printf '\n%sГотово:%s приложение %s убрано с сервера вместе с данными\n' "$C_B" "$C_0" "$NAME"
 		return
 	fi

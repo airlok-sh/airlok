@@ -145,8 +145,8 @@ def site_conf(app):
         tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF; then\n(.*?)\nEOF\n',
                         f.read(), re.S).group(1)
     values = {"APP_NAME": app, "APP_DOMAIN": app + ".example.ru", "APP_PORT": "3000", "cert": "/c", "key": "/k",
-              "UPLOAD_MAX_MB": "10", "uploads_block": "", "tls_listen": "    listen 443 ssl;"}
-    out = re.sub(r"\$\{(\w+)\}", lambda m: values[m.group(1)], tpl)
+              "UPLOAD_MAX_MB": "10", "uploads_block": ""}
+    out = re.sub(r"\$\{(\w+)\}", lambda m: values[m.group(1)], tpl.replace("$(tls_listen)", "    listen 443 ssl;"))
     return out.replace("\\$", "$").replace("\\\\", "\\")
 
 

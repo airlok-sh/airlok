@@ -15,6 +15,10 @@
     strict.py branches РЕПОЗИТОРИЙ  — для github-deploy.sh: ветки, из которых можно публиковать; * — любая
     strict.py claim ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ — для app-deploy.sh, до сборки: можно ли этому коду к данным приложения
     strict.py bind ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ  — закрепить приложение за репозиторием
+    strict.py claim-domain ПРИЛОЖЕНИЕ РЕПОЗИТОРИЙ ДОМЕН — для app-deploy.sh: не отберёт ли публикация чужой домен
+    strict.py hold-domain ПРИЛОЖЕНИЕ ДОМЕН… — записать за приложением домены, которые ещё ни за кем
+    strict.py give-domain ПРИЛОЖЕНИЕ ДОМЕН — закрепить домен за приложением, у прежнего он отбирается
+    strict.py drop-domains ПРИЛОЖЕНИЕ — забыть домены приложения, убранного вместе с данными
 
 То же с меню и пояснениями — команда airlokctl.
 
@@ -35,6 +39,7 @@ from typing import NamedTuple
 
 POLICY = "/etc/airlok/policy.env"
 APPS_ROOT = "/srv/apps"
+DOMAINS = "/etc/airlok/domains"
 LOCK_WAIT = 10
 RECIPES = os.path.dirname(os.path.realpath(__file__))
 # Окна, которые дашборд держит открытыми на сервере часами: терминал, чат, файлы и вывод автоматизации.
@@ -43,6 +48,8 @@ REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Как в агенте: другого вида он команду публикации не примет.
 GIT_URL = re.compile(r"^https://[a-z0-9.-]+(/[A-Za-z0-9_][A-Za-z0-9_.~-]*){2,8}\.git$")
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{1,30}")
+# Свободнее, чем в агенте и airlok.yml: имя приложения бывает с дефисом на конце, а с ним и адрес по умолчанию.
+DOMAIN = re.compile(r"(?=.{1,253}$)([a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{1,62}")
 # Ветка в том же виде, в каком её принимает агент; пустые части пути git всё равно не знает.
 BRANCH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*")
 # От самого свободного ответа к самому строгому.
@@ -398,12 +405,20 @@ def bound_repo(app):
         return None
     try:
         shared = os.path.join(APPS_ROOT, app, "shared")
-        # Одна запись без данных — от публикации, которая остановилась, ещё ничего не создав.
-        if not os.path.lexists(shared) or not has_data(app):
+        # Одна запись без данных — от публикации, которая остановилась, ещё ничего не создав. Закреплённый домен — тоже
+        # данные: иначе его вместе с именем занял бы другой репозиторий.
+        if not os.path.lexists(shared) or not (has_data(app) or app in read_domains().values()):
             return ""
+    except (OSError, PolicyError):
+        return None
+    return saved_repo(app)
+
+
+def saved_repo(app):
+    """Запись о репозитории приложения, даже если данных ещё нет; None — её нет или её не понять."""
+    try:
         with open(shared_file(app, "git.repo"), encoding="utf-8", newline="") as f:
-            repo = f.read(1000)
-        repo = repo.removesuffix("\n")
+            repo = f.read(1000).removesuffix("\n")
         return repo if normalize(repo) == repo else None
     except (OSError, UnicodeDecodeError, PolicyError):
         return None
@@ -459,6 +474,76 @@ def claim(app, repo):
     if policy.strict and policy.answer("deploy_new") != "allow":
         raise PolicyError(f"строгий режим: {other_repo(app, repo)}")
     return False
+
+
+def load_domains():
+    try:
+        # newline: \r в конце строки — тоже непонятная запись, Python сам бы его убрал.
+        with open(DOMAINS, encoding="utf-8", newline="") as f:
+            pairs = [line.split(" ") for line in f.read().split("\n") if line]
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as e:
+        raise PolicyError(f"{DOMAINS} не прочитать") from e
+    if not all(len(p) == 2 and DOMAIN.fullmatch(p[0]) and APP_NAME.fullmatch(p[1]) for p in pairs) or len(dict(pairs)) != len(pairs):
+        raise PolicyError(f"файл {DOMAINS} записан непонятно, нужны строки вида «shop.ru shop», каждый домен один раз: поправьте его на "
+                          "самом сервере")
+    return dict(pairs)
+
+
+def live_domains(domains):
+    return {domain: app for domain, app in domains.items() if os.path.isdir(shared_file(app, ""))}
+
+
+def read_domains():
+    """За каким приложением закреплён домен. Запись действует, пока целы данные приложения."""
+    return live_domains(load_domains())
+
+
+def update_domains(app, change):
+    if not APP_NAME.fullmatch(app):
+        raise PolicyError(f"некорректное имя приложения: {repr(app)[:60]}")
+    try:
+        with locked(DOMAINS):
+            before = load_domains()
+            after = change(live_domains(before))
+            if after != before:
+                write_atomic(DOMAINS, "".join(f"{d} {a}\n" for d, a in sorted(after.items())), 0o644)
+    except OSError as e:
+        raise PolicyError(f"не удалось записать, чьи домены у {app}: {e.strerror}") from e
+
+
+def hold_domains(app, names):
+    """Записывает только домены, которые ещё ни за кем. Чего DOMAIN не пропускает (маски, «_»), публикация и так не займёт."""
+    update_domains(app, lambda domains: {**{name: app for name in names if DOMAIN.fullmatch(name)}, **domains})
+
+
+def give_domain(app, domain):
+    check_domain(domain)
+    update_domains(app, lambda domains: {**domains, domain: app})
+
+
+def drop_domains(app):
+    """Без этого запись ожила бы вместе с именем, если его потом займёт другое приложение."""
+    update_domains(app, lambda domains: {domain: a for domain, a in domains.items() if a != app})
+
+
+def check_domain(domain):
+    if not DOMAIN.fullmatch(domain):
+        raise PolicyError(f"некорректный домен: {repr(domain)[:80]}")
+
+
+def claim_domain(app, repo, domain):
+    """Дашборд может снять домен с одного приложения и назвать его в публикации другого: в строгом режиме чужой код не
+    получает вместе с доменом и посетителей. Приложения одного репозитория меняются доменами свободно."""
+    check_domain(domain)
+    holder = read_domains().get(domain, app)
+    if holder == app or is_own_repo(holder, repo):
+        return
+    policy = read_policy()
+    if policy.strict and not policy.answer("domain") == policy.answer("deploy_new") == "allow":
+        raise PolicyError(f"строгий режим: домен {domain} закреплён за приложением {holder}, а {app} получило бы его посетителей. "
+                          f"Если домен переносите вы, разрешите это на самом сервере: sudo airlokctl domain bind {app} {domain}")
 
 
 def requested(policy, kind, values):
@@ -691,6 +776,17 @@ def print_claim(args):
         sys.exit(1)
 
 
+def domain_command(command, args):
+    try:
+        if command == "hold-domain":
+            hold_domains(args[0], args[1:])
+        else:
+            {"claim-domain": claim_domain, "give-domain": give_domain, "drop-domains": drop_domains}[command](*args)
+    except (PolicyError, TypeError, IndexError) as e:
+        print(e)
+        sys.exit(1)
+
+
 def main():
     args = sys.argv[1:]
     command = args[0] if args else ""
@@ -699,6 +795,9 @@ def main():
         return
     if command == "claim":
         print_claim(args[1:])
+        return
+    if command in ("claim-domain", "hold-domain", "give-domain", "drop-domains"):
+        domain_command(command, args[1:])
         return
     if command == "show":
         show()

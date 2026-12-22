@@ -14,6 +14,8 @@
   repo allow РЕПО[#ветка]   разрешить публикацию
   repo deny РЕПО[#ветка]    запретить
   repo bind ИМЯ РЕПО        сменить репозиторий приложения
+  domain                    чьи домены на сервере
+  domain bind ИМЯ ДОМЕН     закрепить домен за приложением
   env list ИМЯ              имена переменных
   env set ИМЯ ПЕРЕМЕННАЯ    задать; значение спросит сам
   env unset ИМЯ ПЕРЕМЕННАЯ  убрать
@@ -80,7 +82,7 @@ TTY_LINE = 4095
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?)")
 COMMAND = re.compile(r"(sudo (?:(?!\. [А-ЯЁ]| или ).)+)")
 ENV_LINE = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*)", re.S)
-DECISIONS = {"accepted": "принята", "refused": "отказ", "needs_approval": "отказ, нужно согласие"}
+DECISIONS = {"accepted": "принята", "refused": "отказ", "needs_approval": "отказ, нужно согласие", "invalid": "ошибка в команде"}
 ANSWERS = {"allow": "Можно дашборду", "ask": "Спросить вас (пока это отказ)", "deny": "Нельзя дашборду"}
 ASK_NOTE = ("«Спросить» пока значит «отказать»: подтверждать запросы эта версия ещё не умеет. Такую команду дашборда сервер "
             "не выполнит и ответит почему.")
@@ -297,9 +299,12 @@ def need_app(app):
     return app
 
 
-def shared_dir(app):
-    """Папка с секретами приложения. Писать в неё может только root, иначе файл в ней мог бы оказаться чужой ссылкой."""
-    path = os.path.join(strict.APPS_ROOT, need_app(app), "shared")
+def shared_dir(app, claimed=False):
+    """Папка с секретами приложения. Писать в неё может только root, иначе файл в ней мог бы оказаться чужой ссылкой.
+    claimed — годится и имя, занятое первой публикацией, которая не дошла до конца."""
+    if not (claimed and strict.APP_NAME.fullmatch(app) and strict.has_binding(app)):
+        need_app(app)
+    path = os.path.join(strict.APPS_ROOT, app, "shared")
     try:
         st = os.lstat(path)
     except OSError as e:
@@ -549,6 +554,57 @@ def bind_repo(app, repo):
     if name == "strict" and strict.allowed_branches(policy.repos, repo) is None:
         say("Публиковать его дашборду ещё нельзя, разрешите:")
         hint(f"repo allow {repo}")
+    return 0
+
+
+def cmd_domain(args, as_json):
+    action = args[0] if args else "list"
+    if action == "bind":
+        return bind_domain(*plain(args, 3)[1:])
+    if action != "list":
+        raise CtlError(f"нет такой команды: domain {action}. Все команды: airlokctl help")
+    plain(args, 0, 1)
+    found = strict.read_domains()
+    if as_json:
+        emit(found)
+        return 0
+    if not found:
+        say("Записей пока нет: домен закрепляется за приложением при публикации.")
+        return 0
+    say("В строгом режиме эти домены дашборд не отдаст приложению из другого репозитория:")
+    for domain, app in sorted(found.items()):
+        say(f"  {domain}: {app}", "    ")
+    return 0
+
+
+def ascii_domain(domain):
+    """Домен так, как его пишет nginx: кириллица — в punycode."""
+    try:
+        domain = domain.strip().rstrip(".").lower().encode("idna").decode()
+    except UnicodeError:
+        domain = ""
+    if not strict.DOMAIN.fullmatch(domain):
+        raise CtlError("некорректный домен, нужен вид shop.example.ru")
+    return domain
+
+
+def bind_domain(app, domain):
+    shared_dir(app, claimed=True)
+    domain = ascii_domain(domain)
+    now = strict.read_domains().get(domain)
+    if now == app:
+        say(f"{domain} уже закреплён за {app}.")
+        return 0
+    repo = strict.saved_repo(app)
+    # Имя приложения мог занять взломанный дашборд, поэтому человек видит, чей код получит посетителей.
+    confirm_name(app, f"Посетители {domain} попадут в приложение {app}. Репозиторий этого приложения: {repo or 'не записан'}. Если вы его здесь "
+                      f"не публиковали, не продолжайте. Сейчас домен {f'закреплён за {now}' if now else 'ни за кем не закреплён'}.")
+    with deploy_lock(app):
+        if strict.saved_repo(app) != repo:
+            raise CtlError(f"пока вы отвечали, репозиторий {app} сменился: проверьте его и повторите")
+        strict.give_domain(app, domain)
+    say(f"Готово: {domain} закреплён за {app}. Чтобы сайт открылся по нему, сначала уберите домен у прежнего приложения, если он там "
+        f"ещё указан, затем укажите у {app} и опубликуйте.")
     return 0
 
 
@@ -874,10 +930,10 @@ def cmd_doctor(args, as_json):
     return 1 if failed else 0
 
 
-COMMANDS = {"status": cmd_status, "policy": cmd_policy, "repo": cmd_repo, "env": cmd_env, "logs": cmd_logs, "restart": cmd_restart,
-            "remove": cmd_remove, "backup": cmd_backup, "update": cmd_update, "log": cmd_log, "doctor": cmd_doctor}
+COMMANDS = {"status": cmd_status, "policy": cmd_policy, "repo": cmd_repo, "domain": cmd_domain, "env": cmd_env, "logs": cmd_logs,
+            "restart": cmd_restart, "remove": cmd_remove, "backup": cmd_backup, "update": cmd_update, "log": cmd_log, "doctor": cmd_doctor}
 # Команды, которые меняют сервер: ответа в JSON у них нет.
-CHANGES = {"policy": ("enable", "disable", "set"), "repo": ("allow", "deny", "bind"), "env": ("set", "unset"), "backup": ("now",),
+CHANGES = {"policy": ("enable", "disable", "set"), "repo": ("allow", "deny", "bind"), "domain": ("bind",), "env": ("set", "unset"), "backup": ("now",),
            "update": ("agent", "system"), "restart": (), "remove": ()}
 
 
@@ -949,13 +1005,17 @@ def apps_screen():
     do("status")
     if not (app := pick_app()):
         return
-    title = ["Показать логи", "Перезапустить", "Сделать копию", "Сменить репозиторий", "Убрать, данные оставить", "Убрать вместе с данными"]
+    title = ["Показать логи", "Перезапустить", "Сделать копию", "Сменить репозиторий", "Закрепить домен", "Убрать, данные оставить",
+             "Убрать вместе с данными"]
     print(f"\n{app}")
     choice = choose(title)
     if choice == 4:
         do("repo", "bind", app, ask("Новый репозиторий, владелец/имя: "))
+    elif choice == 5:
+        do("domain")
+        do("domain", "bind", app, ask("Домен: "))
     elif choice:
-        do(*(("logs", app), ("restart", app), ("backup", "now", app), (), ("remove", app), ("remove", app, "--with-data"))[choice - 1])
+        do(*(("logs", app), ("restart", app), ("backup", "now", app), (), (), ("remove", app), ("remove", app, "--with-data"))[choice - 1])
 
 
 def policy_screen():

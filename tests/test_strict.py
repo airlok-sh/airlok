@@ -432,6 +432,203 @@ class ClaimSourceTest(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
 
+class DomainTest(unittest.TestCase):
+    """Домен вместе с посетителями не уходит приложению из другого репозитория."""
+
+    DOMAIN = "shop.ru"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.apps, self.domains = tmp.name, os.path.join(tmp.name, "apps"), os.path.join(tmp.name, "domains")
+        self.policy = os.path.join(tmp.name, "policy.env")
+        self.strict = strict.Policy(True, ("owner/shop", "owner/blog"))
+        for name, value in (("APPS_ROOT", self.apps), ("DOMAINS", self.domains), ("read_policy", lambda: self.strict)):
+            patch = mock.patch.object(strict, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for app in ("shop", "blog"):
+            self.app(app, f"owner/{app}")
+
+    def app(self, name, repo):
+        os.makedirs(os.path.join(self.apps, name, "shared", "backups"))
+        strict.bind(name, repo)
+
+    def refused(self, app="blog", repo="owner/blog", domain=DOMAIN):
+        with self.assertRaises(strict.PolicyError) as e:
+            strict.claim_domain(app, repo, domain)
+        return str(e.exception)
+
+    def test_domain_stays_with_the_app(self):
+        strict.claim_domain("shop", "owner/shop", self.DOMAIN)
+        strict.give_domain("shop", self.DOMAIN)
+        why = self.refused()
+        self.assertIn("закреплён за приложением shop", why)
+        self.assertTrue(why.endswith("sudo airlokctl domain bind blog shop.ru"), why)
+        strict.claim_domain("shop", "owner/shop", self.DOMAIN)
+        strict.claim_domain("blog", "owner/blog", "blog.ru")
+        strict.hold_domains("blog", [self.DOMAIN])
+        self.refused()
+        strict.give_domain("blog", self.DOMAIN)
+        strict.claim_domain("blog", "owner/blog", self.DOMAIN)
+        self.refused("shop", "owner/shop")
+
+    def test_apps_of_one_repo_exchange_domains(self):
+        self.app("api", "owner/shop")
+        strict.give_domain("shop", self.DOMAIN)
+        strict.claim_domain("api", "Owner/Shop", self.DOMAIN)
+        self.refused("api", "owner/blog")
+
+    def test_name_does_not_bring_old_domains_back(self):
+        strict.give_domain("shop", self.DOMAIN)
+        strict.give_domain("blog", "blog.ru")
+        subprocess.run(["rm", "-r", os.path.join(self.apps, "shop")], check=True)
+        strict.drop_domains("shop")
+        self.app("shop", "owner/blog")
+        self.assertEqual(strict.read_domains(), {"blog.ru": "blog"})
+
+    def test_only_free_domains_are_held(self):
+        strict.give_domain("blog", "www.shop.ru")
+        strict.hold_domains("shop", ["shop.ru", "www.shop.ru", "_", "*.shop.ru", "~^x$", "localhost", "shop-.1-2-3-4.sslip.io"])
+        self.assertEqual(strict.read_domains(), {"shop.ru": "shop", "www.shop.ru": "blog", "shop-.1-2-3-4.sslip.io": "shop"})
+
+    def test_record_lives_as_long_as_the_data(self):
+        strict.give_domain("shop", self.DOMAIN)
+        subprocess.run(["rm", "-r", os.path.join(self.apps, "shop")], check=True)
+        strict.claim_domain("blog", "owner/blog", self.DOMAIN)
+        strict.hold_domains("blog", [self.DOMAIN])
+        self.assertEqual(strict.read_domains(), {self.DOMAIN: "blog"})
+
+    def test_profiles(self):
+        strict.give_domain("shop", self.DOMAIN)
+        rules = {name: "deny" for name in strict.ACTIONS}
+        for self.strict in (strict.Policy(True, (), "confirm"), strict.Policy(True, (), "custom", {**rules, "domain": "allow"}),
+                            strict.Policy(True, (), "custom", {**rules, "deploy_new": "allow"})):
+            self.refused()
+        for self.strict in (strict.Policy(False), strict.Policy(True, (), "custom", {**rules, "deploy_new": "allow", "domain": "allow"})):
+            strict.claim_domain("blog", "owner/blog", self.DOMAIN)
+
+    def test_unclear_record_opens_nothing(self):
+        for data in (b"shop.ru\n", b"shop.ru  shop\n", b"shop.ru shop extra\n", b"SHOP.ru shop\n", b"shop.ru ../x\n", b"shop.ru shop\r\n", b"\xff\n",
+                     b"shop.ru shop\nshop.ru blog\n"):
+            with open(self.domains, "wb") as f:
+                f.write(data)
+            self.refused()
+            with self.assertRaises(strict.PolicyError, msg=data):
+                strict.give_domain("blog", self.DOMAIN)
+        os.unlink(self.domains)
+        for app, domain in (("shop", "shop.ru\n"), ("shop", "a b.ru"), ("shop", ""), ("shop", "shop.ru blog"), ("../x", "shop.ru"), ("shop", "*.shop.ru")):
+            with self.assertRaises(strict.PolicyError, msg=domain):
+                strict.give_domain(app, domain)
+        self.assertFalse(os.path.exists(self.domains))
+
+    def test_name_with_a_domain_is_not_free(self):
+        """Человек закрепил домен за приложением, которое ещё не вышло: имя с доменом не достанется другому репозиторию."""
+        strict.bind("new", "owner/shop")
+        self.assertEqual(strict.bound_repo("new"), "")
+        strict.give_domain("new", self.DOMAIN)
+        self.assertEqual(strict.bound_repo("new"), "owner/shop")
+        with self.assertRaises(strict.PolicyError):
+            strict.claim("new", "owner/blog")
+
+    def recipe(self, name, served, *, repo, domain=DOMAIN, call="hold_domains \"$APP_NAME\"; claim_domain; echo BUILD; domain_record give-domain \"$APP_NAME\" \"$APP_DOMAIN\""):
+        if not server_shell():
+            self.skipTest("нужен bash 4+, как на сервере")
+        """Функции app-deploy.sh с настоящим strict.py; served — домен из нынешнего конфига сайта."""
+        with open(os.path.join(RECIPES, "strict.py"), encoding="utf-8") as f:
+            source = f.read()
+        for old, new in (("/etc/airlok/policy.env", self.policy), ("/srv/apps", self.apps), ("/etc/airlok/domains", self.domains)):
+            source = source.replace(f'"{old}"', repr(new))
+        with open(os.path.join(self.dir, "strict.py"), "w", encoding="utf-8") as f:
+            f.write(source)
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            body = f.read()
+        sites = os.path.join(self.dir, "sites")
+        os.makedirs(sites, exist_ok=True)
+        conf = os.path.join(sites, f"airlok-{name}.conf")
+        if served:
+            with open(conf, "w") as f:
+                f.write(f"server {{\n    server_name {served};\n}}\n")
+        with open(os.path.join(RECIPES, "lib.sh"), encoding="utf-8") as f:
+            hold = re.search(r"^hold_domains\(\) \{\n.*?^\}", f.read(), re.S | re.M).group(0).replace("/etc/nginx/sites-enabled", sites)
+        script = "\n".join(['source "$1"; set -euo pipefail', hold, re.search(r"^claim_domain\(\) \{\n.*?^\}", body, re.S | re.M).group(0),
+                            f"RECIPES_DIR={self.dir!r} POLICY_CONF={self.policy!r} APP_NAME={name} APP_DOMAIN={domain}", call])
+        return subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh")], env={**os.environ, "AIRLOK_GIT_REPO": repo},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+
+    def test_dashboard_moves_a_domain_published_before(self):
+        """Приложение опубликовано до записей. Дашборд переводит его на другой адрес, а домен называет в публикации чужого."""
+        strict.write_policy(self.strict, self.policy)
+        self.assertEqual(self.recipe("shop", self.DOMAIN, repo="owner/shop", domain="other.ru"), "BUILD\n")
+        self.assertEqual(strict.read_domains(), {self.DOMAIN: "shop", "other.ru": "shop"})
+        out = self.recipe("blog", "blog.ru", repo="owner/blog")
+        self.assertNotIn("BUILD", out)
+        self.assertIn("Ошибка: строгий режим: домен shop.ru закреплён", out)
+        self.assertEqual(self.recipe("blog", "blog.ru", repo=""), "BUILD\n", "папку публикует человек на сервере")
+        self.assertEqual(strict.read_domains()[self.DOMAIN], "blog")
+
+    def test_every_name_of_the_site_is_held(self):
+        strict.write_policy(self.strict, self.policy)
+        self.recipe("shop", "Shop.ru www.shop.ru *.shop.ru", repo="owner/shop", domain="other.ru")
+        self.assertEqual(strict.read_domains(), {self.DOMAIN: "shop", "www.shop.ru": "shop", "other.ru": "shop"})
+        self.assertIn("закреплён за приложением shop", self.recipe("blog", "", repo="owner/blog", domain="www.shop.ru"))
+
+    def test_name_with_a_trailing_dash(self):
+        strict.write_policy(self.strict, self.policy)
+        self.app("shop-", "owner/shop")
+        self.assertEqual(self.recipe("shop-", "", repo="owner/shop", domain="shop-.1-2-3-4.sslip.io"), "BUILD\n")
+
+    def test_removed_app_keeps_its_domains(self):
+        """app-remove.sh: без --with-data домен остаётся за приложением, а отказ приходит до остановки контейнеров."""
+        with open(os.path.join(RECIPES, "app-remove.sh"), encoding="utf-8") as f:
+            main = f.read()
+        main = main[main.index("\nmain() {"):]
+        self.assertLess(main.index('((WITH_DATA)) || hold_domains "$NAME"'), main.index("stop_jobs"))
+        self.assertLess(main.index("remove_files"), main.index("drop-domains"))
+        strict.write_policy(self.strict, self.policy)
+        call = 'hold_domains "$APP_NAME"; echo STOPPED'
+        self.assertEqual(self.recipe("shop", self.DOMAIN, repo="", call=call), "STOPPED\n")
+        self.assertEqual(strict.read_domains(), {self.DOMAIN: "shop"})
+        with open(self.domains, "w") as f:
+            f.write("мусор\n")
+        out = self.recipe("shop", self.DOMAIN, repo="", call=call)
+        self.assertNotIn("STOPPED", out)
+        self.assertIn("записан непонятно", out)
+        strict.write_policy(strict.Policy(), self.policy)
+        self.assertIn("STOPPED", self.recipe("shop", self.DOMAIN, repo="", call=call))
+
+    def test_recipe_in_normal_mode_only_remembers(self):
+        strict.write_policy(strict.Policy(), self.policy)
+        self.recipe("shop", "", repo="owner/shop")
+        self.assertEqual(self.recipe("blog", "", repo="owner/blog"), "BUILD\n")
+        self.assertEqual(strict.read_domains(), {self.DOMAIN: "blog"})
+        self.assertEqual(self.recipe("blog", "_", repo="owner/blog"), "BUILD\n", "конфиг, правленный руками")
+        with open(self.domains, "w") as f:
+            f.write("мусор\n")
+        out = self.recipe("blog", "", repo="owner/blog")
+        self.assertIn("BUILD", out)
+        self.assertIn("не записали, чей это домен", out)
+
+    def test_failed_check_is_a_refusal(self):
+        strict.write_policy(self.strict, self.policy)
+        with open(self.domains, "w") as f:
+            f.write("мусор\n")
+        for served, domain in (("", self.DOMAIN), (self.DOMAIN, "other.ru")):
+            out = self.recipe("shop", served, repo="owner/shop", domain=domain)
+            self.assertNotIn("BUILD", out)
+            self.assertIn("записан непонятно", out)
+
+    def test_order_in_the_recipe(self):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            main = f.read()
+        main = main[main.index("\nmain() {"):]
+        steps = ("flock -n 8", "claim_source\n", 'hold_domains "$APP_NAME"\n', "ensure_domain_free\n", "claim_domain\n", "build\n", "nginx_lock\n",
+                 "ensure_domain_free\n", "claim_domain\n", "nginx_site\n", "domain_record give-domain", "nginx_unlock\n")
+        at = 0
+        for step in steps:
+            at = main.index(f"\t{step}", at) + 1
+
+
 class RepoRulesTest(unittest.TestCase):
     def test_branches(self):
         repos = ("owner/shop", "owner/site#main", "owner/site#release/1.x", "owner/both", "owner/both#main", "owner/bad#", "owner/bad2#a b", "Owner/Case")
@@ -759,6 +956,7 @@ class AppTailTest(unittest.TestCase):
         with open(self.log, encoding="utf-8") as f:
             self.assertIn("secret", f.read())
         self.assertEqual(out.stdout, f"в {self.log} на сервере\n")
+        self.assertEqual(os.stat(self.log).st_mode & 0o777, 0o600)
 
     def test_normal_mode_shows_output(self):
         out = self.tail("normal")
@@ -772,6 +970,54 @@ class AppTailTest(unittest.TestCase):
                 source = f.read()
             self.assertIn("app_tail ", source, name)
             self.assertNotIn("compose logs", source, name)
+
+
+class PrivateLogTest(unittest.TestCase):
+    """Журналы публикаций читает только root: в них бывают адреса баз с паролями."""
+
+    def source(self, name):
+        with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_private_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = os.path.join(tmp, "old.log"), os.path.join(tmp, "new.log")
+            with open(old, "w") as f:
+                f.write("прежнее\n")
+            os.chmod(old, 0o644)
+            subprocess.run(["bash", "-c", 'source "$1"; umask 022; private_log "$2"; private_log "$3"; echo строка >"$3"', "bash",
+                            os.path.join(RECIPES, "lib.sh"), old, new], check=True)
+            self.assertEqual([os.stat(p).st_mode & 0o777 for p in (old, new)], [0o600, 0o600])
+            with open(old) as f:
+                self.assertEqual(f.read(), "прежнее\n")
+
+    def test_recipe_closes_logs_before_writing(self):
+        source = self.source("app-deploy.sh")
+        for name, first in (("deploy", "compose up"), ("build", "dockerfile_build")):
+            func = re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.S | re.M).group(0)
+            self.assertLess(func.index('private_log "$log"'), func.index(first), name)
+
+    def test_old_logs_are_closed_on_update(self):
+        source = self.source("server-base.sh")
+        self.assertRegex(source, r"\tclose_logs\n")
+        func = re.search(r"^close_logs\(\) \{\n.*?^\}", source, re.S | re.M).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {"shop/shared/deploy.log": 0o600, "shop/releases/abc.build.log": 0o600, "shop/shared/port": 0o644,
+                     "shop/shared/uploads/deploy.log": 0o644, "shop/releases/abc/x.build.log": 0o644}
+            for path in paths:
+                os.makedirs(os.path.dirname(os.path.join(tmp, path)), exist_ok=True)
+                with open(os.path.join(tmp, path), "w"):
+                    pass
+                os.chmod(os.path.join(tmp, path), 0o644)
+            os.symlink(os.path.join(tmp, "shop/shared/port"), os.path.join(tmp, "shop/releases/evil.build.log"))
+            # Папка приложений бывает ссылкой на другой диск.
+            link = tempfile.mkdtemp(dir=os.path.dirname(tmp))
+            self.addCleanup(os.rmdir, link)
+            self.addCleanup(lambda: os.path.islink(link + "/apps") and os.unlink(link + "/apps"))
+            os.symlink(tmp, link + "/apps")
+            for root in (link + "/apps", os.path.join(tmp, "нет")):
+                subprocess.run(["bash", "-c", f"set -euo pipefail\nAPPS_ROOT={root!r}\n{func}\nclose_logs"], check=True)
+            self.assertEqual({p: os.stat(os.path.join(tmp, p)).st_mode & 0o777 for p in paths}, paths)
 
 
 class LogsServiceTest(unittest.TestCase):
@@ -966,6 +1212,17 @@ class HandleTest(unittest.TestCase):
         self.assertIn("airlokctl repo bind shop owner/other", out)
         self.assertIn("RUN deploy", self.handle({"kind": "deploy", "deploy": {"app": "other", "repo": "owner/other", "sha": "a" * 40}}))
 
+    def test_command_with_an_error_is_in_the_log(self):
+        self.assertNotIn("RUN ", self.handle({"kind": "restart", "restart": {"app": "../x"}}))
+        with open(self.audit, encoding="utf-8") as f:
+            self.assertRegex(f.read(), rf"^\S+ invalid {CID} - .*имя")
+        out = self.handle({"kind": "restart", "restart": {"app": "shop"}, "title": "\ud800"})
+        self.assertIn(f"result {CID} failed", out)
+        self.assertNotIn("RUN ", out)
+        self.handle({"kind": "restart", "id": "x\naccepted"})
+        with open(self.audit, encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 2, "без настоящего id это не команда")
+
     def test_db_query_gets_an_answer_on_its_own_route(self):
         self.enable()
         out = self.handle({"kind": "db_query", "db_query": {"app": "shop", "statements": []}})
@@ -1085,7 +1342,7 @@ class HandleTest(unittest.TestCase):
         subprocess.run(["bash", "-c", f"{agent_funcs('audit')}\nAUDIT_LOG=$1 AUDIT_MAX_BYTES=100000; audit refused $'x\\ny' \"$(printf '%5000s' z)\"", "bash", self.audit])
         with open(self.audit, encoding="utf-8") as f:
             lines = f.read().splitlines()
-        self.assertEqual([line.split()[1] for line in lines], ["refused", lines[1].split()[1], "refused"], "одна команда — одна строка")
+        self.assertEqual([line.split()[1] for line in lines], ["refused", *["invalid"] * 3, lines[4].split()[1], "refused"], "одна команда — одна строка")
         self.assertLess(max(map(len, lines)), 1100)
 
     def test_update_without_a_version_is_not_a_success(self):

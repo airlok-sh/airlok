@@ -88,11 +88,51 @@ strict_mode() {
 		! iconv -f UTF-8 -t UTF-8 "$POLICY_CONF" >/dev/null 2>&1
 }
 
+# private_log ЛОГ — журнал публикации читает только root: в выводе приложений и сборки бывают пароли.
+private_log() {
+	(umask 077 && : >>"$1") && chmod 600 "$1"
+}
+
+# site_domains ФАЙЛ — все имена сайта из конфига nginx: www рядом с доменом дописывают руками. Регистр nginx не различает.
+site_domains() {
+	[[ ! -f $1 ]] || awk '$1 == "server_name" {
+		for (i = 2; i <= NF; i++) { n = tolower($i); last = sub(/;.*/, "", n); if (n != "" && !seen[n]++) print n; if (last) break }
+	}' "$1"
+}
+
+# hold_domains ИМЯ — записать за приложением домены, которые оно отдаёт сейчас, пока публикация или удаление их не
+# сняли: у опубликованных раньше записи нет, и домен достался бы любому.
+hold_domains() {
+	local served=()
+	mapfile -t served < <(site_domains "/etc/nginx/sites-enabled/airlok-$1.conf")
+	((${#served[@]} == 0)) || domain_record hold-domain "$1" "${served[@]}"
+}
+
+# domain_record КОМАНДА… — команда strict.py о доменах. В строгом режиме её отказ и сбой останавливают рецепт.
+domain_record() {
+	local answer
+	answer=$(python3 "$RECIPES_DIR/strict.py" "$@" 2>&1) && return 0
+	strict_mode && die "${answer:-строгий режим: не удалось проверить, чей это домен}"
+	note "не записали, чей это домен: ${answer}"
+}
+
+# tls_listen [default_server] — строки listen для HTTPS. С nginx 1.25.1 (Ubuntu 26.04) HTTP/2 включается директивой
+# http2, а параметр listen … http2 устарел; в 1.24 (Ubuntu 24.04) директивы ещё нет.
+tls_listen() {
+	local flag=${1:+ $1}
+	if dpkg --compare-versions "$(nginx -v 2>&1 | sed -n 's|^nginx version: nginx/\([0-9.]*\).*|\1|p')" ge 1.25.1; then
+		printf '    listen 443 ssl%s;\n    listen [::]:443 ssl%s;\n    http2 on;\n' "$flag" "$flag"
+	else
+		printf '    listen 443 ssl http2%s;\n    listen [::]:443 ssl http2%s;\n' "$flag" "$flag"
+	fi
+}
+
 # app_tail ЛОГ показывает последние строки упавшего приложения (compose задаёт сам рецепт) и печатает,
 # где их искать. В строгом режиме они остаются только в файле на сервере: вывод рецепта уходит
 # в дашборд, а в выводе приложений бывают адреса баз с паролями.
 app_tail() {
 	if strict_mode; then
+		private_log "$1"
 		compose logs --tail 30 app >>"$1" 2>&1 || true
 		note "строгий режим: последние строки приложения — в $1, на сервере" >&2
 		echo "в $1 на сервере"
@@ -339,7 +379,8 @@ write_if_changed() {
 # Общий замок сервера на правку сайтов nginx и вызовы certbot: публикация одного приложения и удаление
 # другого идут разом, а nginx -t проверяет все сайты сразу и увидел бы чужой недопроверенный конфиг.
 # Замок берут последним, когда замок приложения и очередь публикаций уже взяты, и держат только на
-# время самого блока: внутри него других замков не берут, поэтому взаимной блокировки нет.
+# время самого блока: внутри него берут только замок записей о доменах (strict.py), а его держатель других не ждёт,
+# поэтому взаимной блокировки нет.
 NGINX_LOCK=/run/airlok-nginx.lock
 # certbot под замком ждёт Let's Encrypt до пары минут.
 NGINX_LOCK_WAIT=300
@@ -352,6 +393,64 @@ nginx_lock() {
 }
 
 nginx_unlock() { exec 6>&-; }
+
+# no_site — ответ на запрос к домену, у которого на сервере нет сайта. nginx отдаёт такой домен сайту с default_server,
+# а без него — первому по порядку: стоит снять домен с одного приложения, и по нему откроется другое. Если первым
+# стоит сайт самого человека, его не трогаем. Вызывать под nginx_lock; возвращает 0, если конфиг изменился.
+no_site() {
+	local conf=/etc/nginx/conf.d/airlok-no-site.conf ssl=/etc/ssl/airlok free text="" old="" port listen
+	if [[ -f $conf ]]; then
+		old=$(<"$conf")
+		# Человек мог добавить свой default_server позже: с двумя nginx конфиг не принимает и не показывает.
+		nginx -t -q 2>/dev/null || rm -f "$conf"
+	fi
+	# Адреса, которые сейчас достались бы приложению airlok или никому. Сайт на отдельном IP принимает только свой IP.
+	free=$(nginx -T 2>/dev/null | sed -E '/^# configuration file /!s/^[[:space:]]*#.*//; s/[{;}]/&\n/g' | awk -v own="$conf:" '
+		/^# configuration file / { mine = $4 == own; app = $4 ~ /\/sites-enabled\/airlok-[^\/]*\.conf:$/; next }
+		mine || $1 != "listen" { next }
+		{
+			addr = $2
+			sub(/;.*/, "", addr)
+			sub(/^(\*|0\.0\.0\.0):/, "", addr)
+			if (addr == "*" || addr == "0.0.0.0") addr = "80"
+			if (addr == "[::]") addr = "[::]:80"
+			if (!(addr in human) || / default(_server)?[ ;]/) human[addr] = !app
+		}
+		END { split("80 [::]:80 443 [::]:443", all); for (i = 1; i <= 4; i++) if (!human[all[i]]) printf "%s ", all[i] }') || true
+	for port in 80 443; do
+		listen=$(if ((port == 80)); then
+			printf '    listen 80 default_server;\n    listen [::]:80 default_server;\n'
+		else
+			tls_listen default_server
+		fi | awk -v free="$free" 'BEGIN { n = split(free, f, " "); for (i = 1; i <= n; i++) ok[f[i]] } $1 != "listen" || $2 in ok')
+		[[ $listen == *listen* ]] || continue
+		text+=$'server {\n'$listen$'\n    access_log off;\n'
+		if ((port == 443)); then
+			# Подчёркивания в имени приложения не бывает: с его сертификатом файл не совпадёт.
+			if [[ ! -s $ssl/_none.crt || ! -s $ssl/_none.key ]]; then
+				install -d -m 700 "$ssl"
+				(umask 077 && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=no-site" -keyout "$ssl/_none.key" -out "$ssl/_none.crt" 2>/dev/null) ||
+					return 1
+			fi
+			text+="    ssl_certificate ${ssl}/_none.crt;"$'\n'"    ssl_certificate_key ${ssl}/_none.key;"$'\n'
+			# GitHub мог запомнить webhook с адресом, у которого своего сайта уже нет.
+			text+=$'    include snippets/airlok-webhook*.conf;\n'
+		fi
+		text+=$'    location / { return 444; }\n}\n'
+	done
+	if [[ -z $text ]]; then
+		[[ -n $old ]] || return 1
+		rm -f "$conf"
+		return 0
+	fi
+	text=$'# Домены, у которых на этом сервере нет сайта. Нужен свой default_server — удалите этот файл.\n'${text%$'\n'}
+	[[ $text != "$old" || ! -f $conf ]] || return 1
+	write_if_changed "$conf" 0644 <<<"$text"
+	nginx -t -q 2>/dev/null && return 0
+	if [[ -n $old ]]; then printf '%s\n' "$old" >"$conf"; else rm -f "$conf"; fi
+	note "nginx не принял ответ для доменов без сайта, оставили как было: такие запросы получит первый сайт по алфавиту"
+	return 1
+}
 
 # Рецепты, которые нельзя обрывать посередине, идут отдельной службой systemd (detach). Здесь — что
 # такая служба оставляет агенту: ИМЯ.phase — начат ли шаг, который надо довести до конца, и

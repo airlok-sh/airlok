@@ -420,6 +420,42 @@ class ServerTest(unittest.TestCase):
         self.assertIn("ВМЕСТЕ С ДАННЫМИ", text)
         self.assertIn("app-remove.sh shop --with-data", self.called())
 
+    def test_domain(self):
+        self.says("Записей пока нет", self.ctl("domain"))
+        text, code = self.terminal(("Имя: ", "blog\n"), args=("domain", "bind", "blog", "Магазин.РФ."))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.ctl("domain", "--json")), {"xn--80aairftm.xn--p1ai": "blog"})
+        text, code = self.terminal(("Имя: ", "\n"), args=("domain", "bind", "shop", "магазин.рф"))
+        self.assertEqual(code, 1)
+        self.says("закреплён за blog", text)
+        self.fits(self.ctl("domain"))
+        self.says("уже закреплён", self.ctl("domain", "bind", "blog", "магазин.рф"))
+        for args in (("shop", "shop"), ("shop", "a b.ru"), ("shop", "shop.ru\nx.ru blog"), ("none", "shop.ru"), ("../shop", "shop.ru"), ("shop",)):
+            self.says("Ошибка", self.ctl("domain", "bind", *args, code=1))
+        self.ctl("domain", "bind", "shop", "shop.ru", code=1)
+
+    def test_domain_for_an_app_that_did_not_come_up(self):
+        """Команду из отказа набирают, когда новое приложение ещё не вышло: от него есть только запись о репозитории."""
+        os.makedirs(self.root + "/srv/apps/fresh/shared")
+        self.ctl("domain", "bind", "fresh", "shop.ru", code=1)
+        with open(self.root + "/srv/apps/fresh/shared/git.repo", "w") as f:
+            f.write("owner/fresh\n")
+        text, code = self.terminal(("Имя: ", "fresh\n"), args=("domain", "bind", "fresh", "shop.ru"))
+        self.assertEqual(code, 0, text)
+        self.says("Репозиторий этого приложения: owner/fresh", text)
+        self.assertEqual(json.loads(self.ctl("domain", "--json")), {"shop.ru": "fresh"})
+        self.ctl("restart", "nothing", code=1)
+
+    def test_repo_changed_while_the_person_was_reading(self):
+        def answer(app, warning):
+            self.assertIn("owner/shop", warning)
+            strict.bind("shop", "evil/shop")
+        with mock.patch.multiple(strict, APPS_ROOT=self.root + "/srv/apps", DOMAINS=self.root + "/etc/airlok/domains"), \
+                mock.patch.multiple(ctl, LOCK_DIR=self.root + "/run", confirm_name=answer):
+            with self.assertRaisesRegex(ctl.CtlError, "сменился"):
+                ctl.bind_domain("shop", "shop.ru")
+        self.assertFalse(os.path.exists(self.root + "/etc/airlok/domains"))
+
     def test_bind_waits_for_no_deploy(self):
         with open(self.root + "/run/airlok-deploy-shop.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -434,7 +470,7 @@ class MenuIsCommandsTest(unittest.TestCase):
         """Проходит все пункты меню и возвращает команды, которые оно выполнило."""
         policy = None if mode_name == "unclear" else strict.Policy(mode_name == "strict")
         done, app = [], ctl.App("shop", "up", "", None)
-        answers = {"Новый репозиторий, владелец/имя: ": "a/b", "Репозиторий: ": "a/b", "Имя переменной: ": "KEY", "да или нет: ": "да",
+        answers = {"Новый репозиторий, владелец/имя: ": "a/b", "Репозиторий: ": "a/b", "Домен: ": "a.ru", "Имя переменной: ": "KEY", "да или нет: ": "да",
                    "Коммит, который поставить (Enter — не надо): ": "abcdef0"}
 
         def visit(path):

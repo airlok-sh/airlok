@@ -307,7 +307,8 @@ class InstallScriptTest(unittest.TestCase):
         self.assertEqual(n, 1, "release_signers")
         for old, new in (
             ('[[ $EUID -eq 0 ]] || die "запустите через sudo"\n', ""),
-            ("[[ -r /etc/os-release ]] &&", "true ||"),
+            ("\ncheck_os\n", "\n"),
+            ("if ! installed_before; then\n", "if false; then\n"),
             ("DIR=/opt/airlok\n", "DIR=%s\n" % self.dir),
             ("SIGNERS_CONF=/etc/airlok/allowed_signers\n", "SIGNERS_CONF=%s\n" % self.conf),
             ("\tcat <<'EOF'\nEOF\n", "\tcat <<'EOF'\n%sEOF\n" % embedded),
@@ -351,6 +352,13 @@ class InstallScriptTest(unittest.TestCase):
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("нет версии, подписанной ключом Airlok", out.stderr)
         self.assertFalse(os.path.exists(self.dir), "непроверенный клон не остаётся: повторный запуск не примет его за стоящую версию")
+        self.assertFalse(os.path.exists(self.dir + ".new"))
+
+    def test_unreachable_repo_is_explained(self):
+        shutil.rmtree(self.origin)
+        out = self.run_install(self.key)
+        self.assertEqual(out.returncode, 1)
+        self.assertRegex(out.stderr, r"^Ошибка: не удалось скачать Airlok из \S+ \(fatal: .*\): проверьте.*\n$")
         self.assertFalse(os.path.exists(self.dir + ".new"))
 
     def test_without_embedded_keys_installs_as_before(self):

@@ -50,15 +50,120 @@ die() {
 	exit 1
 }
 
+# check_os — та ли система. Эта функция и четыре следующие слово в слово повторены в recipes/server-base.sh: рецептов
+# ещё нет, а отказать надо сразу, до вопроса о токене. Совпадение проверяет тест.
+check_os() {
+	local id name
+	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}-${VERSION_ID:-}") || id=""
+	case $id in
+	ubuntu-22.04 | ubuntu-24.04 | ubuntu-26.04) OS_VERSION=${id#ubuntu-} ;;
+	*)
+		name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
+		die "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
+		;;
+	esac
+}
+
+# check_resources — хватит ли памяти и места и свободны ли порты для первой установки.
+check_resources() {
+	local mem disk busy
+	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+	disk=$(df -Pm / | awk 'NR==2{print $4}')
+	((mem >= 700)) || die "нужно хотя бы 1 ГБ памяти, а здесь ${mem} МБ: увеличьте память в панели хостера и запустите команду ещё раз"
+	# Оборванная установка уже заняла место пакетами и swap: повторный запуск из-за этого не отказывает.
+	((disk >= 5000)) || [[ -e /var/lib/airlok/setup-started ]] ||
+		die "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
+	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | grep -v '"nginx"' || true)
+	[[ -z $busy ]] || die "$(port_busy "$busy")"
+	SERVER_FACTS="Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
+}
+
+# port_busy СТРОКИ_SS — кто занял порт сайтов и что с этим делать.
+port_busy() {
+	local port prog who
+	port=$(awk 'NR==1{n=split($4, a, ":"); print a[n]}' <<<"$1")
+	prog=$(sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' <<<"$1")
+	case $prog in
+	apache2) who="веб-сервер Apache. Если он не нужен, выключите его: sudo systemctl disable --now apache2" ;;
+	caddy) who="веб-сервер Caddy. Если он не нужен, выключите его: sudo systemctl disable --now caddy" ;;
+	docker-proxy) who="контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, остановите: sudo docker stop ИМЯ" ;;
+	x-ui | 3x-ui | xray* | v2ray* | sing-box) who="VPN (${prog}). Переведите его на другой порт, например 8443, в настройках VPN" ;;
+	"") who="другая программа. Узнайте какая: sudo ss -tlnp 'sport = :${port}', и остановите её, если она не нужна" ;;
+	*) who="программа ${prog}. Остановите её, если она не нужна, или переведите на другой порт" ;;
+	esac
+	echo "порт ${port} нужен сайтам Airlok, но его занимает ${who}. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+}
+
+# apt_reason ВЫВОД_APT — причина сбоя простыми словами и что делать.
+apt_reason() {
+	case $1 in
+	*"No space left"* | *"not enough free space"* | *"You don't have enough free space"*) echo "на диске кончилось место: освободите его и запустите команду ещё раз" ;;
+	*"Cannot allocate memory"* | *"Out of memory"*) echo "не хватило памяти: остановите лишние программы или увеличьте память в панели хостера и запустите команду ещё раз" ;;
+	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "пакеты не скачались, зеркало Ubuntu недоступно или на сервере нет интернета: проверьте сеть (sudo apt-get update) и запустите команду ещё раз" ;;
+	*"Unable to locate package"* | *"has no installation candidate"*) echo "в источниках apt нет нужных пакетов: включите раздел universe (sudo add-apt-repository universe) и запустите команду ещё раз" ;;
+	*"unmet dependencies"* | *"Unmet dependencies"* | *"held broken packages"*) echo "пакеты на сервере конфликтуют: выполните sudo apt-get --fix-broken install и запустите команду ещё раз" ;;
+	*) echo "ошибка apt — в строках выше: исправьте её и запустите команду ещё раз" ;;
+	esac
+}
+
+# apt_repair — довести установку пакетов, которую оборвали: до этого apt ничего не поставит. Чего не
+# хватает недоставленным пакетам, докачивает --fix-broken, но удалять ради этого чужие пакеты нельзя.
+apt_repair() {
+	local broken
+	# reinstreq — обрыв посреди распаковки: настроить такой пакет нельзя, только поставить заново.
+	broken=$(dpkg-query -W -f='${db:Status-Eflag} ${Package}\n' 2>/dev/null | sed -n 's/^reinstreq //p') || broken=""
+	# shellcheck disable=SC2086
+	[[ -z $broken ]] || apt-get install -y -qq --no-remove --reinstall $broken
+	dpkg --force-confdef --force-confold --configure -a || apt-get install -y -qq --no-remove --fix-broken
+}
+
+# Сервер уже готовили раньше — тот же признак, что в server-base.sh: занятые порты и нехватка места
+# обновлению не мешают.
+installed_before() {
+	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e /etc/airlok/dashboard.env || -e /etc/airlok/server.env ]]
+}
+
+# token_ok — годится ли токен из $token; нет — причина в $token_problem. Проверяем до установки, чтобы
+# опечатка не всплыла через десять минут. Дашборд без этой ручки отвечает 404: отказ — только 401, а
+# окончательно токен проверит notify.sh.
+token_ok() {
+	local out code attempt
+	if [[ -z $token ]]; then
+		token_problem="нет токена агента: вставьте токен из дашборда, когда установщик спросит"
+		return 1
+	fi
+	if [[ ! $token =~ ^airlok_srv_[A-Za-z0-9_-]{20,}$ ]]; then
+		token_problem="это не похоже на токен агента: он начинается с airlok_srv_ и показан в дашборде под командой установки. Скопируйте его целиком"
+		return 1
+	fi
+	command -v curl >/dev/null || return 0
+	for attempt in 1 2 3; do
+		# Токен — через -K из stdin: аргументы видны в ps.
+		out=$(curl -sS --max-time 10 -o /dev/null -w '\n%{http_code}\n' -d '' -K - 2>&1 <<<"url = \"${dashboard}/install/v1/token\"
+header = \"Authorization: Bearer ${token}\"") || true
+		code=$(grep -xE '[0-9]{3}' <<<"$out" | tail -1) || code=000
+		[[ $code == 000 && $attempt != 3 ]] || break
+		sleep 2
+	done
+	case $code in
+	000) die "сервер не может связаться с дашбордом ${dashboard} ($(grep -m1 '^curl:' <<<"$out" || echo "нет ответа")): проверьте на сервере интернет и DNS и запустите команду ещё раз" ;;
+	401)
+		token_problem="дашборд не принял токен: сервер удалён или ему уже выпустили новый токен. Возьмите новый в дашборде: «Серверы» → «Что делать» → «Выпустить новую команду»"
+		return 1
+		;;
+	204) echo "  ✓ токен принят" ;;
+	esac
+}
+
 # Рецептов ещё нет, поэтому ждать как server-base.sh нечем: занят ли apt, узнаём по его ошибке.
 # На только что арендованном сервере он часто занят автообновлениями.
 install_git() {
 	local out deadline=$((SECONDS + 600)) told=0
-	while ! out=$(export LC_ALL=C.UTF-8; { apt-get update -qq && apt-get install -y -qq git; } 2>&1); do
-		case $out in
-		*"Could not get lock"* | *"Unable to acquire the dpkg frontend lock"*) ;;
-		*) die "не удалось поставить git: apt-get install git" ;;
-		esac
+	while ! out=$(export LC_ALL=C.UTF-8; { apt-get update -qq && { apt_repair || true; } && apt-get install -y -qq git; } 2>&1); do
+		if ! grep -qE 'Could not get lock|dpkg frontend lock|locked by another process' <<<"$out"; then
+			tail -20 <<<"$out" >&2
+			die "не удалось поставить git: $(apt_reason "$out")"
+		fi
 		((SECONDS < deadline)) || die "система занята другой установкой уже 10 мин (часто это автообновления). Ничего не сломалось: подождите несколько минут и запустите команду ещё раз"
 		((told)) || echo "  система занята другой установкой (часто это автообновления), ждём…"
 		told=1
@@ -85,6 +190,8 @@ latest_signed() {
 	return 1
 }
 
+repo_failed() { die "не удалось скачать Airlok из ${REPO} (${1%%$'\n'*}): проверьте, что GitHub открывается с сервера (curl -I https://github.com), и запустите команду ещё раз"; }
+
 # Ключи на сервере не трогаем: их могла сменить подписанная версия, вышедшая после этого скрипта.
 install_signers() {
 	has_signers "$SIGNERS_CONF" && return 0
@@ -98,14 +205,14 @@ install_signers() {
 # Первая установка: клон во временную папку, и в /opt/airlok он попадает только проверенным —
 # иначе повторный запуск принял бы непроверенный клон за стоящую версию.
 fresh_clone() {
-	local tmp=$DIR.new rev
+	local tmp=$DIR.new rev out
 	rmdir "$DIR" 2>/dev/null || true
-	[[ ! -e $DIR ]] || die "${DIR} уже есть, но это не git-клон: уберите его и запустите установку ещё раз"
+	[[ ! -e $DIR ]] || die "${DIR} уже есть, но это не git-клон: уберите его (sudo mv ${DIR} ${DIR}.old) и запустите команду ещё раз"
 	rm -rf "$tmp"
 	if ! has_signers "$SIGNERS_CONF"; then
-		git clone -q --depth 1 "$REPO" "$tmp" || { rm -rf "$tmp"; die "не удалось скачать рецепты из ${REPO}"; }
+		out=$(git clone -q --depth 1 "$REPO" "$tmp" 2>&1) || { rm -rf "$tmp"; repo_failed "$out"; }
 	else
-		git clone -q --depth 50 --no-checkout "$REPO" "$tmp" || { rm -rf "$tmp"; die "не удалось скачать рецепты из ${REPO}"; }
+		out=$(git clone -q --depth 50 --no-checkout "$REPO" "$tmp" 2>&1) || { rm -rf "$tmp"; repo_failed "$out"; }
 		if ! rev=$(latest_signed "$tmp" HEAD); then
 			rm -rf "$tmp"
 			die "в ${REPO} нет версии, подписанной ключом Airlok, и ставить её нельзя. Напишите в поддержку: https://app.airlok.ru/support"
@@ -117,8 +224,8 @@ fresh_clone() {
 
 # Повторный запуск обновляет так же, как update.sh: при ключах — только до подписанной версии.
 update_clone() {
-	local rev=FETCH_HEAD
-	git -C "$DIR" fetch -q origin main || die "не удалось получить новую версию из ${REPO}"
+	local rev=FETCH_HEAD out
+	out=$(git -C "$DIR" fetch -q origin main 2>&1) || repo_failed "$out"
 	if has_signers "$SIGNERS_CONF"; then
 		rev=$(latest_signed "$DIR" --ancestry-path HEAD..FETCH_HEAD) || rev=HEAD
 		[[ $(git -C "$DIR" rev-parse "$rev") == $(git -C "$DIR" rev-parse FETCH_HEAD) ]] ||
@@ -128,12 +235,13 @@ update_clone() {
 }
 
 [[ $EUID -eq 0 ]] || die "запустите через sudo"
-[[ -r /etc/os-release ]] && [[ $(. /etc/os-release && echo "$ID") == ubuntu ]] || die "airlok ставится на Ubuntu"
+check_os
 
 dashboard=""
 if [[ -n ${1:-} && ${1:-} != --* ]]; then
-	dashboard=$1
+	dashboard=${1%/}
 	shift
+	[[ $dashboard =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "адрес дашборда — без пути, например https://app.airlok.ru, а здесь ${dashboard}"
 fi
 letsencrypt=0 le_email="" keys_only=0 strict=0 allow=() ai="" ai_opts=()
 grep -qx 'AIRLOK_MODE=strict' /etc/airlok/policy.env 2>/dev/null && strict=1
@@ -172,16 +280,29 @@ if [[ -n $le_email && ! $le_email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]
 	die "это не похоже на email: ${le_email}"
 fi
 
-token=""
+if ! installed_before; then
+	echo "→ Проверяем сервер"
+	check_resources
+	echo "  ✓ ${SERVER_FACTS}"
+fi
+
+token="" token_problem=""
 if [[ -n $dashboard ]]; then
 	# Токен читаем до apt: дальше stdin может понадобиться другим программам.
 	if [[ -t 0 ]]; then
-		read -rsp "Токен агента из дашборда: " token </dev/tty
-		echo
+		for attempt in 1 2 3; do
+			read -rsp "Токен агента из дашборда (при вставке он не виден): " token </dev/tty || true
+			echo
+			token=${token//[[:space:]]/}
+			token_ok && break
+			((attempt < 3)) || die "$token_problem"
+			echo "  ${token_problem}"
+		done
 	else
 		read -r token || true
+		token=${token//[[:space:]]/}
+		token_ok || die "$token_problem"
 	fi
-	[[ -n $token ]] || die "нет токена агента: вставьте токен из дашборда, когда установщик спросит"
 fi
 
 if ! command -v git >/dev/null; then

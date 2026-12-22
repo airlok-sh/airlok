@@ -31,6 +31,8 @@ APT_LOCK_WAIT=${AIRLOK_APT_LOCK_WAIT:-600}
 # ставит и install.sh, когда ставит git, и ежедневное обновление списков самой Ubuntu.
 APT_STAMPS=(/var/lib/airlok/apt-lists.stamp /var/lib/apt/periodic/update-success-stamp)
 APT_FRESH_MINUTES=10
+NGINX_PENDING=/var/lib/airlok/nginx-pending
+NGINX_DOWN="nginx не запускается: посмотрите причину (sudo journalctl -u nginx -n 20), исправьте и запустите команду ещё раз"
 
 # Сервер уже готовили раньше: так повторный запуск узнаётся без новых флагов, ведь update.sh
 # прежней версии вызывает server-base.sh по-старому.
@@ -38,26 +40,88 @@ installed_before() {
 	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e $DASHBOARD_CONF || -e $SERVER_CONF ]]
 }
 
+# check_os — та ли система. Эта функция и четыре следующие слово в слово повторены в install.sh: там
+# рецептов ещё нет, а отказать надо сразу, до вопроса о токене. Совпадение проверяет тест.
+check_os() {
+	local id name
+	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}-${VERSION_ID:-}") || id=""
+	case $id in
+	ubuntu-22.04 | ubuntu-24.04 | ubuntu-26.04) OS_VERSION=${id#ubuntu-} ;;
+	*)
+		name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
+		die "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
+		;;
+	esac
+}
+
+# check_resources — хватит ли памяти и места и свободны ли порты для первой установки.
+check_resources() {
+	local mem disk busy
+	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+	disk=$(df -Pm / | awk 'NR==2{print $4}')
+	((mem >= 700)) || die "нужно хотя бы 1 ГБ памяти, а здесь ${mem} МБ: увеличьте память в панели хостера и запустите команду ещё раз"
+	# Оборванная установка уже заняла место пакетами и swap: повторный запуск из-за этого не отказывает.
+	((disk >= 5000)) || [[ -e /var/lib/airlok/setup-started ]] ||
+		die "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
+	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | grep -v '"nginx"' || true)
+	[[ -z $busy ]] || die "$(port_busy "$busy")"
+	SERVER_FACTS="Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
+}
+
+# port_busy СТРОКИ_SS — кто занял порт сайтов и что с этим делать.
+port_busy() {
+	local port prog who
+	port=$(awk 'NR==1{n=split($4, a, ":"); print a[n]}' <<<"$1")
+	prog=$(sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' <<<"$1")
+	case $prog in
+	apache2) who="веб-сервер Apache. Если он не нужен, выключите его: sudo systemctl disable --now apache2" ;;
+	caddy) who="веб-сервер Caddy. Если он не нужен, выключите его: sudo systemctl disable --now caddy" ;;
+	docker-proxy) who="контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, остановите: sudo docker stop ИМЯ" ;;
+	x-ui | 3x-ui | xray* | v2ray* | sing-box) who="VPN (${prog}). Переведите его на другой порт, например 8443, в настройках VPN" ;;
+	"") who="другая программа. Узнайте какая: sudo ss -tlnp 'sport = :${port}', и остановите её, если она не нужна" ;;
+	*) who="программа ${prog}. Остановите её, если она не нужна, или переведите на другой порт" ;;
+	esac
+	echo "порт ${port} нужен сайтам Airlok, но его занимает ${who}. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+}
+
+# apt_reason ВЫВОД_APT — причина сбоя простыми словами и что делать.
+apt_reason() {
+	case $1 in
+	*"No space left"* | *"not enough free space"* | *"You don't have enough free space"*) echo "на диске кончилось место: освободите его и запустите команду ещё раз" ;;
+	*"Cannot allocate memory"* | *"Out of memory"*) echo "не хватило памяти: остановите лишние программы или увеличьте память в панели хостера и запустите команду ещё раз" ;;
+	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "пакеты не скачались, зеркало Ubuntu недоступно или на сервере нет интернета: проверьте сеть (sudo apt-get update) и запустите команду ещё раз" ;;
+	*"Unable to locate package"* | *"has no installation candidate"*) echo "в источниках apt нет нужных пакетов: включите раздел universe (sudo add-apt-repository universe) и запустите команду ещё раз" ;;
+	*"unmet dependencies"* | *"Unmet dependencies"* | *"held broken packages"*) echo "пакеты на сервере конфликтуют: выполните sudo apt-get --fix-broken install и запустите команду ещё раз" ;;
+	*) echo "ошибка apt — в строках выше: исправьте её и запустите команду ещё раз" ;;
+	esac
+}
+
+# apt_repair — довести установку пакетов, которую оборвали: до этого apt ничего не поставит. Чего не
+# хватает недоставленным пакетам, докачивает --fix-broken, но удалять ради этого чужие пакеты нельзя.
+apt_repair() {
+	local broken
+	# reinstreq — обрыв посреди распаковки: настроить такой пакет нельзя, только поставить заново.
+	broken=$(dpkg-query -W -f='${db:Status-Eflag} ${Package}\n' 2>/dev/null | sed -n 's/^reinstreq //p') || broken=""
+	# shellcheck disable=SC2086
+	[[ -z $broken ]] || apt-get install -y -qq --no-remove --reinstall $broken
+	dpkg --force-confdef --force-confold --configure -a || apt-get install -y -qq --no-remove --fix-broken
+}
+
 preflight() {
 	step "Предварительная проверка"
-	local os mem disk
-	os=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")
-	[[ $os == ubuntu-22.04 || $os == ubuntu-24.04 || $os == ubuntu-26.04 ]] || die "рецепт проверен только на Ubuntu 22.04, 24.04 и 26.04, здесь ${os}"
-	disk=$(df -Pm / | awk 'NR==2{print $4}')
+	local disk
+	check_os
 	# Обновление агента не должно падать оттого, что сервер с тех пор обжили: место кончается,
 	# а на 443 встал VPN.
 	if [[ $FIRST_RUN == no ]]; then
+		disk=$(df -Pm / | awk 'NR==2{print $4}')
 		((disk >= 5000)) || note "на диске свободно ${disk} МБ: сборкам и копиям базы может не хватить места"
-		ok "Ubuntu ${os#ubuntu-}, ${disk} МБ на диске"
+		ok "Ubuntu ${OS_VERSION}, ${disk} МБ на диске"
 		return
 	fi
-	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
-	((mem >= 700)) || die "нужно хотя бы 1 ГБ памяти, здесь ${mem} МБ"
-	((disk >= 5000)) || die "нужно хотя бы 5 ГБ свободного места, здесь ${disk} МБ"
-	local busy
-	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' | grep -v nginx || true)
-	[[ -z $busy ]] || die "порты 80/443 заняты не nginx: ${busy}"
-	ok "Ubuntu ${os#ubuntu-}, ${mem} МБ памяти, ${disk} МБ на диске"
+	check_resources
+	{ mkdir -p /var/lib/airlok && touch /var/lib/airlok/setup-started; } 2>/dev/null || true
+	ok "$SERVER_FACTS"
 }
 
 # apt_install ЧТО ПАКЕТ… — на только что арендованном сервере apt часто занят автообновлениями.
@@ -70,15 +134,15 @@ apt_install() {
 	apt_lists_fresh && fresh=1
 	while :; do
 		python3 "$RECIPES_DIR/osupdates.py" wait-lock "$((deadline - SECONDS))" || [[ $? != 3 ]] || die "$busy"
-		{ { ((fresh)) || apt_update; } && apt-get install -y -qq "$@"; } >"$APT_LOG" 2>&1 && return 0
-		if ! grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock' "$APT_LOG"; then
+		{ { ((fresh)) || apt_update; } && { apt_repair || true; } && apt-get install -y -qq "$@"; } >"$APT_LOG" 2>&1 && return 0
+		if ! grep -qE 'Could not get lock|dpkg frontend lock|locked by another process' "$APT_LOG"; then
 			# Пакета могло не оказаться в недавних, но уже устаревших списках: один раз — с их обновлением.
 			if ((fresh)); then
 				fresh=0
 				continue
 			fi
 			tail -20 "$APT_LOG" >&2
-			die "не удалось установить ${what}, полный лог: ${APT_LOG}"
+			die "не удалось установить ${what}: $(apt_reason "$(tail -40 "$APT_LOG")"). Полный лог: ${APT_LOG}"
 		fi
 		((SECONDS < deadline)) || die "$busy"
 		sleep 5
@@ -163,20 +227,24 @@ EOF
 
 swap() {
 	step "Swap"
-	local mem swap
+	local mem swap out existed=0
 	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
 	swap=$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo)
 	if ((swap > 0 || mem >= 4096)); then
 		ok "не нужен или уже есть (${swap} МБ)"
 		return
 	fi
-	fallocate -l 2G /swapfile
-	chmod 600 /swapfile
-	mkswap -q /swapfile
-	swapon /swapfile
+	[[ -e /swapfile ]] && existed=1
+	if ! out=$(make_swap 2>&1); then
+		((existed)) || rm -f /swapfile
+		note "swap не создался (${out##*$'\n'}): так бывает на OpenVZ и LXC. Сервер работает и без него, но если сборкам не хватит памяти, увеличьте её в панели хостера"
+		return
+	fi
 	grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
 	ok "создан swap 2 ГБ"
 }
+
+make_swap() { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap -q /swapfile && swapon /swapfile; }
 
 # docker_daemon дописывает в daemon.json ротацию логов и live-restore, только если их не задали
 # сами: data-root, зеркала и прочие ключи человека остаются. Битый файл не трогаем.
@@ -215,7 +283,8 @@ docker_daemon() {
 		;;
 	esac
 	rm -f "$backup"
-	systemctl enable --now docker >/dev/null 2>&1
+	systemctl enable --now docker >/dev/null 2>&1 ||
+		die "Docker не запускается: посмотрите причину (sudo journalctl -u docker -n 30), исправьте и запустите команду ещё раз"
 }
 
 # docker_apply — применить новый daemon.json. Перезапуск Docker без live-restore останавливает
@@ -267,7 +336,7 @@ firewall() {
 	state=$(conf_value "$SERVER_CONF" FIREWALL)
 	if [[ $(ufw status 2>/dev/null) == "Status: active"* ]]; then
 		ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports)
-		for port in $ports; do ufw allow "$port" >/dev/null; done
+		for port in $ports; do ufw_run allow "$port"; done
 		[[ -n $state ]] || conf_set "$SERVER_CONF" FIREWALL airlok
 		ok "ufw включён, открыты ${ports//$'\n'/, }; остальные правила не тронуты"
 		note "контейнеры публикуют порты только на 127.0.0.1, поэтому Docker не обходит ufw"
@@ -281,14 +350,22 @@ firewall() {
 	fi
 	ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports --listening)
 	# Разрешаем до включения: иначе ufw enable оборвёт текущее подключение по SSH.
-	for port in $ports; do ufw allow "$port" >/dev/null; done
-	ufw default deny incoming >/dev/null
-	ufw default allow outgoing >/dev/null
-	ufw --force enable >/dev/null
+	for port in $ports; do ufw_run allow "$port"; done
+	ufw_run default deny incoming
+	ufw_run default allow outgoing
+	ufw_run --force enable
 	conf_set "$SERVER_CONF" FIREWALL airlok
 	ok "ufw включён, открыты ${ports//$'\n'/, }; остальное закрыто"
 	note "открыть ещё порт: sudo ufw allow ПОРТ/tcp"
 	note "контейнеры публикуют порты только на 127.0.0.1, поэтому Docker не обходит ufw"
+}
+
+# ufw_run АРГУМЕНТЫ… — без файрвола молча не продолжаем: человек должен решить это сам. Выбор «без ufw»
+# он записывает в server.env, потому что опцию --no-firewall нельзя передать через CLI.
+ufw_run() {
+	local out
+	out=$(ufw "$@" 2>&1) && return 0
+	die "файрвол ufw не настроился (ufw $*: ${out##*$'\n'}), так бывает на OpenVZ и LXC. Возьмите сервер с KVM или продолжите без ufw: выполните echo FIREWALL=off | sudo tee -a ${SERVER_CONF} и запустите команду ещё раз"
 }
 
 bruteforce() {
@@ -313,6 +390,8 @@ web() {
 	step "nginx"
 	local changed=no
 	nginx_lock
+	# Прошлый запуск записал настройки, но nginx их не принял или не успел перечитать.
+	[[ -e $NGINX_PENDING ]] && changed=yes
 	# В nginx.conf из Ubuntu 26.04 уже стоит server_tokens build, и вторую такую директиву
 	# на уровне http nginx не примет. Сам nginx.conf не правим: изменённый пакетный конфиг
 	# останавливает автообновления nginx. Версию тогда прячет сниппет в каждом server.
@@ -355,12 +434,22 @@ EOF
 		fi
 	fi
 	if [[ $changed == yes ]]; then
-		nginx -t -q
-		systemctl reload nginx
+		mkdir -p "${NGINX_PENDING%/*}" && touch "$NGINX_PENDING"
+		nginx_test
+		systemctl reload-or-restart nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
+		rm -f "$NGINX_PENDING"
 	fi
-	systemctl enable --now nginx >/dev/null 2>&1
+	systemctl enable --now nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
 	nginx_unlock
 	ok "версия скрыта, общие заголовки безопасности готовы${default}"
+}
+
+nginx_test() {
+	local out
+	out=$(nginx -t -q 2>&1) && return 0
+	local re='\[emerg\] ([0-9]+#[0-9]+: )?(.*)'
+	[[ $out =~ $re ]] && out=${BASH_REMATCH[2]}
+	die "nginx не принимает настройки (${out%%$'\n'*}): исправьте названный файл, проверьте командой sudo nginx -t и запустите команду ещё раз"
 }
 
 # default_site_pristine — сайт по умолчанию такой, каким его поставил пакет nginx, и отдаёт только
@@ -518,6 +607,7 @@ ssh_open() {
 
 main() {
 	need_root
+	watch_exit
 	FIRST_RUN=yes
 	installed_before && FIRST_RUN=no
 	preflight

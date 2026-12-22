@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -22,23 +23,24 @@ LIB = os.path.join(RECIPES, "lib.sh")
 with open(os.path.join(RECIPES, "server-base.sh"), encoding="utf-8") as f:
     SRC = f.read()
 with open(os.path.join(RECIPES, "..", "install.sh"), encoding="utf-8") as f:
-    INSTALL_GIT = re.search(r"^install_git\(\) \{\n.*?\n\}\n", f.read(), re.M | re.S).group(0)
+    INSTALL_SRC = f.read()
 
 spec = importlib.util.spec_from_file_location("serverbase", os.path.join(RECIPES, "serverbase.py"))
 serverbase = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(serverbase)
 
 
-def func(*names):
+def func(*names, src=SRC):
     """Текст функций server-base.sh: многострочных и в одну строку."""
     out = []
     for name in names:
-        m = re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, SRC, re.M | re.S) or re.search(r"^%s\(\) \{.*\}\n" % name, SRC, re.M)
+        m = re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S) or re.search(r"^%s\(\) \{.*\}\n" % name, src, re.M)
         out.append(m.group(0))
     return "\n".join(out)
 
 
-FUNC = func("apt_install", "apt_update", "apt_lists_fresh")
+INSTALL_GIT = func("apt_reason", "apt_repair", "install_git", src=INSTALL_SRC)
+FUNC = func("apt_install", "apt_repair", "apt_reason", "apt_update", "apt_lists_fresh")
 # conf_set пишет через install -D, которого нет в BSD install на macOS.
 PORTABLE_WRITE = ('write_if_changed() { local tmp; tmp=$(mktemp); cat >"$tmp"; '
                   'if [[ -f $1 ]] && cmp -s "$tmp" "$1"; then rm -f "$tmp"; return 1; fi; mv "$tmp" "$1"; }')
@@ -52,6 +54,12 @@ class AptCase(unittest.TestCase):
         os.makedirs(self.bin)
         self.log = os.path.join(tmp.name, "apt.log")
         self.calls = os.path.join(tmp.name, "calls")
+        self.fake("dpkg", "exit 0")
+        # Без записи в calls: опрос состояния пакетов тестам не интересен.
+        path = os.path.join(self.bin, "dpkg-query")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\n")
+        os.chmod(path, 0o755)
 
     def fake(self, name, body):
         path = os.path.join(self.bin, name)
@@ -117,7 +125,7 @@ class AptInstallTest(AptCase):
         self.assertEqual(out.stdout, "done\n", out.stderr)
         calls = self.called()
         self.assertTrue(calls[0].startswith("python3 ") and calls[0].endswith("wait-lock 600"), calls[0])
-        self.assertEqual([c.split()[0] for c in calls[1:]], ["apt-get", "apt-get"])
+        self.assertEqual([c.split()[0] for c in calls[1:]], ["apt-get", "dpkg", "apt-get"])
 
     def test_timeout_is_explained_and_apt_does_not_run(self):
         self.fake("python3", "exit 3")
@@ -147,9 +155,39 @@ class AptInstallTest(AptCase):
         self.fake("apt-get", "echo 'E: Failed to fetch'; exit 100")
         out = self.install()
         self.assertEqual(out.returncode, 1)
-        self.assertIn("не удалось установить certbot", out.stderr)
+        self.assertIn("не удалось установить certbot: пакеты не скачались", out.stderr)
         self.assertIn(self.log, out.stderr)
         self.assertEqual(len([c for c in self.called() if c.startswith("python3")]), 1, "сбой не из-за блокировки не повторяем")
+
+    def test_interrupted_install_is_finished_first(self):
+        self.fake("python3", "exit 0")
+        self.fake("apt-get", "exit 0")
+        self.assertEqual(self.install().stdout, "done\n")
+        self.assertEqual([c for c in self.called() if not c.startswith("python3")],
+                         ["apt-get update -qq", "dpkg --force-confdef --force-confold --configure -a", "apt-get install -y -qq certbot"])
+
+    def test_missing_dependencies_are_fetched_without_removing_packages(self):
+        self.fake("python3", "exit 0")
+        self.fake("dpkg", "echo 'dpkg: dependency problems prevent configuration'; exit 1")
+        self.fake("apt-get", "exit 0")
+        self.assertEqual(self.install().stdout, "done\n")
+        self.assertIn("apt-get install -y -qq --no-remove --fix-broken", self.called())
+
+    def test_half_unpacked_package_is_reinstalled(self):
+        self.fake("python3", "exit 0")
+        self.fake("apt-get", "exit 0")
+        self.fake("dpkg-query", "printf 'ok bash\\nreinstreq distro-info-data\\nreinstreq nginx\\n'")
+        self.assertEqual(self.install().stdout, "done\n")
+        calls = self.called()
+        repair = calls.index("apt-get install -y -qq --no-remove --reinstall distro-info-data nginx")
+        self.assertLess(repair, calls.index("dpkg --force-confdef --force-confold --configure -a"))
+
+    def test_dpkg_lock_is_waited_for(self):
+        self.fake("python3", "exit 0")
+        self.fake("dpkg", "echo 'dpkg: error: dpkg frontend lock was locked by another process with pid 7'; exit 2")
+        self.fake("apt-get", '[[ $(grep -c "install -y -qq certbot" "%s") -ge 2 || $1 == update ]] && exit 0; exit 100' % self.calls)
+        out = self.install()
+        self.assertEqual(out.stdout, "done\n", out.stderr)
 
     def test_failed_check_does_not_stop_install(self):
         self.fake("python3", "exit 127")
@@ -166,7 +204,7 @@ class InstallGitTest(AptCase):
     def test_installs_when_apt_is_free(self):
         self.fake("apt-get", "exit 0")
         self.assertEqual(self.install().stdout, "done\n")
-        self.assertEqual(len(self.called()), 2)
+        self.assertEqual(self.called(), ["apt-get update -qq", "dpkg --force-confdef --force-confold --configure -a", "apt-get install -y -qq git"])
 
     def test_retries_while_apt_is_busy(self):
         self.fake("apt-get", '[[ $(grep -c update "%s") -ge 3 ]] && exit 0\n'
@@ -186,8 +224,160 @@ class InstallGitTest(AptCase):
         self.fake("apt-get", "echo 'E: Failed to fetch'; exit 100")
         out = self.install()
         self.assertEqual(out.returncode, 1)
-        self.assertIn("не удалось поставить git", out.stderr)
+        self.assertIn("не удалось поставить git: пакеты не скачались", out.stderr)
         self.assertEqual(len(self.called()), 1)
+
+
+class AptReasonTest(unittest.TestCase):
+    def reason(self, text):
+        return subprocess.run(["bash", "-c", 'eval "$1"; apt_reason "$2"', "bash", func("apt_reason"), text],
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_known_causes_have_advice(self):
+        for text, want in (
+            ("E: You don't have enough free space in /var/cache/apt/archives/.", "кончилось место"),
+            ("dpkg: error: failed to write: No space left on device", "кончилось место"),
+            ("Temporary failure resolving 'archive.ubuntu.com'", "нет интернета"),
+            ("E: Unable to locate package docker.io", "universe"),
+            ("The following packages have unmet dependencies:", "--fix-broken install"),
+            ("fork: Cannot allocate memory", "не хватило памяти"),
+            ("что-то новое", "в строках выше"),
+        ):
+            out = self.reason(text)
+            self.assertIn(want, out, text)
+            self.assertIn("запустите команду ещё раз", out, text)
+
+
+class CheckServerTest(AptCase):
+    """Проверки до установки: подходит ли сервер."""
+    SHARED = ("check_os", "check_resources", "port_busy", "apt_reason", "apt_repair")
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.dirname(self.bin)
+        self.started = os.path.join(self.root, "setup-started")
+        self.os_release("ubuntu", "24.04", "Ubuntu 24.04.3 LTS")
+        self.server()
+
+    def os_release(self, id_, version, name):
+        with open(os.path.join(self.root, "os-release"), "w", encoding="utf-8") as f:
+            f.write('ID=%s\nPRETTY_NAME="%s"\n%s' % (id_, name, 'VERSION_ID="%s"\n' % version if version else ""))
+
+    def server(self, mem=2000, disk=20000, ss=""):
+        with open(os.path.join(self.root, "meminfo"), "w", encoding="utf-8") as f:
+            f.write("MemTotal: %d kB\n" % (mem * 1024))
+        self.fake("df", "printf 'Filesystem 1M Used Available\\n/dev/sda 1 1 %d 1 /\\n'" % disk)
+        self.fake("ss", "printf '%%s\\n' '%s'" % ss if ss else "exit 0")
+
+    def check(self):
+        funcs = func("check_os", "check_resources", "port_busy", src=INSTALL_SRC).replace("/etc/os-release", self.root + "/os-release") \
+            .replace("/proc/meminfo", self.root + "/meminfo").replace("/var/lib/airlok/setup-started", self.started)
+        script = 'set -euo pipefail; die() { echo "Ошибка: $*" >&2; exit 1; }; eval "$1"; check_os; check_resources; echo "$SERVER_FACTS"'
+        return subprocess.run(["bash", "-c", script, "bash", funcs], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+
+    def refused(self, *parts):
+        out = self.check()
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertEqual(out.stderr.count("\n"), 1, "причина — одной строкой: " + out.stderr)
+        for part in parts:
+            self.assertIn(part, out.stderr)
+
+    def test_same_functions_in_installer_and_recipe(self):
+        for name in self.SHARED:
+            self.assertEqual(func(name, src=INSTALL_SRC), func(name), name)
+
+    def test_good_server(self):
+        out = self.check()
+        self.assertEqual(out.stdout, "Ubuntu 24.04, 2000 МБ памяти, 20000 МБ на диске\n", out.stderr)
+
+    def test_other_system_is_named(self):
+        self.os_release("debian", "12", "Debian GNU/Linux 12 (bookworm)")
+        self.refused("а здесь Debian GNU/Linux 12 (bookworm)", "переустановите")
+        self.os_release("ubuntu", "20.04", "Ubuntu 20.04.6 LTS")
+        self.refused("а здесь Ubuntu 20.04.6 LTS")
+        self.os_release("arch", "", "Arch Linux")
+        self.refused("а здесь Arch Linux")
+
+    def test_small_server(self):
+        self.server(mem=480)
+        self.refused("а здесь 480 МБ", "увеличьте память")
+        self.server(disk=3000)
+        self.refused("а здесь 3000 МБ", "увеличьте диск")
+
+    def test_interrupted_install_does_not_fail_on_disk_it_used_itself(self):
+        self.server(disk=3000)
+        open(self.started, "w").close()
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_busy_port_names_program(self):
+        line = 'LISTEN 0 511 %s 0.0.0.0:* users:(("%s",pid=812,fd=4),("%s",pid=813,fd=4))'
+        for prog, addr, want in (
+            ("apache2", "*:80", ("порт 80 ", "Apache", "systemctl disable --now apache2")),
+            ("caddy", "[::]:443", ("порт 443 ", "Caddy")),
+            ("docker-proxy", "0.0.0.0:80", ("контейнер Docker", "publish=80")),
+            ("xray-linux-amd6", "*:443", ("VPN (xray-linux-amd6)", "другой порт")),
+            ("lighttpd", "0.0.0.0:80", ("программа lighttpd",)),
+        ):
+            self.server(ss=line % (addr, prog, prog))
+            self.refused(*want)
+            self.assertNotIn("pid=", self.check().stderr, "сырой вывод ss человеку не показываем")
+        self.server(ss="LISTEN 0 511 0.0.0.0:80 0.0.0.0:*")
+        self.refused("другая программа", "ss -tlnp")
+
+    def test_nginx_does_not_block(self):
+        self.server(ss='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1,fd=6))')
+        self.assertEqual(self.check().returncode, 0)
+
+
+class TokenTest(AptCase):
+    """Токен проверяется до установки, а не через несколько минут."""
+    GOOD = "airlok_srv_" + "a" * 43
+
+    def token(self, value, code=204, body=""):
+        # curl печатает код ответа по -w, а свою ошибку — в stderr.
+        self.fake("curl", "cat >'%s/stdin'; %s printf '\\n%s\\n'" % (os.path.dirname(self.bin), body, code))
+        script = ('set -euo pipefail; die() { echo "Ошибка: $*" >&2; exit 1; }; sleep() { :; }; eval "$1"; '
+                  'dashboard=https://d.ru token=$2; token_ok || die "$token_problem"')
+        return subprocess.run(["bash", "-c", script, "bash", func("token_ok", src=INSTALL_SRC), value], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+
+    def curls(self):
+        return [c for c in self.called() if c.startswith("curl")] if os.path.exists(self.calls) else []
+
+    def test_accepted(self):
+        out = self.token(self.GOOD)
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        self.assertIn("токен принят", out.stdout)
+        self.assertNotIn(self.GOOD, "".join(self.curls()), "токена нет в аргументах: они видны в ps")
+        with open(os.path.join(os.path.dirname(self.bin), "stdin"), encoding="utf-8") as f:
+            sent = f.read()
+        self.assertIn('url = "https://d.ru/install/v1/token"', sent)
+        self.assertIn("Authorization: Bearer " + self.GOOD, sent)
+
+    def test_wrong_format_is_refused_without_network(self):
+        for bad in ("", "airlok_srv_short", "sudo bash -c", "ghp_" + "a" * 40, self.GOOD + '"'):
+            out = self.token(bad)
+            self.assertEqual(out.returncode, 1, bad)
+            self.assertIn("токен", out.stderr)
+        self.assertEqual(self.curls(), [])
+
+    def test_rejected(self):
+        out = self.token(self.GOOD, code=401)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("Выпустить новую команду", out.stderr)
+        self.assertEqual(len(self.curls()), 1)
+
+    def test_old_dashboard_and_its_failures_do_not_stop_install(self):
+        for code in (404, 200, 429, 502):
+            out = self.token(self.GOOD, code=code)
+            self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""), code)
+
+    def test_no_connection(self):
+        out = self.token(self.GOOD, code="000", body="echo 'curl: (6) Could not resolve host: d.ru' >&2;")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("не может связаться с дашбордом https://d.ru (curl: (6) Could not resolve host: d.ru)", out.stderr)
+        self.assertEqual(len(self.curls()), 3)
 
 
 OURS = {"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}, "live-restore": True}
@@ -319,7 +509,7 @@ class FirewallTest(AptCase):
             with open(self.conf, "w") as f:
                 f.write("LETSENCRYPT=1\nFIREWALL=%s\n" % state)
         script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4; firewall' % PORTABLE_WRITE
-        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall"), self.conf, "yes" if first_run else "no"],
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "ufw_run"), self.conf, "yes" if first_run else "no"],
                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
         self.assertEqual(out.returncode, 0, out.stderr)
         return out
@@ -361,6 +551,106 @@ class FirewallTest(AptCase):
     def test_active_ufw_keeps_recorded_state(self):
         self.run_firewall(first_run=False, active=True, state="off")
         self.assertIn("FIREWALL=off\n", self.state())
+
+    def test_ufw_failure_is_explained(self):
+        self.fake("ufw", '[[ $1 == status ]] && exit 0; [[ $1 == --force ]] || exit 0; printf "ERROR: problem running ufw-init\\niptables: No chain\\n" >&2; exit 1')
+        script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=yes; firewall' % PORTABLE_WRITE
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "ufw_run"), self.conf], capture_output=True, text=True,
+                             env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("(ufw --force enable: iptables: No chain)", out.stderr)
+        self.assertIn("FIREWALL=off", out.stderr)
+        self.assertFalse(os.path.exists(self.conf), "ufw не записан включённым: повторный запуск попробует снова")
+
+
+class SwapTest(AptCase):
+    def swap(self, swapon="exit 0", existing=False):
+        root = os.path.dirname(self.bin)
+        self.file, self.fstab = os.path.join(root, "swapfile"), os.path.join(root, "fstab")
+        open(self.fstab, "w").close()
+        if existing:
+            open(self.file, "w").close()
+        self.fake("awk", '[[ $1 == *MemTotal* ]] && echo 1000 || echo 0')
+        self.fake("fallocate", 'touch "$3"')
+        self.fake("mkswap", "exit 0")
+        self.fake("swapon", swapon)
+        funcs = func("swap", "make_swap").replace("/etc/fstab", self.fstab).replace(" /swapfile", " " + self.file)
+        return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; swap; echo дальше', "bash", LIB, funcs], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+
+    def test_created(self):
+        self.assertIn("создан swap", self.swap().stdout)
+        with open(self.fstab) as f:
+            self.assertIn("none swap sw 0 0", f.read())
+
+    def test_failure_is_a_warning(self):
+        out = self.swap("echo 'swapon: /swapfile: swapon failed: Operation not permitted' >&2; exit 255")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("swap не создался (swapon: /swapfile: swapon failed: Operation not permitted)", out.stdout)
+        self.assertTrue(out.stdout.endswith("дальше\n"))
+        self.assertFalse(os.path.exists(self.file), "2 ГБ на диске не остаются")
+        self.assertEqual(os.path.getsize(self.fstab), 0)
+
+    def test_file_that_was_there_is_not_removed(self):
+        self.swap("exit 255", existing=True)
+        self.assertTrue(os.path.exists(self.file))
+
+
+class NginxTest(AptCase):
+    def web(self, nginx="exit 0", systemctl="exit 0"):
+        root = os.path.dirname(self.bin)
+        self.etc, self.pending = os.path.join(root, "nginx"), os.path.join(root, "state", "nginx-pending")
+        os.makedirs(self.etc, exist_ok=True)
+        open(os.path.join(self.etc, "nginx.conf"), "a").close()
+        for d in ("conf.d", "snippets"):
+            os.makedirs(os.path.join(self.etc, d), exist_ok=True)
+        self.fake("nginx", nginx)
+        self.fake("systemctl", systemctl)
+        self.fake("python3", "exit 10")
+        script = ('source "$1"; eval "$2"; %s; nginx_lock() { :; }; nginx_unlock() { :; }; ensure_log_format() { return 1; }; '
+                  'NGINX_PENDING=$3 NGINX_DOWN="nginx не запускается"; web' % PORTABLE_WRITE)
+        open(self.calls, "w").close()
+        return subprocess.run(["bash", "-c", script, "bash", LIB, func("web", "nginx_test").replace("/etc/nginx", self.etc), self.pending],
+                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+
+    def test_rejected_config_is_explained_and_checked_again(self):
+        bad = "echo 'nginx: [emerg] 51#51: unknown directive \"foo\" in /etc/nginx/sites-enabled/my:3' >&2; echo 'nginx: configuration file test failed' >&2; exit 1"
+        for _ in range(2):
+            out = self.web(nginx=bad)
+            self.assertEqual(out.returncode, 1, "повторный запуск не выдаёт непринятые настройки за готовые")
+            self.assertIn('не принимает настройки (unknown directive "foo" in /etc/nginx/sites-enabled/my:3)', out.stderr)
+        self.assertEqual(self.web().returncode, 0)
+        self.assertIn("systemctl reload-or-restart nginx", self.called())
+        self.assertFalse(os.path.exists(self.pending))
+        self.web()
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called(), "ничего не изменилось — nginx не трогаем")
+
+    def test_dead_nginx_is_explained(self):
+        out = self.web(systemctl="exit 1")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("nginx не запускается", out.stderr)
+
+
+class ExplainExitTest(unittest.TestCase):
+    def run_step(self, body):
+        return subprocess.run(["bash", "-c", 'source "$1"; watch_exit; step Docker; eval "$2"', "bash", LIB, body],
+                              capture_output=True, text=True,
+                              # В фоне SIGINT игнорируется, и trap на него в дочернем bash не встал бы.
+                              preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+
+    def test_silent_failure_names_step(self):
+        out = self.run_step("false")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("шаг «Docker» не закончился (код 1)", out.stderr)
+
+    def test_interrupted_run_says_to_repeat(self):
+        for sig in ("INT", "HUP"):
+            out = self.run_step("kill -%s $$; sleep 5" % sig)
+            self.assertIn("прервано на шаге «Docker»: запустите ту же команду ещё раз", out.stderr)
+
+    def test_known_reason_and_success_are_not_repeated(self):
+        self.assertEqual(self.run_step("die причина").stderr, "Ошибка: причина\n")
+        self.assertEqual(self.run_step("exit 0").stderr, "")
 
 
 class BruteforceTest(AptCase):

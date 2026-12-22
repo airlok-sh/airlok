@@ -12,7 +12,10 @@ else
 	C_RED="" C_GRN="" C_DIM="" C_B="" C_0=""
 fi
 
-step() { printf '%s→ %s%s\n' "$C_B" "$*" "$C_0"; }
+step() {
+	CURRENT_STEP="$*"
+	printf '%s→ %s%s\n' "$C_B" "$*" "$C_0"
+}
 # stage КЛЮЧ [ПОМЕТКА] и stage_skip КЛЮЧ [ПОМЕТКА] — отметки этапов выкатки для дашборда.
 # Агент передаёт файл в AIRLOK_STAGE_FILE и по нему показывает ход выкатки; без агента
 # отметки никуда не пишутся.
@@ -28,6 +31,23 @@ die() {
 	DIE_MSG="$*"
 	printf '%sОшибка:%s %s\n' "$C_RED" "$C_0" "$*" >&2
 	exit 1
+}
+
+# watch_exit — объяснить остановку: под set -e скрипт может закончиться и без die, а Ctrl+C и обрыв SSH
+# молчат, и человек не узнал бы, на чём всё встало и что делать дальше.
+watch_exit() {
+	trap explain_exit EXIT
+	trap 'exit 130' INT
+	trap 'exit 129' HUP
+}
+
+explain_exit() {
+	local code=$?
+	[[ $code != 0 && -z ${DIE_MSG:-} ]] || return 0
+	case $code in
+	129 | 130) printf '%sОшибка:%s прервано на шаге «%s»: запустите ту же команду ещё раз, она продолжит с этого места\n' "$C_RED" "$C_0" "${CURRENT_STEP:-начало}" >&2 ;;
+	*) printf '%sОшибка:%s шаг «%s» не закончился (код %s): запустите команду ещё раз, а если не поможет, пришлите вывод в поддержку: https://app.airlok.ru/support\n' "$C_RED" "$C_0" "${CURRENT_STEP:-начало}" "$code" >&2 ;;
+	esac
 }
 
 TELEGRAM_CONF=/etc/airlok/telegram.env

@@ -9,6 +9,8 @@ source "$(dirname "$0")/lib.sh"
 
 TOKEN_RE='^[0-9]{6,12}:[A-Za-z0-9_-]{30,}$'
 
+unit_failed() { die "служба $1 не запустилась: посмотрите причину (sudo journalctl -u $1 -n 30) и запустите команду ещё раз"; }
+
 install_healthcheck() {
 	local changed=no
 	write_if_changed /etc/systemd/system/airlok-healthcheck.service 0644 <<EOF && changed=yes
@@ -33,7 +35,7 @@ AccuracySec=5s
 WantedBy=timers.target
 EOF
 	[[ $changed == yes ]] && systemctl daemon-reload
-	systemctl enable --now airlok-healthcheck.timer >/dev/null 2>&1
+	systemctl enable --now airlok-healthcheck.timer >/dev/null 2>&1 || unit_failed airlok-healthcheck.timer
 	ok "сайты проверяются каждую минуту"
 }
 
@@ -64,9 +66,9 @@ EOF
 	if [[ $changed == yes && -n ${AIRLOK_DEFER_AGENT_RESTART:-} ]]; then
 		touch "$AGENT_RESTART_FLAG"
 	elif [[ $changed == yes ]]; then
-		systemctl restart airlok-agent.service
+		systemctl restart airlok-agent.service || unit_failed airlok-agent.service
 	else
-		systemctl start airlok-agent.service
+		systemctl start airlok-agent.service || unit_failed airlok-agent.service
 	fi
 	ok "агент ждёт команды из дашборда: опубликовать коммит из GitHub"
 }
@@ -97,7 +99,7 @@ Nice=10
 WantedBy=multi-user.target
 EOF
 	systemctl enable airlok-logs.service >/dev/null 2>&1
-	systemctl restart airlok-logs.service
+	systemctl restart airlok-logs.service || unit_failed airlok-logs.service
 	ok "вывод приложений уходит в дашборд, если у приложения включены логи"
 }
 
@@ -140,6 +142,8 @@ EOF
 
 dashboard() {
 	need_root
+	watch_exit
+	step "Подключение к дашборду"
 	local url=${1:-} token
 	[[ $url =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "укажите адрес дашборда без пути, например https://dash.example.ru"
 	# Токен не аргументом: аргументы остаются в истории оболочки и видны в ps.
@@ -155,12 +159,17 @@ dashboard() {
 	local tmp
 	tmp=$(mktemp)
 	printf 'AIRLOK_API_URL=%s\nAIRLOK_AGENT_TOKEN=%s\n' "$url" "$token" >"$tmp"
-	local code
-	code=$(DASHBOARD_CONF=$tmp dashboard_call GET /agent/v1/ping) || code=000
+	local code attempt
+	# Всё уже установлено: минутный сбой связи не повод начинать заново.
+	for attempt in 1 2 3; do
+		code=$(DASHBOARD_CONF=$tmp dashboard_call GET /agent/v1/ping) || code=000
+		[[ $code != 204 && $code != 401 && $attempt != 3 ]] || break
+		sleep 5
+	done
 	case $code in
 	204) ;;
-	401) rm -f "$tmp"; die "дашборд не принял токен" ;;
-	*) rm -f "$tmp"; die "дашборд по адресу ${url} не отвечает (код ${code})" ;;
+	401) rm -f "$tmp"; die "дашборд не принял токен: сервер удалён или ему уже выпустили новый токен. Возьмите новый в дашборде («Серверы» → «Что делать» → «Выпустить новую команду») и запустите команду ещё раз" ;;
+	*) rm -f "$tmp"; die "дашборд ${url} не отвечает (код ${code}): всё остальное уже установлено, проверьте на сервере интернет и запустите команду ещё раз" ;;
 	esac
 	install -m 600 "$tmp" "$DASHBOARD_CONF"
 	rm -f "$tmp"

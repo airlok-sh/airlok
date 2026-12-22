@@ -56,12 +56,9 @@ check_app() {
 	fi
 
 	# Во время выкатки приложение перезапускается — это не простой.
-	exec 7>"/run/airlok-deploy-${name}.lock"
-	if ! flock -n 7; then
-		exec 7>&-
-		return
-	fi
-	exec 7>&-
+	app_busy "$name" && return
+	# Работа с данными оборвалась, а служба, которая её доделывает, почему-то не ждёт.
+	[[ ! -e $UNFINISHED_DIR/$name ]] || NAME=$name recover_later
 
 	local path=""
 	if [[ -n $domain ]]; then

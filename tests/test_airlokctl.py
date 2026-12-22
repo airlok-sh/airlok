@@ -303,6 +303,16 @@ class ServerTest(unittest.TestCase):
         self.ctl("logs", "shop", "--lines", "5")
         self.ctl("logs", "shop", "--lines", "x", code=1)
         self.assertIn("20261222-120000.sql.gz", self.ctl("backup", "now", "shop"))
+        before = os.path.join(self.root, "srv/apps/shop/shared/backups/before-deploy")
+        os.mkdir(before)
+        self.script(os.path.join(before, "20261222-110000.data.tar.gz"), "x")
+        with open(os.path.join(self.root, "srv/apps/shop/shared/backups/20261222-100000.data.tar.gz"), "wb") as f:
+            f.truncate(3 << 20)
+        shown = self.ctl("backup")
+        self.assertEqual(shown.count("перед публикацией"), 2)
+        self.assertIn("/data, 3.0 МБ\n", shown)
+        self.assertIn("/data, 1 КБ, перед публикацией\n", shown)
+        self.assertIn('"before-deploy/20261222-110000.data.tar.gz"', self.ctl("backup", "--json"))
         self.says("нечего копировать", self.ctl("backup", "now", "shop", code=1))
         calls = self.called()
         for line in ("app-restart.sh shop\n", "update.sh \n", f"update.sh --to {'a' * 40}\n", "--tail 5 app\n"):
@@ -459,7 +469,7 @@ class ServerTest(unittest.TestCase):
     def test_bind_waits_for_no_deploy(self):
         with open(self.root + "/run/airlok-deploy-shop.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.says("идёт публикация", self.terminal(("Имя: ", "shop\n"), args=("repo", "bind", "shop", "owner/other"))[0])
+            self.says("shop сейчас публикуется", self.terminal(("Имя: ", "shop\n"), args=("repo", "bind", "shop", "owner/other"))[0])
         self.assertEqual(self.shared("git.repo"), "owner/shop\n")
 
 

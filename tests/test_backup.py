@@ -1,0 +1,600 @@
+"""Копии данных приложения и восстановление из них: python3 -m unittest tests.test_backup
+
+Настоящие app-backup.sh, app-data.sh, lib.sh и appdata.py работают в своём каталоге вместо /srv, /run и /var/lib, а docker,
+curl и df — поддельные: «база» здесь — одна строка в файле.
+"""
+import concurrent.futures
+import fcntl
+import gzip
+import io
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+
+RECIPES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "recipes")
+sys.path.insert(0, RECIPES)
+
+import appdata  # noqa: E402
+
+DUMP_END = "--\n-- PostgreSQL database dump complete\n--\n"
+
+STUBS = {
+    # Состояние контейнера — в $FAKE/app, база — в $FAKE/db, законченные транзакции — в $FAKE/committed.
+    "docker": r"""
+echo "$*" >>"$FAKE/calls"
+state() { cat "$FAKE/app"; }
+case "$*" in
+*"config --services"*) printf 'app\ndb\n' ;;
+*"exec -T db pg_dump"*) [ -e "$FAKE/dump-fails" ] && { echo "нет связи с базой" >&2; exit 1; }
+	printf -- '-- VALUE %s\n%s' "$(cat "$FAKE/db")" "$DUMP_END" ;;
+*pg_database_size*) echo 1000 ;;
+*txid_status*) [ -e "$FAKE/db-down" ] && exit 1
+	grep -qx 77 "$FAKE/committed" 2>/dev/null && echo committed || echo aborted ;;
+*"exec -T db psql"*)
+	value= commit=
+	while IFS= read -r line; do
+		case $line in
+		*txid_current*) echo " airlok-xid 77" ;;
+		"-- VALUE "*) value=${line#-- VALUE } ;;
+		COMMIT*) commit=1 ;;
+		BROKEN*) echo "ОШИБКА: синтаксис" >&2; exit 3 ;;
+		FULL*) echo "ERROR:  could not extend file: No space left on device" >&2; exit 3 ;;
+		esac
+	done
+	[ -n "$commit" ] && { echo "$value" >"$FAKE/db"; echo 77 >"$FAKE/committed"; } ;;
+*" stop app"*) echo stopped >"$FAKE/app" ;;
+*"up -d --wait db"*) [ ! -e "$FAKE/db-down" ] ;;
+*"up -d"*) echo running >"$FAKE/app" ;;
+"ps -q"*) [ "$(state)" = running ] && echo c0ffee
+	[ -e "$FAKE/task" ] && echo cafe ;;
+"stop cafe") rm "$FAKE/task" ;;
+"pause "*) echo paused >"$FAKE/app" ;;
+"unpause "*) [ "$(state)" = paused ] && echo running >"$FAKE/app" ;;
+"inspect "*) [ "$(state)" = paused ] && echo true || echo false ;;
+"volume inspect"*) exit 1 ;;
+esac
+""",
+    "curl": r"""
+url=$(sed -n 's/^url = "\(.*\)"$/\1/p'); file=$STORE/${url##*/}; max=; out=; put=
+while [ $# -gt 0 ]; do
+	case $1 in -T) put=$2; shift ;; -o) out=$2; shift ;; --max-filesize) max=$2; shift ;; esac
+	shift
+done
+[ -n "$put" ] && exec cp "$put" "$file"
+[ -e "$file" ] || exit 22
+[ "$(stat -c %s "$file")" -le "$max" ] || exit 63
+exec cp "$file" "$out"
+""",
+    "df": 'printf "Avail\\n%s\\n" "$(cat "$FAKE/free")"',
+    "date": r"""
+[ "$1" = +%Y%m%d-%H%M%S ] || exec /bin/date "$@"
+n=$(($(cat "$FAKE/clock") + 1)); echo "$n" >"$FAKE/clock"; printf '20270101-%06d\n' "$n"
+""",
+    "id": '[ "$1 $2" = "-u app-shop" ] && set -- -u\nexec /usr/bin/id "$@"',
+    "mountpoint": "exit 1",
+    "systemctl": "exit 0",
+}
+
+# Обрыв на команде № KILL_AT самого рецепта после строки, где встретилось ARM_ON: погибает вся группа процессов.
+HOOK = r"""
+unset BASH_ENV; __n=0; __arm=0
+__hook() {
+	[[ $BASHPID == $$ ]] || return 0
+	[[ $1 == *"$ARM_ON"* ]] && __arm=1
+	((__arm)) || return 0
+	((++__n == KILL_AT)) && kill -"$KILL_SIG" -- -$$
+	return 0
+}
+set -T; trap '__hook "$BASH_COMMAND"' DEBUG
+"""
+
+
+def archive(*entries, tail=b""):
+    """tar.gz из записей (имя, тип, содержимое или ссылка)."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, kind, value in entries:
+            member = tarfile.TarInfo(name)
+            member.type, member.mode = kind, 0o755 if kind == tarfile.DIRTYPE else 0o640
+            if kind == tarfile.REGTYPE:
+                member.size = len(value)
+                tar.addfile(member, io.BytesIO(value))
+            else:
+                member.linkname = value
+                tar.addfile(member)
+    return gzip.compress(raw.getvalue() + tail)
+
+
+def sparse(chunks, size):
+    """tar с файлом, карта дыр которого составлена вручную (GNU sparse 1.0)."""
+    sparse_map = "".join(f"{n}\n" for n in (len(chunks), *(n for chunk in chunks for n in chunk))).encode()
+    body = sparse_map.ljust(512, b"\0") + bytes(sum(max(n, 0) for _, n in chunks))
+    member = tarfile.TarInfo("GNUSparseFile.0/hole")
+    member.size = len(body)
+    member.pax_headers = {"GNU.sparse.major": "1", "GNU.sparse.minor": "0", "GNU.sparse.name": "./hole", "GNU.sparse.realsize": str(size)}
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        tar.addfile(member, io.BytesIO(body))
+    return raw.getvalue()
+
+
+def dump(value, end=DUMP_END):
+    return gzip.compress(f"-- VALUE {value}\n{end}".encode())
+
+
+class Server:
+    """Каталог, в котором рецепты видят сервер с одним приложением shop."""
+
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.recipes, self.fake, self.store = (os.path.join(self.root, d) for d in ("recipes", "fake", "store"))
+        self.app = os.path.join(self.root, "srv/shop")
+        self.data = os.path.join(self.app, "shared/data")
+        self.backups = os.path.join(self.app, "shared/backups")
+        self.lock = os.path.join(self.root, "run/airlok-deploy-shop.lock")
+        self.unfinished = os.path.join(self.root, "lib/unfinished")
+        for d in (self.recipes, self.fake, self.store, self.data, self.backups, *(os.path.join(self.root, d) for d in ("run", "lib", "sbin", "units", "bin"))):
+            os.makedirs(d)
+        for name in ("lib.sh", "app-backup.sh", "app-data.sh", "app-remove.sh", "github-deploy.sh", "appdata.py"):
+            with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
+                src = f.read()
+            for path, ours in (("/etc/systemd/system", "units"), ("/usr/local/sbin", "sbin"), ("/var/lib/airlok", "lib"), ("/srv/apps", "srv"), ("/run/", "run/")):
+                src = src.replace(path, os.path.join(self.root, ours))
+            self.write(os.path.join(self.recipes, name), src.replace("\tneed_root\n", ""), 0o755)
+        for name, body in STUBS.items():
+            self.write(os.path.join(self.root, "bin", name), "#!/bin/bash\n" + body, 0o755)
+        self.write(os.path.join(self.root, "hook.sh"), HOOK)
+        self.write(os.path.join(self.app, "compose.yml"), "services:\n  app:\n    volumes: [/shared/data:/data]\n  db:\n")
+        for name, value in (("app", "running"), ("db", "прежняя"), ("free", 10 << 30), ("clock", 0)):
+            self.write(os.path.join(self.fake, name), f"{value}\n")
+        self.write(os.path.join(self.data, "file.txt"), "прежний")
+        self.env = {**os.environ, "PATH": os.path.join(self.root, "bin") + ":" + os.environ["PATH"], "FAKE": self.fake, "STORE": self.store, "DUMP_END": DUMP_END}
+        self.links = {"AIRLOK_DB_URL": "https://s3.test/db.sql.gz", "AIRLOK_DATA_URL": "https://s3.test/data.tar.gz"}
+
+    def write(self, path, text, mode=0o644):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(path, mode)
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+
+    def run(self, script, *args, **env):
+        return subprocess.run([os.path.join(self.recipes, script), *args], env={**self.env, **self.links, **env},
+                              capture_output=True, text=True, timeout=60, start_new_session=True)
+
+    def shell(self, code):
+        return subprocess.run(["bash", "-c", f'source "{self.recipes}/lib.sh"; NAME=shop APP_DIR={self.app}; {code}'], env=self.env, capture_output=True, text=True, timeout=60)
+
+    def put(self, db=None, data=None):
+        for name, value in (("db.sql.gz", db), ("data.tar.gz", data)):
+            if value is not None:
+                with open(os.path.join(self.store, name), "wb") as f:
+                    f.write(value)
+
+    def files(self, *sub):
+        d = os.path.join(self.backups, *sub)
+        return sorted(n for n in os.listdir(d) if os.path.isfile(os.path.join(d, n)) or os.path.islink(os.path.join(d, n)))
+
+    @property
+    def state(self):
+        """(контейнер, база, папка) и всё лишнее, что осталось после работы."""
+        left = os.listdir(self.unfinished) if os.path.isdir(self.unfinished) else []
+        left += [p for p in (os.path.join(self.app, "shared/.restore"), os.path.join(self.root, "lib/move/shop")) if os.path.exists(p)]
+        return (self.read(os.path.join(self.fake, "app")), self.read(os.path.join(self.fake, "db")), self.read(os.path.join(self.data, "file.txt"))), left
+
+
+WAS = ("running", "прежняя", "прежний")
+NEW = ("running", "новая", "новый")
+GOOD = archive((".", tarfile.DIRTYPE, ""), ("./file.txt", tarfile.REGTYPE, "новый".encode()), ("./dir", tarfile.DIRTYPE, ""),
+               ("./dir/link", tarfile.SYMTYPE, "../file.txt"))
+
+
+@unittest.skipUnless(sys.platform == "linux", "нужны bash 4+, flock, GNU tar и renameat2, как на сервере")
+class ServerCase(unittest.TestCase):
+    def setUp(self):
+        self.server = Server()
+        self.addCleanup(self.server.tmp.cleanup)
+
+    def ok(self, out):
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return out
+
+    def failed(self, out, text):
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn(text, out.stdout + out.stderr)
+
+
+class BackupTest(ServerCase):
+    def test_deploys_do_not_push_out_nightly(self):
+        s = self.server
+        for _ in range(8):
+            self.ok(s.run("app-backup.sh", "shop", "--nightly"))
+        nightly = s.files()
+        self.assertEqual(len(nightly), 14, "по 7 дампов и архивов")
+        for _ in range(10):
+            self.ok(s.run("app-backup.sh", "shop", "--before-deploy"))
+        for _ in range(8):
+            self.ok(s.run("app-backup.sh", "shop"))
+        self.assertEqual([n for n in s.files() if "manual" not in n], nightly)
+        self.assertEqual(len([n for n in s.files() if n.endswith("-manual.sql.gz")]), 7)
+        self.assertEqual(len(s.files("before-deploy")), 6, "по 3 дампа и архива")
+        for name in s.files():
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(s.backups, name)).st_mode), 0o600, "в копии данные посетителей")
+
+    def test_old_copies_stay_and_count_once(self):
+        s = self.server
+        old = [f"20261201-0000{n:02}.{ext}" for n in range(7) for ext in ("data.tar.gz", "sql.gz")]
+        for name in old:
+            s.write(os.path.join(s.backups, name), "прежняя версия")
+        self.ok(s.run("app-backup.sh", "shop", "--before-deploy"))
+        self.assertEqual(s.files(), sorted(old))
+        self.ok(s.run("app-backup.sh", "shop", "--nightly"))
+        self.assertEqual([n for n in s.files() if n in old], sorted(old)[2:], "ушла только самая старая")
+
+    def test_rotation_leaves_foreign_files(self):
+        s = self.server
+        foreign = ["20200101-000000-до-переезда.sql.gz", "20200101-000000.sql.gz.bak", "a.sql.gz", "x20200101-000000.sql.gz"]
+        for name in foreign:
+            s.write(os.path.join(s.backups, name), "")
+        os.symlink("a.sql.gz", os.path.join(s.backups, "20200101-000001.sql.gz"))
+        for _ in range(9):
+            self.ok(s.run("app-backup.sh", "shop", "--nightly"))
+        self.assertTrue({*foreign, "20200101-000001.sql.gz"} <= set(s.files()))
+
+    def test_failed_copy_deletes_nothing(self):
+        s = self.server
+        for _ in range(7):
+            self.ok(s.run("app-backup.sh", "shop", "--nightly"))
+        before = s.files()
+        s.write(os.path.join(s.fake, "dump-fails"), "")
+        self.failed(s.run("app-backup.sh", "shop", "--nightly"), "копия не снялась (база)")
+        os.unlink(os.path.join(s.fake, "dump-fails"))
+        s.write(os.path.join(s.fake, "free"), "100")
+        self.failed(s.run("app-backup.sh", "shop", "--nightly"), "не хватает места на диске для копии (база): свободно 1 МБ")
+        self.assertEqual(s.files(), before)
+
+    def test_tight_disk_keeps_working(self):
+        """Диск, на котором помещались 7 копий и ещё одна: после отдельных мест публикации и ночные копии не должны встать."""
+        s = self.server
+        os.unlink(os.path.join(s.data, "file.txt"))
+        with open(os.path.join(s.data, "random"), "wb") as f:
+            f.write(os.urandom(10 << 20))
+        size = 10 << 20
+        for n in range(7):
+            with open(os.path.join(s.backups, f"20261201-00000{n}.data.tar.gz"), "wb") as f:
+                f.truncate(size)
+        disk = 8 * size + (20 << 20)
+        s.write(os.path.join(s.root, "bin/df"), f"""#!/bin/bash
+used=$(cat "{s.backups}"/*.data.tar.gz "{s.backups}"/before-deploy/*.data.tar.gz 2>/dev/null | wc -c); printf 'Avail\\n%s\\n' $(({disk} - used))
+""", 0o755)
+        for kind in ("--before-deploy", "--before-deploy", "--nightly", "--before-deploy", "--nightly"):
+            self.ok(s.run("app-backup.sh", "shop", kind))
+            data = [n for n in s.files() if n.endswith(".data.tar.gz")]
+            self.assertEqual((len(data), len([n for n in s.files("before-deploy") if n.endswith(".data.tar.gz")])), (6, 1))
+        self.assertEqual(data[0], "20261201-000003.data.tar.gz", "уходят самые старые, по одной на новую ночную")
+
+    def test_little_room_does_not_stop_small_copy(self):
+        self.server.write(os.path.join(self.server.fake, "free"), str(1 << 20))
+        self.ok(self.server.run("app-backup.sh", "shop", "--before-deploy"))
+
+    def test_clock_going_back_keeps_new_copy(self):
+        s = self.server
+        for n in range(7):
+            s.write(os.path.join(s.backups, f"20990101-00000{n}.sql.gz"), "")
+        self.ok(s.run("app-backup.sh", "shop", "--nightly"))
+        self.assertIn("20270101-000001.sql.gz", s.files())
+        self.assertNotIn("20990101-000000.sql.gz", s.files())
+
+    def test_full_disk_stops_archive_and_unpauses(self):
+        s = self.server
+        with open(os.path.join(s.data, "random"), "wb") as f:
+            f.write(os.urandom(3 << 20))
+        s.write(os.path.join(s.fake, "free"), str(2 << 20))
+        self.failed(s.run("app-backup.sh", "shop", "--before-deploy"), "не хватает места")
+        self.assertEqual(s.files("before-deploy"), [n for n in s.files("before-deploy") if n.endswith(".sql.gz")], "недописанный архив убран")
+        self.assertEqual(s.state, (WAS, []))
+
+    def test_sparse_file(self):
+        s = self.server
+        with open(os.path.join(s.data, "hole"), "wb") as f:
+            f.truncate(200 << 30)
+            f.seek(5 << 20)
+            f.write(b"middle")
+        self.ok(s.run("app-backup.sh", "shop"))
+        self.assertLess(os.path.getsize(os.path.join(s.backups, s.files()[0])), 1 << 20)
+        self.ok(s.run("app-data.sh", "backup", "shop"))
+        os.unlink(os.path.join(s.data, "hole"))
+        self.ok(s.run("app-data.sh", "restore", "shop"))
+        st = os.stat(os.path.join(s.data, "hole"))
+        self.assertEqual(st.st_size, 200 << 30)
+        self.assertLess(st.st_blocks * 512, 1 << 20)
+        with open(os.path.join(s.data, "hole"), "rb") as f:
+            f.seek(5 << 20)
+            self.assertEqual(f.read(6), b"middle")
+
+    def test_stops_anywhere_unpauses(self):
+        for sig in (signal.SIGKILL, signal.SIGTERM):
+            for at in range(1, 45, 4):
+                with self.subTest(sig=sig, at=at):
+                    self.server.run("app-backup.sh", "shop", "--nightly", BASH_ENV=os.path.join(self.server.root, "hook.sh"),
+                                    ARM_ON="pause_app", KILL_AT=str(at), KILL_SIG=str(int(sig)))
+                    self.ok(self.server.run("app-data.sh", "recover", "shop"))
+                    self.assertEqual(self.server.state, (WAS, []))
+
+    def test_install_replaces_old_script(self):
+        s = self.server
+        command = os.path.join(s.root, "sbin/airlok-backup")
+        s.write(command, "#!/bin/sh\n# прежний скрипт\n", 0o755)
+        for _ in range(2):
+            self.ok(s.run("app-backup.sh", "--install"))
+            self.assertEqual(os.path.realpath(command), os.path.realpath(os.path.join(s.recipes, "app-backup.sh")))
+        self.assertIn(f"{command} %i --nightly", s.read(os.path.join(s.root, "units/airlok-backup@.service")))
+        out = subprocess.run([command, "shop"], env=s.env, capture_output=True, text=True, timeout=60)
+        self.ok(out)
+        self.assertEqual(len(s.files()), 2)
+
+
+class LockTest(ServerCase):
+    def hold(self, who):
+        """Замок приложения занят: кем — в файле рядом, как его пишет app_lock."""
+        lock = open(self.server.lock, "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.server.write(self.server.lock.replace(".lock", ".owner"), who)
+        self.addCleanup(lock.close)
+        return lock
+
+    def test_copy_inside_deploy_does_not_wait(self):
+        started = time.monotonic()
+        out = self.ok(self.server.shell(f'app_lock shop deploy 3 && "{self.server.recipes}/app-backup.sh" shop --before-deploy && app_busy shop && echo держим'))
+        self.assertIn("держим", out.stdout, "вложенная копия не отпустила замок публикации")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.server.read(self.server.lock.replace(".lock", ".owner")), "deploy")
+
+    def test_night_copy_waits_for_deploy(self):
+        lock = self.hold("deploy")
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            copy = pool.submit(self.server.run, "app-backup.sh", "shop", "--nightly")
+            time.sleep(1.5)
+            self.assertFalse(copy.done())
+            self.assertEqual(self.server.files(), [])
+            lock.close()
+            self.ok(copy.result())
+        self.assertEqual(len(self.server.files()), 2)
+
+    def test_deploy_waits_only_for_copy(self):
+        self.hold("deploy")
+        out = self.server.shell('app_lock shop deploy 1 30 || die "$(app_lock_reason shop): позже"')
+        self.failed(out, "у shop идёт публикация: позже")
+        lock = self.hold_again("copy")
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            deploy = pool.submit(self.server.shell, "app_lock shop deploy 1 30 && echo взяли")
+            time.sleep(4)
+            self.assertFalse(deploy.done())
+            lock.close()
+            self.assertIn("взяли", self.ok(deploy.result()).stdout)
+
+    def hold_again(self, who):
+        self.doCleanups()
+        self.server = Server()
+        self.addCleanup(self.server.tmp.cleanup)
+        return self.hold(who)
+
+    def test_cron_task_start(self):
+        """Задача берёт замок общим: другие задачи и проверка сайтов идут, а копия ждёт, пока появится контейнер."""
+        s = self.server
+        code = (f"import sys, time; sys.path.insert(0, {RECIPES!r}); import cron, os; o = os.open; "
+                f"os.open = lambda p, *a: o(p.replace('/run/', {os.path.join(s.root, 'run/')!r}), *a); "
+                "lock = cron.wait_deploy('shop', 1); print(bool(lock), flush=True); sys.stdin.read()")
+        tasks = [subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(2)]
+        self.assertEqual([t.stdout.readline() for t in tasks], ["True\n"] * 2)
+        self.assertEqual(stat.S_IMODE(os.stat(s.lock).st_mode), 0o600)
+        self.ok(s.shell("! app_busy shop"))
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            deploy = pool.submit(s.shell, "app_lock shop deploy 1 30")
+            time.sleep(4)
+            self.assertFalse(deploy.done())
+            for t in tasks:
+                t.communicate("")
+            self.assertIn("ждём: у shop запускается задача по расписанию", self.ok(deploy.result()).stdout)
+
+    def test_queue_lock_of_old_server_becomes_private(self):
+        s = self.server
+        lock = os.path.join(s.root, "run/airlok-deploy-queue.lock")
+        s.write(lock, "")
+        s.write(os.path.join(s.root, "sbin/airlok-deploy-queue"), "прежний", 0o755)
+        self.ok(s.run("github-deploy.sh", "queue-script"))
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)
+        os.unlink(lock)
+        self.ok(subprocess.run([os.path.join(s.root, "sbin/airlok-deploy-queue")], capture_output=True, text=True, timeout=20))
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600, "после перезагрузки файл создаёт уже сам скрипт")
+
+    def test_removed_lock_file_is_not_a_lock(self):
+        lock = self.hold("remove")
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            waiting = pool.submit(self.server.shell, 'app_lock shop deploy 20 && [[ /proc/self/fd/8 -ef $(app_lock_file shop) ]] && echo тот')
+            time.sleep(0.7)
+            os.unlink(self.server.lock)
+            lock.close()
+            self.assertIn("тот", self.ok(waiting.result()).stdout)
+
+    def test_lock_is_private(self):
+        self.server.write(self.server.lock, "", 0o644)
+        self.ok(self.server.shell("app_lock shop deploy 1; nginx_lock"))
+        for path in (self.server.lock, os.path.join(self.server.root, "run/airlok-nginx.lock")):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600, "flock хватает и чтения")
+
+
+class RestoreTest(ServerCase):
+    def restore(self, **env):
+        return self.server.run("app-data.sh", "restore", "shop", **env)
+
+    def untouched(self):
+        self.assertEqual(self.server.state, (WAS, []))
+        self.assertNotIn(" stop app", self.server.read(os.path.join(self.server.fake, "calls")) if os.path.exists(os.path.join(self.server.fake, "calls")) else "",
+                         "негодная копия выясняется до остановки приложения")
+
+    def test_replaces_everything(self):
+        s = self.server
+        group = max(os.getgroups() or [os.getgid()])
+        os.chown(s.data, -1, group)
+        os.chmod(s.data, 0o2770)
+        s.write(os.path.join(s.data, "лишний"), "")
+        s.put(dump("новая"), GOOD)
+        out = self.ok(self.restore())
+        self.assertIn("Готово: данные восстановлены из копии, приложение запущено", out.stdout)
+        self.assertEqual(s.state, (NEW, []))
+        self.assertEqual(sorted(os.listdir(s.data)), ["dir", "file.txt"])
+        for path, mode in ((s.data, 0o2770), (os.path.join(s.data, "dir"), 0o2755), (os.path.join(s.data, "file.txt"), 0o640)):
+            st = os.stat(path)
+            self.assertEqual((stat.S_IMODE(st.st_mode), st.st_gid), (mode, group), path)
+        self.assertEqual(s.read(os.path.join(s.data, "dir/link")), "новый")
+
+    def test_bad_archive_changes_nothing(self):
+        file = ("./file.txt", tarfile.REGTYPE, "новый".encode())
+        raw = gzip.decompress(archive(file, ("./big", tarfile.REGTYPE, os.urandom(200_000))))
+        broken = bytearray(raw)
+        broken[1024 + 512 - 512:1024 + 512] = os.urandom(512)
+        for name, data in {
+            "обрезан gzip": GOOD[:-20], "обрезан tar на файле": gzip.compress(raw[:50_000]), "обрезан tar между файлами": gzip.compress(raw[:1024]),
+            "мусор вместо заголовка": gzip.compress(bytes(broken)), "не tar": gzip.compress(b"<html>" * 500), "не gzip": b"<html>404", "пустой файл": b"",
+            "выход наверх": archive(file, ("../evil", tarfile.REGTYPE, b"x")), "выход в середине": archive(("./dir/../../evil", tarfile.REGTYPE, b"x")),
+            "от корня": archive(("/tmp/airlok-evil", tarfile.REGTYPE, b"x")),
+            "через ссылку": archive(("./out", tarfile.SYMTYPE, "dir"), ("./out/evil", tarfile.REGTYPE, b"x")),
+            "жёсткая ссылка наружу": archive(("./passwd", tarfile.LNKTYPE, "/etc/passwd")), "жёсткая ссылка вверх": archive(("./passwd", tarfile.LNKTYPE, "../../db.env")),
+            "карта дыр с минусом": gzip.compress(sparse([(0, 1 << 20), (1 << 20, -(1 << 20))], 1 << 20)), "карта дыр по кругу": gzip.compress(sparse([(0, 4096), (0, 4096)], 8192)),
+            "устройство": archive(("./disk", tarfile.BLKTYPE, "")), "очередь": archive(("./pipe", tarfile.FIFOTYPE, "")),
+        }.items():
+            with self.subTest(name):
+                self.server.put(dump("новая"), data)
+                self.failed(self.restore(), "данные остались прежними")
+                self.untouched()
+                self.assertFalse(os.path.exists("/tmp/airlok-evil"))
+                self.assertFalse([n for _, _, names in os.walk(self.server.root) for n in names if n == "evil"])
+
+    def test_outside_links_are_skipped(self):
+        self.server.put(dump("новая"), archive(("./file.txt", tarfile.REGTYPE, "новый".encode()), ("./etc", tarfile.SYMTYPE, "/etc"),
+                                               ("./up", tarfile.SYMTYPE, "../../db.env"), ("./deep", tarfile.SYMTYPE, "a/../../../x"),
+                                               ("./back", tarfile.SYMTYPE, "/data/../etc"), ("./own", tarfile.SYMTYPE, "/data/file.txt")))
+        out = self.ok(self.restore())
+        self.assertIn("ссылки за пределы папки не восстановлены: etc, up, deep, back", out.stdout)
+        self.assertEqual(sorted(os.listdir(self.server.data)), ["file.txt", "own"], "/data — это сама папка, какой её видит приложение")
+
+    def test_bad_dump_changes_nothing(self):
+        for name, db in {"обрезан gzip": dump("новая")[:-10], "без конца": dump("новая", end=""), "пустой": b"", "не gzip": b"404"}.items():
+            with self.subTest(name):
+                self.server.put(db, GOOD)
+                self.failed(self.restore(), "данные остались прежними")
+                self.untouched()
+
+    def test_dump_that_does_not_load(self):
+        self.server.put(dump("новая\nBROKEN"), GOOD)
+        self.failed(self.restore(), "дамп базы не загрузился, данные остались прежними")
+        self.assertEqual(self.server.state, (WAS, []))
+
+    def test_no_room(self):
+        s = self.server
+        s.put(dump("новая"), archive(("./file.txt", tarfile.REGTYPE, "новый".encode()), ("./zeros", tarfile.REGTYPE, bytes(8 << 20))))
+        for free, text in ((100, "не хватает места на диске, чтобы скачать копию: свободно 1 МБ"), (4 << 20, "не хватает места: на распаковку есть 2 МБ")):
+            with self.subTest(text):
+                s.write(os.path.join(s.fake, "free"), str(free))
+                self.failed(self.restore(), text)
+                self.untouched()
+
+    def test_no_room_for_database(self):
+        self.server.put(dump("новая\nFULL"), GOOD)
+        self.failed(self.restore(), "Ошибка: на диске не хватило места, чтобы загрузить базу, данные остались прежними")
+        self.assertEqual(self.server.state, (WAS, []))
+
+    def test_running_task_is_stopped(self):
+        s = self.server
+        s.put(dump("новая"), GOOD)
+        s.write(os.path.join(s.fake, "task"), "")
+        self.ok(self.restore())
+        self.assertFalse(os.path.exists(os.path.join(s.fake, "task")), "контейнер задачи писал бы в папку, которой больше нет")
+        self.assertEqual(s.state, (NEW, []))
+
+    def test_garbage_left_by_kill(self):
+        s = self.server
+        s.put(dump("новая"), GOOD)
+        self.restore(BASH_ENV=os.path.join(s.root, "hook.sh"), ARM_ON="архив целый", KILL_AT="1", KILL_SIG="9")
+        self.assertTrue(s.state[1], "обрыв во время распаковки оставил файлы")
+        self.ok(s.run("app-data.sh", "recover", "shop"))
+        self.untouched()
+
+    def test_unknown_outcome_waits_for_database(self):
+        s = self.server
+        s.put(dump("новая"), GOOD)
+        s.write(os.path.join(s.fake, "db-down"), "")
+        self.restore(BASH_ENV=os.path.join(s.root, "hook.sh"), ARM_ON="база заменена", KILL_AT="1", KILL_SIG="9")
+        self.failed(s.run("app-data.sh", "recover", "shop"), "база shop не отвечает")
+        self.failed(s.shell("app_lock shop deploy 1"), "не удалось закончить прерванную работу с данными shop")
+        self.failed(s.run("app-remove.sh", "shop"), "Ошибка: восстановление данных shop оборвалось, и закончить его пока не выходит")
+        compose = os.path.join(s.app, "compose.yml")
+        os.rename(compose, compose + ".bak")
+        self.failed(s.run("app-data.sh", "recover", "shop"), "база shop не отвечает")
+        os.rename(compose + ".bak", compose)
+        os.unlink(os.path.join(s.fake, "db-down"))
+        self.ok(s.shell("app_lock shop deploy 1"))
+        self.assertEqual(s.state, (NEW, []))
+
+    def test_stopped_anywhere(self):
+        """Обрыв на любой команде замены: после recover данные либо целиком прежние, либо целиком новые, а приложение работает."""
+        def attempt(sig, at):
+            server = Server()
+            with server.tmp:
+                server.put(dump("новая"), GOOD)
+                out = server.run("app-data.sh", "restore", "shop", BASH_ENV=os.path.join(server.root, "hook.sh"), ARM_ON="Замена данных", KILL_AT=str(at), KILL_SIG=str(int(sig)))
+                again = server.run("app-data.sh", "recover", "shop")
+                return sig, at, out.returncode, again, server.state
+
+        outcomes = set()
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            for sig, at, rc, again, (state, left) in pool.map(lambda a: attempt(*a), [(sig, at) for sig in (signal.SIGKILL, signal.SIGTERM) for at in range(1, 125)]):
+                with self.subTest(sig=sig, at=at):
+                    self.ok(again)
+                    self.assertIn(state, (WAS, NEW))
+                    self.assertEqual(left, [])
+                    if rc == 0:
+                        self.assertEqual(state, NEW)
+                    outcomes.add(state)
+        self.assertEqual(outcomes, {WAS, NEW})
+
+
+@unittest.skipUnless(sys.platform == "linux", "нужны GNU realpath и rm, как на сервере")
+class RemovePathTest(ServerCase):
+    def test_only_inside_app(self):
+        s = self.server
+        os.makedirs(os.path.join(s.root, "srv/other"))
+        os.symlink(os.path.join(s.root, "srv/other"), os.path.join(s.app, "ссылка"))
+        s.write(os.path.join(s.root, "srv/other/keep"), "")
+        for path in ("$APPS_ROOT", "$APPS_ROOT/", "$APPS_ROOT/other", "$APP_DIR/..", "$APP_DIR/../other", "$APP_DIR/ссылка/keep", "$APP_DIR/", "/etc/hostname", "$APP_DIR/shared/."):
+            with self.subTest(path):
+                self.failed(s.shell(f'app_rm "{path}"'), "удаление вне папки приложения shop")
+        for name in ("", "..", "shop/../other", "Shop"):
+            self.failed(s.shell(f'NAME="{name}"; app_rm "$APPS_ROOT/other"'), "некорректное имя приложения")
+        self.assertTrue(os.path.exists(os.path.join(s.root, "srv/other/keep")))
+        self.ok(s.shell('app_rm "$APP_DIR/ссылка"; app_rm "$APP_DIR/shared/data"; app_rm "$APP_DIR/нет"; app_rm "$APP_DIR"'))
+        self.assertEqual(os.listdir(os.path.join(s.root, "srv")), ["other"])
+        self.assertTrue(os.path.exists(os.path.join(s.root, "srv/other/keep")))
+
+
+class LinkTest(unittest.TestCase):
+    def test_safe_link(self):
+        for name, target, safe in (("a", "b", True), ("d/a", "../b", True), ("d/e/a", "../../b", True), ("a", "../b", False), ("d/a", "../../b", False),
+                                   ("a", "/etc", False), ("a", "", False), ("d/a", "x/../../b", False), ("a", "./b", True), ("a", "/data/b", True),
+                                   ("a", "/data/b/../../etc", False), ("a", "/database", False)):
+            self.assertEqual(appdata.safe_link(name, target, "/data/"), safe, (name, target))
+
+
+if __name__ == "__main__":
+    unittest.main()

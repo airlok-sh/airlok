@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# Копия данных приложения на этом же сервере: дамп базы и архив постоянной папки /data. На сервере это команда
+# airlok-backup — ссылка сюда, поэтому обновление агента сразу обновляет и её.
+#
+#   airlok-backup ИМЯ                  — копия руками
+#   airlok-backup ИМЯ --nightly        — ночная, её зовёт airlok-backup@ИМЯ.timer
+#   airlok-backup ИМЯ --before-deploy  — перед сменой версии, её зовёт app-deploy.sh
+#   app-backup.sh --install            — поставить команду airlok-backup и её таймер
+#
+# У каждого вида своя ротация: десять публикаций за день не вытесняют ни одной ночной копии. На тесном диске копий
+# всего 7, как было, пока все лежали вместе: одна из них — перед публикацией.
+
+source "$(dirname "$(readlink -f "$0")")/lib.sh"
+
+COMMAND=/usr/local/sbin/airlok-backup
+STAMP_RE='[0-9]{8}-[0-9]{6}'
+
+compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_DIR" "$@" </dev/null; }
+
+install_command() {
+	local changed=no
+	if [[ $(readlink "$COMMAND" 2>/dev/null) != "$RECIPES_DIR/app-backup.sh" ]]; then
+		# Через переименование: копия, которая идёт прямо сейчас, дочитает прежний файл.
+		ln -sfn "$RECIPES_DIR/app-backup.sh" "$COMMAND.new"
+		mv -Tf "$COMMAND.new" "$COMMAND"
+	fi
+	write_if_changed /etc/systemd/system/airlok-backup@.service 0644 <<EOF && changed=yes
+[Unit]
+Description=Копия данных %i
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=${COMMAND} %i --nightly
+EOF
+	write_if_changed /etc/systemd/system/airlok-backup@.timer 0644 <<'EOF' && changed=yes
+[Unit]
+Description=Ежедневная копия данных %i
+
+[Timer]
+OnCalendar=*-*-* 03:30
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+	[[ $changed == no ]] || systemctl daemon-reload
+	recover_unit
+}
+
+# last_size РАСШИРЕНИЕ — сколько весит самая свежая копия этой части, 0 — копий нет.
+last_size() {
+	local f last=""
+	for f in "$BACKUPS"/*."$1" "$BACKUPS"/before-deploy/*."$1"; do
+		if [[ -f $f && ! -L $f && (-z $last || $f -nt $last) ]]; then last=$f; fi
+	done
+	if [[ -n $last ]]; then stat -c %s "$last"; else echo 0; fi
+}
+
+# check_room РАСШИРЕНИЕ ЧТО РАЗМЕР_СЕЙЧАС — хватит ли места ещё на одну копию, если она не больше прошлой и самих
+# данных. Перед публикацией не гадаем: ошибка в прикидке сорвала бы её. Предел на саму запись действует всегда.
+check_room() {
+	local need room now=${3:-0}
+	room=$(disk_room "$DIR")
+	need=$(last_size "$1")
+	((need <= now)) || need=$now
+	[[ $KIND != before-deploy ]] || need=0
+	((room > 0 && need <= room)) || no_room "$2"
+}
+
+no_room() {
+	die "не хватает места на диске для копии (${1}): свободно $(mb "$(df -B1 --output=avail "$DIR" | tail -1)"). Освободите место или уберите лишние копии из ${BACKUPS}"
+}
+
+# write_part РАСШИРЕНИЕ ЧТО КОМАНДА… — вывод команды в недописанную копию.
+write_part() {
+	local what=$2 rc=0
+	PART=$DIR/$STAMP$SUFFIX.$1.part
+	write_gz "$PART" "$(disk_room "$DIR")" "${@:3}" || rc=$?
+	((rc != 2)) || no_room "$what"
+	((rc == 0)) || die "копия не снялась (${what}) — причина выше"
+}
+
+# keep_part РАСШИРЕНИЕ ЧТО — копия готова: дать ей имя и убрать лишние прежние того же вида.
+keep_part() {
+	local out=${PART%.part} size
+	sync "$PART"
+	mv -f "$PART" "$out"
+	sync "$DIR"
+	PART=""
+	size=$(stat -c %s "$out")
+	rotate "$DIR" "$SUFFIX" "$1" "$KEEP" "$out"
+	# Не поместится следующая — встанут и публикации, и ночные копии.
+	if tight "$size"; then rotate "$BACKUPS/before-deploy" "" "$1" 1 "$out"; fi
+	if tight "$size"; then
+		copies "$BACKUPS/before-deploy" "" "$1"
+		rotate "$BACKUPS" "(-manual)?" "$1" $((7 - ${#COPIES[@]})) "$out"
+	fi
+	ok "копия (${2}): $(mb "$size"), ${out}"
+}
+
+# tight РАЗМЕР — копия чуть больше такой уже не поместится.
+tight() { (($(disk_room "$DIR") < $1 * 5 / 4)); }
+
+# copies ПАПКА ОКОНЧАНИЕ РАСШИРЕНИЕ — в COPIES её копии от старых к новым. Порядок — по имени, в нём время. Файлы с
+# другими именами и ссылки не наши.
+copies() {
+	local f
+	COPIES=()
+	for f in "$1"/*; do
+		if [[ ${f##*/} =~ ^${STAMP_RE}${2}\.${3//./\\.}$ && -f $f && ! -L $f ]]; then COPIES+=("$f"); fi
+	done
+}
+
+# rotate ПАПКА ОКОНЧАНИЕ РАСШИРЕНИЕ СКОЛЬКО НОВАЯ — оставить СКОЛЬКО свежих копий. Новую не трогаем, даже если часы
+# сервера ушли назад и она кажется самой старой.
+rotate() {
+	local f left
+	copies "$1" "$2" "$3"
+	left=${#COPIES[@]}
+	for f in "${COPIES[@]}"; do
+		((left > $4)) || return 0
+		[[ $f != "$5" ]] || continue
+		rm -f -- "$f"
+		left=$((left - 1))
+	done
+}
+
+on_exit() {
+	local rc=$?
+	# Процесс конвейера, которого сигнал застал сразу после fork, ещё с нашими ловушками: убирать дважды нельзя.
+	[[ $BASHPID == "$$" ]] || exit "$rc"
+	trap '' TERM INT HUP
+	[[ -z ${PART:-} ]] || rm -f "$PART"
+	unpause_app || note "приложение ещё на паузе: снять её снова попробует служба airlok-recover@${NAME}"
+	exit "$rc"
+}
+
+main() {
+	need_root
+	if [[ ${1:-} == --install ]]; then
+		install_command
+		return
+	fi
+	umask 077
+	NAME=${1:-}
+	local wait=600
+	[[ $NAME =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "некорректное имя приложения: ${NAME}"
+	APP_DIR=$APPS_ROOT/$NAME
+	BACKUPS=$APP_DIR/shared/backups
+	DIR=$BACKUPS SUFFIX="" KEEP=7 PART=""
+	case ${2:-} in
+	--nightly) KIND=nightly wait=7200 ;;
+	--before-deploy) KIND=before-deploy DIR=$BACKUPS/before-deploy KEEP=3 ;;
+	"") KIND=manual SUFFIX=-manual ;;
+	*) die "использование: airlok-backup ИМЯ [--nightly|--before-deploy]" ;;
+	esac
+	[[ -f $APP_DIR/compose.yml ]] || die "приложение ${NAME} на этом сервере ещё не публиковали"
+
+	app_lock "$NAME" copy "$wait" || die "копия не снята: $(app_lock_reason "$NAME")"
+	# Только под замком: до него в журнале может быть пауза, которую поставила чужая копия.
+	trap on_exit EXIT
+	trap 'exit 143' TERM INT HUP
+	local db=0 data=0
+	grep -q '^  db:' "$APP_DIR/compose.yml" && db=1
+	grep -q '/shared/data:/data' "$APP_DIR/compose.yml" && data=1
+	((db || data)) || return 0
+	install -d -m 700 "$BACKUPS" "$DIR"
+	# Недописанное прошлым разом: .part пишут только под этим замком, .tmp — скрипт прежней версии, без замка.
+	find "$BACKUPS" -maxdepth 2 -type f -regextype posix-extended -regex ".*/${STAMP_RE}(-manual)?\.(sql|data\.tar)\.gz\.(part|tmp)" \
+		\( -name '*.part' -o -mmin +60 \) -delete
+	STAMP=$(date +%Y%m%d-%H%M%S)
+	if ((db)); then
+		check_room sql.gz "база" "$(compose exec -T db psql -U app -d app -tAc "SELECT pg_database_size('app')" 2>/dev/null || echo 0)"
+		write_part sql.gz "база" compose exec -T db pg_dump -U app app
+		keep_part sql.gz "база"
+	fi
+	if ((data)); then
+		check_room data.tar.gz "папка /data" "$(du -sB1 "$APP_DIR/shared/data" | cut -f1)"
+		pause_app
+		write_part data.tar.gz "папка /data" pack_dir "$APP_DIR/shared/data" links
+		unpause_app || note "приложение ещё на паузе: снять её снова попробует служба airlok-recover@${NAME}"
+		keep_part data.tar.gz "папка /data"
+	fi
+}
+
+main "$@"

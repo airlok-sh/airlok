@@ -69,6 +69,7 @@ DASHBOARD_CONF = "/etc/airlok/dashboard.env"
 SIGNERS_CONF = "/etc/airlok/allowed_signers"
 AUDIT_LOG = "/var/log/airlok-commands.log"
 BACKUP = "/usr/local/sbin/airlok-backup"
+BEFORE_DEPLOY = "before-deploy/"
 OS_UNIT = "airlok-os-upgrade"
 OS_LOG = "/var/lib/airlok/os-upgrade.log"
 LOCK_DIR = "/run"
@@ -278,13 +279,20 @@ def app_state(app):
 
 
 def backups(app):
-    """Готовые копии приложения: время, имя и размер, новые сначала."""
-    try:
-        with os.scandir(strict.shared_file(app, "backups")) as files:
-            found = [(f.stat(follow_symlinks=False), f.name) for f in files if f.name.endswith((".sql.gz", ".data.tar.gz"))]
-    except OSError:
-        return []
+    """Готовые копии приложения: время, имя и размер, новые сначала. Копии перед публикацией лежат отдельно."""
+    found = []
+    for folder in ("", BEFORE_DEPLOY):
+        try:
+            with os.scandir(os.path.join(strict.shared_file(app, "backups"), folder)) as files:
+                found += [(f.stat(follow_symlinks=False), folder + f.name) for f in files if f.name.endswith((".sql.gz", ".data.tar.gz"))]
+        except OSError:
+            continue
     return sorted(((st.st_mtime, name, st.st_size) for st, name in found if stat.S_ISREG(st.st_mode)), reverse=True)
+
+
+def file_size(size):
+    """Копия маленькой базы — считаные килобайты: «0.0 МБ» выглядело бы как пустая."""
+    return f"{size / 1024 / 1024:.1f} МБ" if size >= 1024 * 1024 else f"{max(size / 1024, 1):.0f} КБ"
 
 
 def last_backup(app):
@@ -530,7 +538,7 @@ def deploy_lock(app):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     except BlockingIOError:
-        raise CtlError(f"сейчас идёт публикация {app}, повторите после неё") from None
+        raise CtlError(f"{app} сейчас публикуется, копируется или восстанавливается: повторите после этого") from None
     finally:
         os.close(fd)
 
@@ -779,9 +787,10 @@ def cmd_backup(args, as_json):
         if files:
             print(f"{app}:")
         for when, name, size in files:
-            say(f"  {moment(when)}  {'база' if name.endswith('.sql.gz') else '/data'}, {size / 1024 / 1024:.1f} МБ")
+            say(f"  {moment(when)}  {'база' if name.endswith('.sql.gz') else '/data'}, {file_size(size)}"
+                f"{', перед публикацией' if name.startswith(BEFORE_DEPLOY) else ''}")
     if any(found.values()):
-        say("Файлы лежат в /srv/apps/ИМЯ/shared/backups на этом же сервере: пропадёт сервер — пропадут и копии.")
+        say("Файлы лежат в /srv/apps/ИМЯ/shared/backups на этом же сервере, снятые перед публикацией — там же в before-deploy: пропадёт сервер — пропадут и копии.")
     return 0
 
 
@@ -799,7 +808,7 @@ def make_backup(app):
     say("Готово:")
     for name in fresh:
         print(f"  {clean(strict.shared_file(app, 'backups'))}/{clean(name)}")
-    say("Хранятся 7 последних копий, более старые удаляются.")
+    say("Хранятся 7 ночных копий, 7 сделанных руками и 3 перед публикацией, более старые удаляются.")
     return 0
 
 

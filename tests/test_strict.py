@@ -428,7 +428,7 @@ class ClaimSourceTest(unittest.TestCase):
 
     def test_order_in_the_recipe(self):
         main = self.body[self.body.index("\nmain() {"):]
-        order = [main.index(f"\n\t{step}") for step in ("flock -n 8", "claim_source", "layout", "secrets", "build\n", "deploy\n", "save_source")]
+        order = [main.index(f"\n\t{step}") for step in ('app_lock "$APP_NAME" deploy', "claim_source", "layout", "secrets", "build\n", "deploy\n", "save_source")]
         self.assertEqual(order, sorted(order))
 
 
@@ -622,7 +622,7 @@ class DomainTest(unittest.TestCase):
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             main = f.read()
         main = main[main.index("\nmain() {"):]
-        steps = ("flock -n 8", "claim_source\n", 'hold_domains "$APP_NAME"\n', "ensure_domain_free\n", "claim_domain\n", "build\n", "nginx_lock\n",
+        steps = ('app_lock "$APP_NAME" deploy', "claim_source\n", 'hold_domains "$APP_NAME"\n', "ensure_domain_free\n", "claim_domain\n", "build\n", "nginx_lock\n",
                  "ensure_domain_free\n", "claim_domain\n", "nginx_site\n", "domain_record give-domain", "nginx_unlock\n")
         at = 0
         for step in steps:

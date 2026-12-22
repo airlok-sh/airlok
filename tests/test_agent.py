@@ -416,9 +416,9 @@ class RemoveTest(unittest.TestCase):
                 f.write("#!/bin/sh\n" + body + "\n")
             os.chmod(path, 0o755)
         self.app = os.path.join(self.tmp.name, "shop")
-        for d in ("releases/abc", "shared/backups", "shared/uploads"):
+        for d in ("releases/abc", "shared/backups/before-deploy", "shared/uploads"):
             os.makedirs(os.path.join(self.app, d))
-        for name in ("compose.yml", "shared/db.env", "shared/cron.json", "shared/backups/1.sql.gz", "shared/uploads/a.png"):
+        for name in ("compose.yml", "shared/db.env", "shared/cron.json", "shared/backups/1.sql.gz", "shared/backups/before-deploy/1.sql.gz", "shared/uploads/a.png"):
             open(os.path.join(self.app, name), "w").close()
         os.symlink(os.path.join(self.app, "releases/abc"), os.path.join(self.app, "current"))
         with open(os.path.join(self.app, "shared/db.env"), "w") as f:
@@ -435,7 +435,7 @@ class RemoveTest(unittest.TestCase):
             f.writelines("\t".join(row) + "\n" for row in rows)
 
     def remove(self, with_data):
-        script = 'source "$1"; eval "$2"; APP_DIR=$3 NAME=shop WITH_DATA=$4; stop_containers; remove_files'
+        script = 'source "$1"; eval "$2"; APPS_ROOT=$(dirname "$3") APP_DIR=$3 NAME=shop WITH_DATA=$4; stop_containers; remove_files'
         env = {**os.environ, "PATH": self.bin + ":" + os.environ["PATH"], "CALLS": self.calls, "PS": self.ps}
         out = subprocess.run(["bash", "-c", script, "bash", LIB, self.funcs, self.app, with_data], env=env, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -452,7 +452,7 @@ class RemoveTest(unittest.TestCase):
         self.assertFalse([c for c in calls if c.startswith("userdel")], "uid владельца загрузок остаётся занятым")
         for gone in ("compose.yml", "current", "releases"):
             self.assertFalse(os.path.lexists(os.path.join(self.app, gone)), gone)
-        for kept in ("shared/db.env", "shared/backups/1.sql.gz", "shared/uploads/a.png"):
+        for kept in ("shared/db.env", "shared/backups/1.sql.gz", "shared/backups/before-deploy/1.sql.gz", "shared/uploads/a.png"):
             self.assertTrue(os.path.exists(os.path.join(self.app, kept)), kept)
 
     def test_with_data(self):
@@ -1431,7 +1431,7 @@ class StoreLinkTest(unittest.TestCase):
 
     def run_func(self, call, link):
         env = {**os.environ, "PATH": self.bin + ":" + os.environ["PATH"], "ARGV": self.argv, "STDIN": self.stdin}
-        return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; ' + call, "bash", LIB, self.funcs, self.file, link],
+        return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; WORK=$(dirname "$3"); ' + call, "bash", LIB, self.funcs, self.file, link],
                               env=env, capture_output=True, text=True)
 
     def read(self, path):

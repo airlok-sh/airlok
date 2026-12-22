@@ -376,6 +376,69 @@ write_if_changed() {
 	return 0
 }
 
+# private_lock ФАЙЛ — файл замка, который открывает только root: для flock хватает и чтения, и любой
+# пользователь сервера мог бы держать замок сколько угодно.
+private_lock() {
+	[[ -e $1 ]] || (umask 077 && : >>"$1")
+	chmod 600 "$1" 2>/dev/null || true
+}
+
+# Замок приложения: публикация, перезапуск, удаление, перенос данных и копии одного приложения идут по одному.
+# Порядок на сервере один: очередь публикаций, замок приложения, замок nginx.
+app_lock_file() { echo "/run/airlok-deploy-$1.lock"; }
+
+# app_lock ИМЯ КТО СЕКУНД [СЕКУНД_КОПИЮ] — взять замок на дескриптор 8 и доделать то, что оборвалось под ним
+# раньше. Второй срок — если замок держит копия или задача, которая запускается: они не повод отказывать в публикации.
+# Не дождались — 1, а кто занял, скажет app_lock_reason.
+app_lock() {
+	local name=$1 who=$2 wait=$3 wait_copy=${4:-$3} lock started=$SECONDS limit told=0
+	lock=$(app_lock_file "$name")
+	# Замок держит рецепт, который нас запустил: дескриптор у нас от него, и ждать его значило бы ждать себя.
+	if ! { [[ /proc/self/fd/8 -ef $lock ]] && flock -n 8; }; then
+		while :; do
+			private_lock "$lock"
+			exec 8>>"$lock"
+			while ! flock -w 2 8; do
+				limit=$wait
+				[[ $(app_lock_owner "$name") =~ ^(copy|cron)$ ]] && limit=$wait_copy
+				((SECONDS - started < limit)) || return 1
+				((told)) || note "ждём: $(app_lock_reason "$name")"
+				told=1
+			done
+			# app-remove.sh удаляет файл замка: дождавшись удалённого, мы держали бы замок, которого не видно другим.
+			[[ /proc/self/fd/8 -ef $lock ]] && break
+		done
+		(umask 077 && printf '%s\n' "$who" >"${lock%.lock}.owner")
+	fi
+	[[ $who != recover && -e $UNFINISHED_DIR/$name ]] || return 0
+	"$RECIPES_DIR/app-data.sh" recover "$name" && return 0
+	# phase=start — данные уже целы, не запустилось само приложение: публикация и перезапуск это и исправляют.
+	# Мешает ли незаконченное удалению, решает app-remove.sh.
+	[[ $who == remove || $(conf_value "$UNFINISHED_DIR/$name" phase) == start ]] || die "не удалось закончить прерванную работу с данными ${name} — причина выше, данные на месте"
+}
+
+app_lock_owner() { cat "/run/airlok-deploy-$1.owner" 2>/dev/null || true; }
+
+app_lock_reason() {
+	case $(app_lock_owner "$1") in
+	copy) echo "у $1 снимается копия данных" ;;
+	data) echo "у $1 идёт перенос или восстановление данных" ;;
+	recover) echo "$1 возвращается в работу после обрыва" ;;
+	cron) echo "у $1 запускается задача по расписанию" ;;
+	restart) echo "$1 перезапускается" ;;
+	remove) echo "$1 убирают с сервера" ;;
+	*) echo "у $1 идёт публикация" ;;
+	esac
+}
+
+# app_busy ИМЯ — замок приложения занят. Задачи по расписанию берут его общим (cron.py) и сайту не мешают.
+app_busy() (
+	lock=$(app_lock_file "$1")
+	private_lock "$lock"
+	exec 7>>"$lock"
+	! flock -s -n 7
+)
+
 # Общий замок сервера на правку сайтов nginx и вызовы certbot: публикация одного приложения и удаление
 # другого идут разом, а nginx -t проверяет все сайты сразу и увидел бы чужой недопроверенный конфиг.
 # Замок берут последним, когда замок приложения и очередь публикаций уже взяты, и держат только на
@@ -388,6 +451,7 @@ NGINX_LOCK_WAIT=300
 # nginx_lock — взять замок; не дождались — ошибка, а не правка без него. Дескриптор 6 рецепты больше ни
 # для чего не берут; повторно в том же процессе замок не брать: второй open того же файла ждал бы себя.
 nginx_lock() {
+	private_lock "$NGINX_LOCK"
 	exec 6>"$NGINX_LOCK"
 	flock -w "$NGINX_LOCK_WAIT" 6 || die "nginx дольше $((NGINX_LOCK_WAIT / 60)) минут занят публикацией или удалением другого приложения: запустите ещё раз"
 }
@@ -607,4 +671,135 @@ hub_failed() {
 hub_hint() {
 	hub_failed "$1" || return 0
 	printf '. Причина — Docker Hub: с этого сервера он недоступен или упёрся в лимит запросов, проект тут ни при чём. %s' "$HUB_MIRROR_ADVICE"
+}
+
+# Что рецепт не закончил с приложением: файл с шагом (phase=) и тем, что нужно, чтобы вернуть всё как было. Лежит
+# на диске: после kill -9 и перезагрузки по нему работает служба airlok-recover@ИМЯ (app-data.sh recover).
+UNFINISHED_DIR=/var/lib/airlok/unfinished
+
+# unfinished_save СТРОКА… — записать шаг приложения $NAME, сразу на диск: иначе отключение питания оставило бы
+# поменянные папки без записи о них.
+unfinished_save() {
+	local tmp=$UNFINISHED_DIR/.$NAME.tmp
+	install -d -m 700 "$UNFINISHED_DIR"
+	printf '%s\n' "$@" >"$tmp" && sync "$tmp" && mv -f "$tmp" "$UNFINISHED_DIR/$NAME" && sync "$UNFINISHED_DIR"
+}
+
+unfinished() { conf_value "$UNFINISHED_DIR/$NAME" "$1"; }
+unfinished_done() { rm -f "${UNFINISHED_DIR:?}/$NAME" "$UNFINISHED_DIR/$NAME.xid" "$UNFINISHED_DIR/.$NAME.tmp"; }
+
+# recover_unit — служба, которая ждёт замок приложения и доделывает прерванное: замок упавшего процесса отпускает
+# ядро, поэтому следить за процессом и угадывать сроки не нужно. Экземпляр _all — то же при загрузке сервера.
+recover_unit() {
+	[[ -d /run/systemd/system ]] || return 0
+	if write_if_changed /etc/systemd/system/airlok-recover@.service 0644 <<EOF; then
+[Unit]
+Description=Вернуть приложение в работу после прерванной копии или восстановления (%i)
+After=docker.service
+# Docker или база могут лежать дольше любого предела попыток, а приложение ждёт только эту службу.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=${RECIPES_DIR}/app-data.sh recover %i
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		systemctl daemon-reload
+	fi
+	systemctl is-enabled --quiet airlok-recover@_all.service 2>/dev/null ||
+		systemctl enable --quiet airlok-recover@_all.service
+}
+
+# recover_later — поставить эту службу на ожидание. Звать, записав шаг, но до того, как трогать приложение.
+recover_later() {
+	[[ -d /run/systemd/system ]] || return 0
+	recover_unit
+	systemctl reset-failed "airlok-recover@${NAME}.service" 2>/dev/null || true
+	systemctl start --no-block "airlok-recover@${NAME}.service"
+}
+
+# running_app — работающие контейнеры приложения: само и разовые, в которых идут задачи. Нужны NAME и APP_DIR.
+running_app() {
+	docker ps -q --no-trunc --filter status=running --filter "label=com.docker.compose.project=$NAME" \
+		--filter "label=com.docker.compose.project.working_dir=$APP_DIR" --filter label=com.docker.compose.service=app
+}
+
+# pause_app — приложение замирает на время архива /data: иначе файл SQLite попал бы в копию посреди записи.
+pause_app() {
+	local ids
+	mapfile -t ids < <(running_app)
+	((${#ids[@]})) || return 0
+	unfinished_save phase=paused "containers=${ids[*]}"
+	recover_later
+	docker pause "${ids[@]}" >/dev/null 2>&1 || true
+}
+
+# unpause_app — снять с паузы то, что поставил pause_app; контейнер, который приостановил человек, не трогаем.
+unpause_app() {
+	local ids try state
+	[[ $(unfinished phase) == paused ]] || return 0
+	read -ra ids <<<"$(unfinished containers)"
+	for try in 1 2 3; do
+		docker unpause "${ids[@]}" >/dev/null 2>&1 || true
+		state=$(docker inspect -f '{{.State.Paused}}' "${ids[@]}" 2>/dev/null) || true
+		if [[ $state != *true* ]] && docker info >/dev/null 2>&1; then
+			unfinished_done
+			return 0
+		fi
+		sleep "$try"
+	done
+	return 1
+}
+
+# Столько остаётся на диске свободным после любой копии: два сегмента журнала Postgres. Не поместится следующий —
+# база упадёт, и не только у этого приложения.
+COPY_RESERVE_BYTES=$((32 * 1024 * 1024))
+
+# disk_room ПАПКА — сколько байт на её диске можно занять. Свободно совсем мало — половину: из-за запаса не должна
+# вставать публикация, копия которой занимает килобайты.
+disk_room() {
+	local free
+	free=$(df -B1 --output=avail "$1" | tail -1)
+	echo $((free > 2 * COPY_RESERVE_BYTES ? free - COPY_RESERVE_BYTES : free / 2))
+}
+
+mb() { echo "$((($1 + 1048575) / 1048576)) МБ"; }
+
+# write_gz ФАЙЛ ПРЕДЕЛ КОМАНДА… — сжать вывод команды в ФАЙЛ. Больше ПРЕДЕЛА байт он не станет: ulimit остановит
+# gzip раньше, чем кончится диск. Упёрлись в предел — 2 и пустой ФАЙЛ, другая неудача — 1.
+write_gz() {
+	local out=$1 limit=$(($2 / 1024))
+	shift 2
+	(ulimit -f "$limit" && "$@" | gzip >"$out") && return 0
+	(($(stat -c %s "$out" 2>/dev/null || echo 0) >= limit * 1024)) || return 1
+	: >"$out"
+	return 2
+}
+
+# pack_dir КАТАЛОГ [links] — tar папки в stdout. Без links — только файлы и каталоги: ссылку, которую оставило
+# приложение, при распаковке на новом месте можно было бы направить за пределы папки. -S: дыры в файлах не
+# превращаются в нули. Формат posix и --hard-dereference — ради хостинга: дырявые файлы старого формата GNU и
+# жёсткие ссылки его распаковка молча пропускает.
+pack_dir() {
+	local types=(-type f -o -type d)
+	[[ ${2:-} == links ]] && types+=(-o -type l)
+	(cd "$1" && find . \( "${types[@]}" \) -print0 | tar --null --no-recursion -S --hard-dereference --format=posix \
+		--pax-option=delete=atime,delete=ctime -cf - -T -)
+}
+
+# app_rm ПУТЬ — удалить рекурсивно папку приложения $NAME или то, что в ней. Сверяем с настоящим путём: ни пустое
+# имя, ни «..», ни ссылка по дороге не выведут удаление наружу. Чужие диски не задеваются.
+app_rm() {
+	local path=$1 last=${1##*/} parent root
+	[[ ${NAME:-} =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "некорректное имя приложения: ${NAME:-}"
+	[[ -e $path || -L $path ]] || return 0
+	root=$(realpath -e -- "$APPS_ROOT")/$NAME
+	parent=$(realpath -e -- "$(dirname -- "$path")")
+	[[ -n $last && $last != . && $last != .. && ($parent/$last == "$root" || $parent/$last == "$root"/*) ]] ||
+		die "удаление вне папки приложения ${NAME}: ${path}"
+	rm -rf --one-file-system -- "$path"
 }

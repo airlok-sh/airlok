@@ -278,6 +278,43 @@ log() {
 	git --git-dir="$GIT_DIR_PATH" log -15 --format='%h  %ad  %s' --date=format:'%Y-%m-%d %H:%M' "$SHA"
 }
 
+# queue_script — разбор очереди публикаций. Её обновляет и server-base.sh: без этого на серверах, где webhook
+# настроен давно, остался бы прежний скрипт.
+queue_script() {
+	# Очередь разбирает root: деплою нужны его права, но от webhook сюда приходит
+	# только «репозиторий + хеш», и оба значения проверяются ещё раз.
+	write_if_changed /usr/local/sbin/airlok-deploy-queue 0755 <<EOF || true
+#!/usr/bin/env bash
+set -uo pipefail
+shopt -s nullglob
+# Замок, который может открыть любой пользователь сервера, он может и держать.
+(umask 077 && : >>/run/airlok-deploy-queue.lock)
+chmod 600 /run/airlok-deploy-queue.lock
+exec 9>/run/airlok-deploy-queue.lock
+flock 9
+while :; do
+	jobs=(${QUEUE_DIR}/*.job)
+	((\${#jobs[@]})) || break
+	for job in "\${jobs[@]}"; do
+		read -r repo sha <"\$job" || true
+		# Удаляем до выкатки: push во время деплоя создаст новую задачу, и цикл её подхватит.
+		rm -f "\$job"
+		if [[ ! \$repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\$ || ! \$sha =~ ^[0-9a-f]{40}\$ ]]; then
+			echo "пропущена некорректная задача \$job"
+			continue
+		fi
+		echo "публикация \$repo \${sha:0:12}"
+		if ${RECIPES_DIR}/github-deploy.sh deploy "\$repo" "\$sha" </dev/null; then
+			echo "публикация \$repo \${sha:0:12} завершена"
+		else
+			echo "публикация \$repo \${sha:0:12} не удалась"
+		fi
+	done
+done
+EOF
+	private_lock /run/airlok-deploy-queue.lock
+}
+
 install_webhook_services() {
 	id "$HOOK_USER" >/dev/null 2>&1 ||
 		useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$HOOK_USER"
@@ -309,34 +346,7 @@ MemoryMax=64M
 WantedBy=multi-user.target
 EOF
 
-	# Очередь разбирает root: деплою нужны его права, но от webhook сюда приходит
-	# только «репозиторий + хеш», и оба значения проверяются ещё раз.
-	write_if_changed /usr/local/sbin/airlok-deploy-queue 0755 <<EOF || true
-#!/usr/bin/env bash
-set -uo pipefail
-shopt -s nullglob
-exec 9>/run/airlok-deploy-queue.lock
-flock 9
-while :; do
-	jobs=(${QUEUE_DIR}/*.job)
-	((\${#jobs[@]})) || break
-	for job in "\${jobs[@]}"; do
-		read -r repo sha <"\$job" || true
-		# Удаляем до выкатки: push во время деплоя создаст новую задачу, и цикл её подхватит.
-		rm -f "\$job"
-		if [[ ! \$repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\$ || ! \$sha =~ ^[0-9a-f]{40}\$ ]]; then
-			echo "пропущена некорректная задача \$job"
-			continue
-		fi
-		echo "публикация \$repo \${sha:0:12}"
-		if ${RECIPES_DIR}/github-deploy.sh deploy "\$repo" "\$sha" </dev/null; then
-			echo "публикация \$repo \${sha:0:12} завершена"
-		else
-			echo "публикация \$repo \${sha:0:12} не удалась"
-		fi
-	done
-done
-EOF
+	queue_script
 
 	write_if_changed /etc/systemd/system/airlok-deploy-queue.service 0644 <<'EOF' && changed=yes
 [Unit]
@@ -414,5 +424,9 @@ setup) setup "${2:-}" ;;
 deploy) deploy "${2:-}" "${3:-}" ;;
 log) log "${2:-}" "${3:-}" ;;
 webhook) webhook "${2:-}" "${3:-}" ;;
+queue-script)
+	need_root
+	queue_script
+	;;
 *) die "использование: $0 setup|deploy|log|webhook владелец/репозиторий [ветка|коммит]" ;;
 esac

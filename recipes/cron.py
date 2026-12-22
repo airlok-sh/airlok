@@ -34,6 +34,7 @@ MAX_JOBS = 10
 RELEASE_TIMEOUT = 600
 # Строк одного запуска в логах дашборда: причина ошибки обычно в последних.
 MAX_LINES = 1000
+START_WAIT = 60  # сек: дольше контейнер задачи не ждём
 TZ = "Europe/Moscow"
 # В России нет перехода на летнее время, поэтому хватает постоянного сдвига, как на хостинге.
 MSK = datetime.timezone(datetime.timedelta(hours=3))
@@ -305,18 +306,39 @@ def deployed(app):
 
 
 def wait_deploy(app, limit):
-    """Дождаться конца идущей публикации: на её время compose.yml уже указывает на новую версию,
-    которая ещё может не подняться и откатиться."""
+    """Дождаться конца идущей публикации или копии и вернуть замок приложения, None — не дождались. Во время публикации
+    compose.yml уже указывает на новую версию, которая ещё может не подняться и откатиться. Замок общий: задачи одного
+    приложения друг друга не ждут."""
     deadline = time.monotonic() + limit
-    with open(f"/run/airlok-deploy-{app}.lock", "w") as lock:
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    return False
-                time.sleep(2)
+    # 0600: замок, который может открыть любой пользователь, он может и держать.
+    lock = open(os.open(f"/run/airlok-deploy-{app}.lock", os.O_RDWR | os.O_CREAT, 0o600), "w")
+    os.fchmod(lock.fileno(), 0o600)
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                lock.close()
+                return None
+            time.sleep(2)
+    # По этой записи публикация и копия узнают, что ждать недолго (app_lock в lib.sh).
+    with open(os.open(f"/run/airlok-deploy-{app}.owner", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as owner:
+        owner.write("cron\n")
+    return lock
+
+
+def unlock_when_started(lock, container):
+    """Отпустить замок, когда контейнер задачи уже работает: раньше копия не увидела бы его и сняла бы /data посреди
+    записи, а восстановление подменило бы папку у него из-под рук."""
+    deadline = time.monotonic() + START_WAIT
+    while not lock.closed and time.monotonic() < deadline:
+        r = subprocess.run(["docker", "ps", "-q", "--filter", f"name=^{container}$", "--filter", "status=running"],
+                           stdin=subprocess.DEVNULL, capture_output=True)
+        if r.stdout.strip():
+            break
+        time.sleep(0.3)
+    lock.close()
 
 
 def run(instance, now=None):
@@ -337,15 +359,21 @@ def run(instance, now=None):
     if not deployed(app):
         report(app, "", started, first, [], 0, f"{label} не запущена: приложение ещё не опубликовано")
         return 1
-    if not wait_deploy(app, limit):
-        report(app, "", started, first, [], 0, f"{label} не запущена: публикация идёт дольше {job['timeout_min']} мин")
+    lock = wait_deploy(app, limit)
+    if not lock:
+        report(app, "", started, first, [], 0, f"{label} не запущена: публикация или копия данных идёт дольше {job['timeout_min']} мин")
         return 1
     # Выкатка, которой задача дождалась, могла убрать её из airlok.yml или поменять команду.
     jobs = load_jobs(app)
     if int(index) >= len(jobs) or jobs[int(index)]["name"] != job["name"]:
         return 0
     job = jobs[int(index)]
-    code, lines, skipped = oneoff(app, f"airlok-cron-{instance}", job["command"], limit)
+    container = f"airlok-cron-{instance}"
+    threading.Thread(target=unlock_when_started, args=(lock, container), daemon=True).start()
+    try:
+        code, lines, skipped = oneoff(app, container, job["command"], limit)
+    finally:
+        lock.close()
     took = duration(time.monotonic() - at)
     if code is None:
         summary = f"{label} прервана: дольше {job['timeout_min']} мин"

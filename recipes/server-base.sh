@@ -673,6 +673,13 @@ main() {
 	firewall
 	bruteforce
 	web
+	# Приложения с данными уже есть: их копии должны делать скрипты этой версии, не дожидаясь публикации.
+	if [[ -e /usr/local/sbin/airlok-backup ]]; then
+		"$RECIPES_DIR/app-backup.sh" --install || note "команда копий не обновилась: копии делает прежняя"
+	fi
+	if [[ -e /usr/local/sbin/airlok-deploy-queue ]]; then
+		"$RECIPES_DIR/github-deploy.sh" queue-script || note "разбор очереди публикаций не обновился: работает прежний"
+	fi
 	if [[ ${1:-} == skip-ssh ]]; then
 		# Закрытие пароля требует проверки входа в новом окне, поэтому в автоматической
 		# установке это отдельный осознанный шаг, а не часть одной команды.

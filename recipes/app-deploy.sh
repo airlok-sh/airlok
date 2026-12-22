@@ -1026,56 +1026,9 @@ compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_D
 backup_setup() {
 	((DB_ENABLED || DATA_ENABLED)) || return 0
 	step "Бэкапы"
-	write_if_changed /usr/local/sbin/airlok-backup 0755 <<'EOF' || true
-#!/usr/bin/env bash
-# Копия данных приложения: airlok-backup ИМЯ — дамп базы и архив постоянной папки /data.
-# Хранит по 7 последних копий каждого.
-set -euo pipefail
-dir=/srv/apps/$1
-stamp=$(date +%Y%m%d-%H%M%S)
-compose=(docker compose -f "$dir/compose.yml" --project-directory "$dir")
-umask 077
-if grep -q '^  db:' "$dir/compose.yml"; then
-	out=$dir/shared/backups/$stamp.sql.gz
-	"${compose[@]}" exec -T db pg_dump -U app app </dev/null | gzip >"$out.tmp"
-	mv "$out.tmp" "$out"
-	ls -1t "$dir"/shared/backups/*.sql.gz | tail -n +8 | xargs -r rm -f
-fi
-if grep -q '/shared/data:/data' "$dir/compose.yml"; then
-	out=$dir/shared/backups/$stamp.data.tar.gz
-	# На время архива приложение замирает: иначе файл SQLite попал бы в копию посреди записи.
-	"${compose[@]}" pause app </dev/null >/dev/null 2>&1 || true
-	trap '"${compose[@]}" unpause app </dev/null >/dev/null 2>&1 || true' EXIT
-	tar -czf "$out.tmp" -C "$dir/shared/data" .
-	mv "$out.tmp" "$out"
-	ls -1t "$dir"/shared/backups/*.data.tar.gz | tail -n +8 | xargs -r rm -f
-fi
-EOF
-	local changed=no
-	write_if_changed /etc/systemd/system/airlok-backup@.service 0644 <<'EOF' && changed=yes
-[Unit]
-Description=Копия данных %i
-After=docker.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/airlok-backup %i
-EOF
-	write_if_changed /etc/systemd/system/airlok-backup@.timer 0644 <<'EOF' && changed=yes
-[Unit]
-Description=Ежедневная копия данных %i
-
-[Timer]
-OnCalendar=*-*-* 03:30
-RandomizedDelaySec=30m
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-	[[ $changed == yes ]] && systemctl daemon-reload
+	"$RECIPES_DIR/app-backup.sh" --install
 	systemctl enable --now "airlok-backup@${APP_NAME}.timer" >/dev/null 2>&1
-	ok "ежедневная копия в ${APP_DIR}/shared/backups, хранится 7 копий"
+	ok "ежедневная копия в ${APP_DIR}/shared/backups, хранится 7 копий; копии перед публикацией — отдельно"
 	note "копии лежат на этом же сервере: если пропадёт сервер, пропадут и они"
 }
 
@@ -1180,7 +1133,12 @@ deploy() {
 	[[ -L $APP_DIR/current ]] && prev=$(readlink -f "$APP_DIR/current")
 
 	if ((DB_ENABLED || DATA_ENABLED)) && [[ -n $prev ]]; then
-		/usr/local/sbin/airlok-backup "$APP_NAME" || die "копия данных перед публикацией не удалась, деплой остановлен"
+		local copy
+		if ! copy=$("$RECIPES_DIR/app-backup.sh" "$APP_NAME" --before-deploy 2>&1); then
+			printf '%s\n' "$copy"
+			die "копия данных перед публикацией не удалась, деплой остановлен: $(sed -n 's/^.*Ошибка:[^ ]* //p' <<<"$copy" | tail -1)"
+		fi
+		printf '%s\n' "$copy"
 		ok "копия данных перед публикацией"
 	fi
 
@@ -1620,8 +1578,7 @@ main() {
 
 	# Блокировка: две выкатки одного приложения не идут одновременно, а проверка
 	# доступности не принимает перезапуск во время выкатки за простой.
-	exec 8>"/run/airlok-deploy-${APP_NAME}.lock"
-	flock -n 8 || die "публикация ${APP_NAME} уже идёт"
+	app_lock "$APP_NAME" deploy 3 1800 || die "$(app_lock_reason "$APP_NAME"): опубликуйте после этого"
 	STARTED=$SECONDS
 	RELEASE=""
 	INTERRUPTED=0

@@ -22,13 +22,15 @@ stop_jobs() {
 	# Таймер выключен, но задача, запущенная им раньше, ещё может идти.
 	systemctl stop "airlok-cron@${NAME}_*.service" >/dev/null 2>&1 || true
 	systemctl disable --now "airlok-backup@${NAME}.timer" >/dev/null 2>&1 || true
+	# Замок у нас, поэтому ночная копия, если и запущена, только ждёт его.
+	systemctl stop "airlok-backup@${NAME}.service" >/dev/null 2>&1 || true
 	ok "задачи по расписанию и бэкапы выключены"
 }
 
 # last_backup — свежий дамп перед остановкой: забрать данные из файла проще, чем из тома.
 last_backup() {
 	[[ -f $APP_DIR/compose.yml && -n $(compose ps -q --status running db 2>/dev/null) ]] || return 0
-	if /usr/local/sbin/airlok-backup "$NAME"; then
+	if "$RECIPES_DIR/app-backup.sh" "$NAME"; then
 		ok "свежий дамп базы в ${APP_DIR}/shared/backups"
 	else
 		note "дамп базы не снялся, том ${NAME}_pgdata остаётся как есть"
@@ -114,11 +116,11 @@ remove_git_cache() {
 }
 
 remove_files() {
+	local unit dir
 	if ! ((WITH_DATA)); then
-		rm -rf --one-file-system "$APP_DIR/compose.yml" "$APP_DIR/current" "$APP_DIR/releases"
+		for dir in compose.yml current releases; do app_rm "$APP_DIR/$dir"; done
 		return
 	fi
-	local unit dir
 	for dir in "$APP_DIR/shared/uploads" "$APP_DIR/shared/data"; do
 		unit=$(systemd-escape --path --suffix=mount "$dir")
 		if [[ -e /etc/systemd/system/$unit ]]; then
@@ -128,7 +130,9 @@ remove_files() {
 		fi
 		findmnt -n "$dir" >/dev/null && die "папка ${dir} не отмонтировалась"
 	done
-	rm -rf --one-file-system "$APP_DIR"
+	app_rm "$APP_DIR"
+	rm -rf --one-file-system "/var/lib/airlok/move/${NAME:?}"
+	unfinished_done
 	# Пользователя оставляем, пока целы загрузки: его uid система отдала бы следующему
 	# приложению вместе с чужими файлами.
 	if id "app-${NAME}" >/dev/null 2>&1; then
@@ -149,8 +153,11 @@ main() {
 	esac
 	APP_DIR=$APPS_ROOT/$NAME
 
-	exec 8>"/run/airlok-deploy-${NAME}.lock"
-	flock -w 60 8 || die "у ${NAME} идёт публикация: уберите приложение после неё"
+	app_lock "$NAME" remove 60 300 || die "$(app_lock_reason "$NAME"): уберите приложение после этого"
+	# Без compose.yml уже не узнать, загрузилась ли база: остались бы база из копии и прежняя папка.
+	if ! ((WITH_DATA)) && [[ $(unfinished phase) == replac* ]]; then
+		die "восстановление данных ${NAME} оборвалось, и закончить его пока не выходит — причина выше. Исправьте её и повторите или уберите приложение вместе с данными"
+	fi
 
 	local kept=""
 	step "Убираем ${NAME} с сервера"
@@ -170,7 +177,7 @@ main() {
 		"/var/lib/airlok/images/app-${NAME}.pull" "/var/lib/airlok/images/app-${NAME}.pull.failed"
 
 	# Замок держим мы сами, а следующей публикации под этим именем файл создастся заново.
-	rm -f "/run/airlok-deploy-${NAME}.lock"
+	rm -f "/run/airlok-deploy-${NAME}.lock" "/run/airlok-deploy-${NAME}.owner"
 
 	if ((WITH_DATA)); then
 		python3 "$RECIPES_DIR/strict.py" drop-domains "$NAME" || note "домены приложения остались записаны за ним"

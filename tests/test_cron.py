@@ -145,6 +145,18 @@ class SyncTest(unittest.TestCase):
         with self.assertRaisesRegex(cron.CronError, "systemctl fail: Failed to enable unit"):
             cron.systemctl("fail")
 
+    def test_lock_is_held_until_container_runs(self):
+        lock, seen = open(os.devnull), []
+
+        def docker(args, **_):
+            self.assertIn("name=^airlok-cron-shop_0$", args)
+            seen.append(lock.closed)
+            return subprocess.CompletedProcess(args, 0, stdout=b"c0ffee\n" if len(seen) == 3 else b"")
+
+        with mock.patch.object(cron.subprocess, "run", docker), mock.patch.object(cron.time, "sleep"):
+            cron.unlock_when_started(lock, "airlok-cron-shop_0")
+        self.assertEqual((seen, lock.closed), ([False] * 3, True))
+
 
 class RunTest(unittest.TestCase):
     def setUp(self):
@@ -157,7 +169,8 @@ class RunTest(unittest.TestCase):
         for patch in (mock.patch.object(cron, "DASHBOARD_CONF", conf),
                       mock.patch.object(cron, "spool", lambda app, entries: self.spooled.append((app, entries))),
                       mock.patch.object(cron, "deployed", lambda app: True),
-                      mock.patch.object(cron, "wait_deploy", lambda app, limit: True),
+                      mock.patch.object(cron, "wait_deploy", lambda app, limit: open(os.devnull)),
+                      mock.patch.object(cron, "unlock_when_started", lambda lock, container: None),
                       mock.patch("builtins.print")):
             patch.start()
             self.addCleanup(patch.stop)
@@ -226,7 +239,7 @@ class RunTest(unittest.TestCase):
     def test_jobs_are_reread_after_deploy(self):
         def deploy(app, limit):
             self.server.jobs("shop", [{"name": "дайджест", "schedule": "0 9 * * *", "command": "python digest2.py"}])
-            return True
+            return open(os.devnull)
 
         with mock.patch.object(cron, "wait_deploy", deploy):
             _, calls = self.run_with((0, [], 0))
@@ -234,7 +247,7 @@ class RunTest(unittest.TestCase):
 
         def removed(app, limit):
             self.server.jobs("shop", [{"name": "другая", "schedule": "0 9 * * *", "command": "x"}])
-            return True
+            return open(os.devnull)
 
         with mock.patch.object(cron, "wait_deploy", removed):
             code, calls = self.run_with((0, [], 0))

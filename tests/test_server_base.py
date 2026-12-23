@@ -191,6 +191,61 @@ class InstallGitTest(AptCase):
         self.assertEqual(len(self.called()), 1)
 
 
+class PreflightTest(AptCase):
+    """Проверки до установки: подходит ли сервер."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.dirname(self.bin)
+        self.os_release("24.04")
+        self.put("meminfo", "MemTotal: %d kB\n" % (2000 * 1024))
+        self.fake("df", "printf 'Filesystem 1M Used Available\\n/dev/sda 1 1 20000 1 /\\n'")
+        self.fake("ss", "exit 0")
+        self.fake("dpkg-query", '[[ $3 == "${KEEPS:-}" ]] && printf "ii "')
+
+    def put(self, name, text):
+        with open(os.path.join(self.root, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def os_release(self, version):
+        self.put("os-release", 'ID=ubuntu\nVERSION_ID="%s"\n' % version)
+
+    def run_funcs(self, names, command, **env):
+        funcs = func(*names).replace("/etc/os-release", self.root + "/os-release").replace("/proc/meminfo", self.root + "/meminfo") \
+            .replace("/etc/airlok", self.root).replace("/etc/nginx", self.root)
+        script = 'source "$1"; eval "$2"; DASHBOARD_CONF=$3/dashboard.env SERVER_CONF=$3/server.env; ' + command
+        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, self.root], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
+
+    def preflight(self, first_run="yes", **env):
+        return self.run_funcs(("iptables_package", "check_firewall", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
+
+    def test_good_server(self):
+        out = self.preflight()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Ubuntu 24.04, 2000 МБ памяти, 20000 МБ на диске", out.stdout)
+
+    def test_rules_of_the_person_are_not_lost(self):
+        for package in ("iptables-persistent", "netfilter-persistent"):
+            out = self.preflight(KEEPS=package)
+            self.assertEqual(out.returncode, 1, out.stdout)
+            for part in (package, "FIREWALL=off", "/etc/iptables"):
+                self.assertIn(part, out.stderr)
+            self.assertEqual(self.preflight(KEEPS=package, AIRLOK_FIREWALL="off").returncode, 0)
+            self.assertEqual(self.preflight("no", KEEPS=package).returncode, 0, "обновление агента не останавливается")
+        self.put("server.env", "FIREWALL=off\n")
+        self.assertEqual(self.preflight(KEEPS="iptables-persistent").returncode, 0, "человек уже отказался от ufw")
+        os.unlink(os.path.join(self.root, "server.env"))
+        self.os_release("22.04")
+        self.assertEqual(self.preflight(KEEPS="iptables-persistent").returncode, 0, "там ufw с ними уживается")
+
+    def test_choice_of_firewall_is_not_an_installation(self):
+        for state, want in ((None, False), ("FIREWALL=off\n", False), ("FIREWALL=airlok\n", True), ("FIREWALL=off\nLETSENCRYPT=1\n", True)):
+            if state is not None:
+                self.put("server.env", state)
+            self.assertEqual(self.run_funcs(("installed_before",), "installed_before").returncode == 0, want, state)
+
+
 OURS = {"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}, "live-restore": True}
 # daemon.json, который писал server-base.sh прежних версий.
 OLD_AIRLOK = {**OURS, "no-new-privileges": True}
@@ -345,6 +400,17 @@ class FirewallTest(AptCase):
         self.run_firewall(first_run=True, AIRLOK_FIREWALL="off")
         self.assertEqual(self.ufw(), [])
         self.assertEqual(self.state(), "FIREWALL=off\n")
+
+    def test_server_without_ufw(self):
+        os.unlink(os.path.join(self.bin, "ufw"))
+        if shutil.which("ufw"):
+            self.skipTest("на этой машине есть ufw")
+        for first_run in (True, False):
+            out = self.run_firewall(first_run, AIRLOK_FIREWALL="off")
+            self.assertIn("ufw не ставили", out.stdout)
+            self.assertIn("80 и 443", out.stdout)
+            self.assertNotIn("sudo ufw", out.stdout)
+            self.assertEqual(self.state(), "FIREWALL=off\n")
 
     def test_update_does_not_enable_ufw_turned_off_by_human(self):
         for state in (None, "airlok"):
@@ -693,22 +759,34 @@ class DockerPackagesTest(AptCase):
         self.assertTrue(out.stdout.endswith("docker.io docker-compose-v2 docker-buildx|docker\n"))
         self.assertIn("snap", out.stdout)
 
-    def install_packages(self, installed):
+    def install_packages(self, installed, state="", **env):
         self.docker()
-        funcs = func("pkg_installed", "apt_candidate", "docker_packages", "packages").replace("/snap/bin/docker", "/nonexistent")
+        conf = os.path.join(os.path.dirname(self.bin), "server.env")
+        with open(conf, "w") as f:
+            f.write(state)
+        funcs = func("pkg_installed", "apt_candidate", "docker_packages", "iptables_package", "needs_ufw", "packages").replace("/snap/bin/docker", "/nonexistent")
         script = ('source "$1"; eval "$2"; write_if_changed() { cat >/dev/null; return 1; }; '
-                  'apt_install() { echo "apt_install $*"; }; packages')
-        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs], capture_output=True, text=True,
-                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "INSTALLED": installed})
+                  'apt_install() { echo "apt_install $*"; }; OS_VERSION=24.04 SERVER_CONF=$3; packages')
+        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, conf], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "INSTALLED": installed, **env})
 
     def test_installed_packages_do_not_touch_apt(self):
-        everything = "docker.io docker-compose-v2 docker-buildx nginx ufw fail2ban unattended-upgrades python3-yaml openssl rsync"
+        everything = "docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync ufw"
         out = self.install_packages(everything)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn("apt_install", out.stdout, "обновление агента не скачивает списки пакетов зря")
         out = self.install_packages(everything.replace(" rsync", ""))
-        self.assertIn("apt_install пакеты docker.io docker-compose-v2 docker-buildx nginx ufw fail2ban unattended-upgrades "
-                      "python3-yaml openssl rsync\n", out.stdout, out.stderr)
+        self.assertIn("apt_install пакеты docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades "
+                      "python3-yaml openssl rsync ufw\n", out.stdout, out.stderr)
+
+    def test_ufw_is_not_forced(self):
+        others = "docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync"
+        self.assertIn(" ufw\n", self.install_packages(others).stdout)
+        for why in ({"AIRLOK_FIREWALL": "off"}, {"state": "FIREWALL=off\n"}, {"installed": others + " iptables-persistent", "state": "FIREWALL=airlok\n"}):
+            out = self.install_packages(**{"installed": others, **why})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn("apt_install", out.stdout, why)
+            self.assertNotIn("ufw", out.stdout, why)
 
     def test_docker_ce_is_left_alone(self):
         self.docker()

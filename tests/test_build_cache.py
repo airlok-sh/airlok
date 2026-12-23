@@ -627,7 +627,7 @@ class StaticCacheTest(unittest.TestCase):
 
 class SiteGzipTest(unittest.TestCase):
     def test_site_compresses(self):
-        tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF; then\n(.*?)\nEOF\n',
+        tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF && changed=yes\n(.*?)\nEOF\n',
                         SOURCE, re.S).group(1)
         https = tpl[tpl.index("ssl_certificate"):]
         for line in ("gzip on;", "gzip_vary on;", "gzip_proxied any;", "gzip_min_length 1024;"):

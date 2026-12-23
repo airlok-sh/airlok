@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -219,7 +220,7 @@ class PreflightTest(AptCase):
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
 
     def preflight(self, first_run="yes", **env):
-        return self.run_funcs(("pkg_installed", "iptables_package", "check_firewall", "port_busy", "swarm_worker", "swarm_service", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
+        return self.run_funcs(("pkg_installed", "iptables_package", "check_firewall", "web_ports_busy", "port_busy", "swarm_worker", "swarm_service", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
 
     def test_good_server(self):
         out = self.preflight()
@@ -509,6 +510,7 @@ esac"""
         self.put("../active", "")
         self.fake("usermod", "exit 0")
         self.fake("id", "echo nginx")
+        self.fake("ss", "exit 0")
         self.fake("python3", '[[ $2 != nginx-uploads ]] || exit 10; exec %s "$@"' % sys.executable)
 
     def systemd(self, version):
@@ -539,7 +541,7 @@ esac"""
     def web(self, log_format='write_if_changed /etc/nginx/conf.d/airlok-log.conf 0644 <<<"log_format airlok x;"'):
         script = ('source "$1"; %s; CALLS=$3; nginx_lock() { echo lock >>"$CALLS"; }; nginx_unlock() { echo unlock >>"$CALLS"; }; default_site_pristine() { :; }; '
                   'eval "$2"; NGINX_WHY="посмотрите причину"; web; [[ -z $(trap -p) ]] || die "остались перехваты сигналов"' % PORTABLE_WRITE)
-        names = [name for name in re.findall(r"^(\w+)\(\) \{", SRC, re.M) if name.startswith("nginx_")] + ["same_file", "web"]
+        names = [name for name in re.findall(r"^(\w+)\(\) \{", SRC, re.M) if name.startswith("nginx_")] + ["same_file", "web_ports_busy", "web"]
         funcs = "ensure_log_format() { %s; }\n" % log_format + func(*names)
         funcs = funcs.replace("/etc/nginx", self.etc).replace("/var/www", os.path.join(self.root, "www"))
         open(self.calls, "w").close()
@@ -686,6 +688,13 @@ esac"""
             with self.subTest(signal=signal):
                 self.reverted(code, log_format="echo x >/etc/nginx/conf.d/airlok-log.conf; kill -%s $$" % signal)
 
+    def test_signal_while_the_saved_files_are_removed(self):
+        os.makedirs(os.path.join(self.etc, "sites-available"))
+        self.put("sites-available/airlok-shop.conf", "# shop\n")
+        self.works()
+        self.fake("rm", 'case "$*" in "-rf "*/tmp.*) kill -TERM $PPID ;; esac; exec /bin/rm "$@"')
+        self.reverted(-signal.SIGTERM)
+
     def test_nginx_org_gets_a_folder_and_own_file(self):
         self.put("nginx.conf", self.CONF % ("nginx", self.etc, ""))
         os.rmdir(os.path.join(self.etc, "sites-enabled"))
@@ -732,6 +741,26 @@ esac"""
         self.put("sites-enabled/airlok-blog.conf", "# blog\n")
         self.works()
         self.assertIn("conf.d/zz-airlok-sites.conf", self.files(), "второй сайт сам по себе не подключится")
+
+    def test_include_of_a_site_named_app(self):
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s/sites-enabled/airlok-app.conf;\n" % self.etc))
+        for name in ("app", "blog"):
+            self.put("sites-enabled/airlok-%s.conf" % name, "# %s\n" % name)
+        self.works()
+        self.assertIn("conf.d/zz-airlok-sites.conf", self.files(), "подключён один сайт, а не папка")
+
+    def test_old_sites_do_not_meet_a_busy_port(self):
+        """nginx -t занятый порт не замечает, но при следующем запуске nginx не поднялся бы вместе с сайтами человека."""
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, ""))
+        self.put("snippets/airlok-security-headers.conf", "# сервер настроили раньше\n")
+        self.put("sites-enabled/airlok-shop.conf", "# shop\n")
+        self.fake("ss", """echo 'LISTEN 0 511 *:80 users:(("nginx",pid=7,fd=6))'; echo 'LISTEN 0 4096 *:443 users:(("xray",pid=9,fd=3))'""")
+        out = self.works()
+        self.assertRegex(out.stdout, "сайты Airlok не подключены к nginx: порт 80 или 443 занимает другая программа .*xray")
+        self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files())
+        self.fake("ss", """echo 'LISTEN 0 511 *:80 users:(("nginx",pid=7,fd=6))'""")
+        self.works()
+        self.assertIn("conf.d/zz-airlok-sites.conf", self.files())
 
     def test_conf_d_connected_by_relative_path(self):
         self.put("nginx.conf", "user nginx;\nhttp {\n    include ./conf.d/*.conf;\n    include ./sites-enabled/*;\n}\n")
@@ -1087,18 +1116,26 @@ class DomainFreeTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.etc = tmp.name
-        for folder in ("sites-enabled", "conf.d"):
+        for folder in ("bin", "sites-enabled", "sites-available", "conf.d", "vhosts"):
             os.mkdir(os.path.join(self.etc, folder))
+        self.nginx("exit 1")
 
     def put(self, name, text):
         with open(os.path.join(self.etc, name), "w", newline="") as f:
             f.write(text)
 
+    def nginx(self, script):
+        self.put("bin/nginx", "#!/bin/bash\n%s\n" % script)
+        os.chmod(os.path.join(self.etc, "bin", "nginx"), 0o755)
+
+    def nginx_reads(self, *names):
+        self.nginx('[[ $1 == -T ]] || exit 1; cd "%s"; for f in %s; do echo "# configuration file $PWD/$f:"; cat "$f"; echo; done' % (self.etc, " ".join(names)))
+
     def check(self):
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             text = func("ensure_domain_free", src=f.read()).replace("/etc/nginx", self.etc)
         return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; APP_NAME=shop APP_DOMAIN=shop.example.ru; ensure_domain_free', "bash", LIB, text],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, env={**os.environ, "PATH": os.path.join(self.etc, "bin") + os.pathsep + os.environ["PATH"]})
 
     def taken(self):
         out = self.check()
@@ -1132,6 +1169,35 @@ class DomainFreeTest(unittest.TestCase):
                     self.assertEqual(self.taken(), want)
                     os.unlink(os.path.join(self.etc, name))
 
+    def test_sites_outside_the_usual_folders(self):
+        for name in ("nginx.conf", "vhosts/my.conf"):
+            with self.subTest(name=name):
+                self.put(name, "http { server { server_name shop.example.ru; } }" if name == "nginx.conf" else "server { server_name shop.example.ru; }")
+                self.nginx_reads(name)
+                self.assertTrue(self.taken())
+        self.put("sites-enabled/draft", "server { server_name shop.example.ru; }")
+        self.put("nginx.conf", "http { }")
+        self.nginx_reads("nginx.conf")
+        self.assertFalse(self.taken(), "файл лежит, но nginx его не читает")
+
+    def test_comments_not_in_utf8(self):
+        with open(os.path.join(self.etc, "vhosts", "my.conf"), "wb") as f:
+            f.write("# мой сайт\n".encode("cp1251") + b"server { server_name shop.example.ru; }")
+        self.nginx_reads("vhosts/my.conf")
+        self.assertTrue(self.taken())
+
+    def test_own_site_connected_by_the_person(self):
+        self.put("sites-available/airlok-shop.conf", "server { server_name shop.example.ru; }")
+        for link in ("conf.d/airlok-shop.conf", "conf.d/my-shop.conf"):
+            with self.subTest(link=link):
+                os.symlink("../sites-available/airlok-shop.conf", os.path.join(self.etc, link))
+                self.nginx_reads(link)
+                self.assertFalse(self.taken(), "приложение не занимает домен само у себя")
+                os.unlink(os.path.join(self.etc, link))
+        self.put("conf.d/airlok-blog.conf", "server { server_name shop.example.ru; }")
+        self.nginx_reads("conf.d/airlok-blog.conf")
+        self.assertIn("rm %s/conf.d/airlok-blog.conf" % self.etc, self.check().stderr, "путь настоящий")
+
     def test_domain_changed_after_publication(self):
         self.put("conf.d/my.conf", "server { server_name shop.example.ru; }")
         self.put("sites-enabled/airlok-shop.conf", "server {\n    server_name old.example.ru;\n}\n")
@@ -1148,11 +1214,56 @@ class DomainFreeTest(unittest.TestCase):
                 self.assertIn("указан и в сайте nginx %s" % os.path.join(self.etc, name), out.stdout)
 
 
+class SiteTest(AptCase):
+    """nginx_site: сайт появляется, только когда на него есть ссылка в sites-enabled."""
+
+    def setUp(self):
+        super().setUp()
+        self.etc = os.path.join(os.path.dirname(self.bin), "etc")
+        for folder in ("sites-enabled", "sites-available"):
+            os.makedirs(os.path.join(self.etc, "nginx", folder))
+        self.link = os.path.join(self.etc, "nginx", "sites-enabled", "airlok-shop.conf")
+        self.site = os.path.join(self.etc, "nginx", "sites-available", "airlok-shop.conf")
+        self.fake("openssl", "exit 0")
+        self.fake("systemctl", "exit 0")
+        self.fake("dpkg", "exit 1")
+
+    def publish(self, accepts=True):
+        self.fake("nginx", '[[ $1 != -t ]] || exit %d' % (not accepts))
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            text = re.search(r"^nginx_site\(\) \{\n.*?^EOF\n.*?^\}\n", f.read(), re.M | re.S).group(0).replace("/etc/", self.etc + "/")
+        open(self.calls, "w").close()
+        setup = ("stage() { :; }; chmod() { :; }; le_enabled() { return 1; }; ensure_log_format() { return 1; }; UPLOADS_ENABLED=0 UPLOADS_PUBLIC=0 "
+                 "APP_NAME=shop APP_DOMAIN=shop.example.ru APP_PORT=3100 UPLOAD_MAX_MB=10 APP_DIR=/srv/apps/shop")
+        return subprocess.run(["bash", "-c", 'source "$1"; %s; eval "$2"; %s; nginx_site' % (PORTABLE_WRITE, setup), "bash", LIB, text],
+                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+
+    def test_link_is_restored(self):
+        self.assertEqual(self.publish().returncode, 0)
+        self.assertEqual(os.readlink(self.link), self.site)
+        self.assertEqual(self.publish().returncode, 0)
+        self.assertNotIn("systemctl reload nginx", self.called(), "ничего не изменилось")
+        os.unlink(self.link)
+        out = self.publish()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(os.readlink(self.link), self.site, "файл сайта остался от публикации, которая не дошла до ссылки")
+        self.assertIn("systemctl reload nginx", self.called())
+
+    def test_refused_site_is_not_left_connected(self):
+        self.publish()
+        os.unlink(self.link)
+        out = self.publish(accepts=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("nginx не принял", out.stderr)
+        self.assertFalse(os.path.lexists(self.link))
+        self.assertTrue(os.path.exists(self.site))
+
+
 def site_with_uploads(app_dir):
     """Конфиг сайта из шаблона app-deploy.sh с публичными загрузками png."""
     with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
         src = f.read()
-    tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF; then\n(.*?)\nEOF\n',
+    tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF && changed=yes\n(.*?)\nEOF\n',
                     src, re.S).group(1)
     block = re.search(r'\t\tuploads_block="\n(.*?)"\n', src, re.S).group(1) + "\n        return 404;\n    }"
     values = {"APP_NAME": "shop", "APP_DOMAIN": "shop.example.ru", "APP_PORT": "3100", "cert": "/c", "key": "/k",

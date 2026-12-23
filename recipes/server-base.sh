@@ -60,6 +60,9 @@ check_firewall() {
 	die "ваши правила файрвола хранит ${kept}, а Airlok ставит ufw: вместе они не работают, и после перезагрузки ваши правила пропали бы. Оставить свои правила: выполните sudo mkdir -p /etc/airlok && echo FIREWALL=off | sudo tee -a /etc/airlok/server.env, проверьте, что порты 80 и 443 открыты, и запустите команду ещё раз. Перейти на ufw: сохраните копию /etc/iptables, выполните sudo apt-get remove iptables-persistent netfilter-persistent, перезагрузите сервер и запустите команду ещё раз"
 }
 
+# web_ports_busy — кто, кроме nginx, слушает 80 и 443: строки ss.
+web_ports_busy() { ss -H -tlnp '( sport = :80 or sport = :443 )' | grep -v nginx || true; }
+
 # port_busy СТРОКИ_SS — чем занят порт. Контейнер с автозапуском Docker поднял бы снова, поэтому одного docker stop мало.
 # Без docker-proxy порт держит сам dockerd, а остановленную задачу Swarm через несколько секунд запускает заново.
 port_busy() {
@@ -113,7 +116,7 @@ preflight() {
 	((mem >= 700)) || die "нужно хотя бы 1 ГБ памяти, здесь ${mem} МБ"
 	((disk >= 5000)) || die "нужно хотя бы 5 ГБ свободного места, здесь ${disk} МБ"
 	local busy
-	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' | grep -v nginx || true)
+	busy=$(web_ports_busy)
 	[[ -z $busy ]] || die "$(port_busy "$busy")"
 	check_firewall
 	ok "Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
@@ -204,19 +207,19 @@ needs_ufw() {
 packages() {
 	step "Пакеты и обновления"
 	docker_packages
-	local pkgs=("${DOCKER_PKGS[@]}" nginx fail2ban unattended-upgrades python3-yaml openssl rsync) p missing=() names="nginx, fail2ban"
+	local pkgs=("${DOCKER_PKGS[@]}" nginx fail2ban unattended-upgrades python3-yaml openssl rsync) p absent=() names="nginx, fail2ban"
 	if needs_ufw; then
 		pkgs+=(ufw)
 		names="nginx, ufw, fail2ban"
 	fi
 	for p in "${pkgs[@]}"; do
-		pkg_installed "$p" || missing+=("$p")
+		pkg_installed "$p" || absent+=("$p")
 	done
 	# Всё уже стоит — apt не трогаем: обновление агента не должно каждый раз скачивать списки пакетов.
 	# Новые версии этих пакетов ставят автообновления безопасности и обновление системы из дашборда.
 	# Просим только недостающие: замороженный через apt-mark hold рядом с ними apt принял бы за попытку его обновить.
-	if ((${#missing[@]})); then
-		apt_install пакеты "${missing[@]}"
+	if ((${#absent[@]})); then
+		apt_install пакеты "${absent[@]}"
 		ok "${DOCKER_NOTE}, ${names} установлены"
 	else
 		ok "${DOCKER_NOTE}, ${names} уже установлены"
@@ -414,9 +417,11 @@ nginx_save() {
 	trap 'exit 143' TERM
 }
 
+# nginx_keep сначала снимает перехваты: сигнал посреди удаления копии вызвал бы возврат по пустой копии, и он стёр бы
+# сайты как «появившиеся».
 nginx_keep() {
-	rm -rf "${NGINX_SAVED:?}"
 	trap - EXIT HUP INT PIPE TERM
+	rm -rf "${NGINX_SAVED:?}"
 }
 
 # nginx_restore трогает только изменившееся и подменяет файл целиком: оборвись она, сайт не останется без файла.
@@ -574,14 +579,25 @@ nginx_sites() {
 		fi
 	fi
 	# Подключил ли папку сам человек: наш файл прочёл бы те же сайты раньше его сайта. Без нашего файла это видно по
-	# опубликованным сайтам, а если их ещё нет или он уже стоит — по строкам include.
+	# опубликованным сайтам, а если их ещё нет или он уже стоит — по строкам include. С цифры имя приложения не
+	# начинается: строка одного сайта за всю папку не сойдёт.
 	if { [[ ! -e $conf ]] && python3 "$helper" nginx-reads /etc/nginx/sites-enabled/airlok-*.conf <<<"$dump"; } ||
-		python3 "$helper" nginx-includes /etc/nginx/sites-{enabled,available}/airlok-app.conf <<<"$dump"; then
+		python3 "$helper" nginx-includes /etc/nginx/sites-{enabled,available}/airlok-0.conf <<<"$dump"; then
 		[[ -e $conf ]] || return "$changed"
 		rm -f "$conf"
 		return 0
 	fi
 	mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+	# Старые сайты Airlok слушают 80 и 443. Занятый порт nginx -t ошибкой не считает, а при следующем запуске nginx не
+	# поднялся бы вовсе, вместе с сайтами человека.
+	local busy=""
+	if [[ ! -e $conf ]] && compgen -G '/etc/nginx/sites-enabled/airlok-*.conf' >/dev/null; then
+		busy=$(web_ports_busy)
+	fi
+	if [[ -n $busy ]]; then
+		note "сайты Airlok не подключены к nginx: порт 80 или 443 занимает другая программа (${busy%%$'\n'*}). Освободите его и обновите агента ещё раз"
+		return "$changed"
+	fi
 	write_if_changed "$conf" 0644 <<<"include /etc/nginx/sites-enabled/airlok-*.conf;" || return "$changed"
 	# В папке могли остаться сайты, которые nginx до сих пор не читал, в том числе негодные.
 	if nginx_before && ! nginx -t -q 2>/dev/null; then

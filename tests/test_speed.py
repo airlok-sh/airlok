@@ -144,7 +144,7 @@ class CollectTest(unittest.TestCase):
 def site_conf(app):
     """Конфиг сайта из шаблона app-deploy.sh с подставленными значениями."""
     with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
-        tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF; then\n(.*?)\nEOF\n',
+        tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF && changed=yes\n(.*?)\nEOF\n',
                         f.read(), re.S).group(1)
     values = {"APP_NAME": app, "APP_DOMAIN": app + ".example.ru", "APP_PORT": "3000", "cert": "/c", "key": "/k",
               "UPLOAD_MAX_MB": "10", "uploads_block": "", "tls_listen": "    listen 443 ssl;"}

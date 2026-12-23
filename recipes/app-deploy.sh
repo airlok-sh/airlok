@@ -1312,7 +1312,8 @@ nginx_site() {
 	rm -f "${site}.prev"
 	[[ -L $enabled || -e $enabled ]] && linked=1
 	[[ -f $site ]] && cp -p "$site" "${site}.prev"
-	if write_if_changed "/etc/nginx/sites-available/airlok-${APP_NAME}.conf" 0644 <<EOF; then
+	local changed=no
+	write_if_changed "/etc/nginx/sites-available/airlok-${APP_NAME}.conf" 0644 <<EOF && changed=yes
 server {
     listen 80;
     listen [::]:80;
@@ -1369,6 +1370,8 @@ ${uploads_block}
     }
 }
 EOF
+	# Файл мог остаться от публикации, которая не дошла до ссылки: без неё nginx сайт не читает.
+	if [[ $changed == yes || ! -e $enabled ]]; then
 		ln -sfn "$site" "$enabled"
 		if ! nginx -t -q; then
 			# Битый конфиг в sites-enabled сломал бы любой следующий reload nginx, в том числе чужих сайтов.
@@ -1430,23 +1433,34 @@ issue_certificate() {
 # Два сайта с одним server_name nginx принимает лишь с предупреждением и отдаёт домен первому
 # по алфавиту: выкатка прошла бы успешно, а по адресу открывалось бы другое приложение.
 ensure_domain_free() {
-	local own=/etc/nginx/sites-enabled/airlok-${APP_NAME}.conf taken conf owner
-	# Сайты человека бывают и в conf.d: у nginx с nginx.org они лежат там.
-	taken=$(python3 "$RECIPES_DIR/serverbase.py" nginx-domain "$APP_DOMAIN" "$own" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf) ||
+	local site=airlok-${APP_NAME}.conf dump taken conf owner published=no others=()
+	local files=("/etc/nginx/sites-enabled/${site}")
+	# Сайты человека бывают где угодно, поэтому берём всё, что nginx читает. Не показал из-за ошибки в настройках —
+	# смотрим в обычных папках.
+	dump=$(nginx -T 2>/dev/null) || { dump=""; files+=(/etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf); }
+	taken=$(python3 "$RECIPES_DIR/serverbase.py" nginx-domain "$APP_DOMAIN" "${files[@]}" <<<"$dump") ||
 		die "не удалось проверить, свободен ли домен ${APP_DOMAIN}: причина выше"
 	while read -r conf; do
-		[[ -n $conf && $conf != "$own" ]] || continue
+		[[ -n $conf ]] || continue
+		# Свой сайт человек мог подключить и сам, ссылкой из другой папки.
+		if [[ ${conf##*/} == "$site" || $(readlink -f "$conf") == "/etc/nginx/sites-available/${site}" ]]; then
+			published=yes
+		else
+			others+=("$conf")
+		fi
+	done <<<"$taken"
+	for conf in "${others[@]}"; do
 		# Сайт уже опубликован на этом домене: новую версию из-за соседа не задерживаем.
-		if [[ $taken == "$own"$'\n'* ]]; then
+		if [[ $published == yes ]]; then
 			note "внимание: домен ${APP_DOMAIN} указан и в сайте nginx ${conf}. Если по адресу открывается он, а не приложение, отключите его или смените домен приложения"
 			continue
 		fi
 		owner=$(basename "$conf" .conf)
 		if [[ $owner == airlok-* ]]; then
-			die "домен ${APP_DOMAIN} уже занят приложением ${owner#airlok-} на этом сервере. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите сайт старого приложения: rm /etc/nginx/sites-enabled/${owner}.conf && systemctl reload nginx"
+			die "домен ${APP_DOMAIN} уже занят приложением ${owner#airlok-} на этом сервере. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите сайт старого приложения: rm ${conf} && systemctl reload nginx"
 		fi
 		die "домен ${APP_DOMAIN} уже обслуживает сайт nginx ${conf}. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите этот сайт"
-	done <<<"$taken"
+	done
 }
 
 # Проект compose, который человек поднял сам под тем же именем: compose пересоздал бы его службы db

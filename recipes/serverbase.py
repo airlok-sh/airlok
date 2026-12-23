@@ -13,7 +13,7 @@
   serverbase.py nginx-includes ФАЙЛ…
       прочёл бы nginx хоть один из файлов, появись он: по include уровня http в чужих файлах
   serverbase.py nginx-domain ДОМЕН ФАЙЛ…
-      напечатать файлы, сайты которых отвечают по домену на порту 80 или 443
+      напечатать файлы, сайты которых отвечают по домену на порту 80 или 443: из вывода nginx -T в stdin и названные
   serverbase.py nginx-uploads
       дописать запрет ссылок на чужие файлы в /uploads/ сайтов, опубликованных раньше
   serverbase.py uploads-group КАТАЛОГ ГРУППА
@@ -153,14 +153,13 @@ def serves_domain(text, domain):
     return any(names & {n.lower() for n in s["server_name"]} and any(map(web_port, s["listen"] or ["80"])) for s in servers)
 
 
-def domain_files(domain, paths):
-    found = []
+def domain_files(domain, dump, paths):
+    texts = dict(dump_files(dump))
     for path in paths:
-        if os.path.isfile(path):
+        if path not in texts and os.path.isfile(path):
             with open(path, encoding="utf-8", errors="replace") as f:
-                if serves_domain(f.read(), domain):
-                    found.append(path)
-    return found
+                texts[path] = f.read()
+    return [path for path, text in texts.items() if serves_domain(text, domain)]
 
 
 def added_keys(before, after):
@@ -367,6 +366,8 @@ def main(argv):
     group.add_argument("path")
     group.add_argument("group")
     args = parser.parse_args(argv[1:])
+    # Комментарии в чужих настройках бывают не в UTF-8.
+    sys.stdin.reconfigure(errors="replace")
     if args.cmd == "daemon-json":
         return daemon_json(args.path, args.dockerd_flags, args.swarm, args.no_new_privileges)
     if args.cmd == "nginx-has":
@@ -377,7 +378,7 @@ def main(argv):
         includes = [words for words in http_directives(sys.stdin.read()) if words[0] == "include"]
         return 0 if any(takes_file(words, path) for words in includes for path in args.files) else EXIT_UNCHANGED
     if args.cmd == "nginx-domain":
-        print("\n".join(domain_files(args.domain, args.files)))
+        print("\n".join(domain_files(args.domain, sys.stdin.read(), args.files)))
         return 0
     if args.cmd == "nginx-uploads":
         return nginx_uploads()

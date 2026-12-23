@@ -751,6 +751,9 @@ class AfterNewerTest(AptCase):
         self.ctl = os.path.join(self.root, "airlokctl")
         self.policy = os.path.join(self.root, "policy.env")
         self.recover = os.path.join(self.units, "airlok-recover@.service")
+        self.logs_unit = os.path.join(self.units, "airlok-logs-off")
+        self.window = os.path.join(self.root, "approvals", "logs.json")
+        self.apps = os.path.join(self.root, "apps")
         self.fake("systemctl", "")
         self.fake("flock", 'exit "${BUSY:-0}"')
 
@@ -778,12 +781,13 @@ class AfterNewerTest(AptCase):
         with open(LIB, encoding="utf-8") as f:
             lib = f.read()
         funcs = re.search(r"^backup_command\(\) \{\n.*?\n\}\n", lib, re.M | re.S).group(0) + \
-            func("after_newer", "dead_link", "unfinished_data", "lost_rules")
+            func("after_newer", "close_newer_logs", "dead_link", "unfinished_data", "lost_rules")
         funcs = funcs.replace("/etc/systemd/system", self.units).replace("/run/airlok-deploy-", os.path.join(self.root, "run-"))
         script = ('source "$1"; eval "$2"; %s; RECIPES_DIR=$3 BACKUP_COMMAND=$4 NEWER_CTL=$5 NEWER_RECOVER_UNIT=$6 '
-                  'NEWER_UNFINISHED_DIR=$7 POLICY_CONF=$8; after_newer; echo done' % PORTABLE_WRITE)
+                  'NEWER_UNFINISHED_DIR=$7 POLICY_CONF=$8 NEWER_LOGS_UNIT=$9 NEWER_LOGS_WINDOW=${10} APPS_ROOT=${11}; '
+                  'set -euo pipefail; after_newer; echo done' % PORTABLE_WRITE)
         out = subprocess.run(["bash", "-c", script, "bash", LIB, funcs, self.recipes, self.command, self.ctl, self.recover,
-                              self.unfinished, self.policy], capture_output=True, text=True,
+                              self.unfinished, self.policy, self.logs_unit, self.window, self.apps], capture_output=True, text=True,
                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
         self.assertEqual((out.returncode, out.stderr), (0, ""))
         self.assertTrue(out.stdout.endswith("done\n"))
@@ -816,6 +820,59 @@ class AfterNewerTest(AptCase):
         self.assertEqual(self.after_newer(), "")
         self.assertEqual(self.files(), before)
         self.assertFalse(os.path.exists(self.calls))
+
+    def opened_logs(self, mode):
+        self.write(self.policy, f"AIRLOK_MODE={mode}\n")
+        self.write(self.logs_unit + ".timer", "[Timer]\nOnCalendar=2026-12-23 10:00:00 UTC\n")
+        self.write(self.logs_unit + ".service", "[Service]\nExecStart=approvals.py logs-off\n")
+        self.write(self.window, '{"shop": 1}')
+
+    def test_logs_opened_for_an_hour_are_closed_in_strict_mode(self):
+        self.opened_logs("strict")
+        self.assertIn("вывод приложений в дашборд не уходит", self.after_newer())
+        calls = self.called()
+        self.assertIn("systemctl disable --quiet --now airlok-logs.service", calls)
+        self.assertIn("systemctl disable --quiet --now airlok-logs-off.timer", calls)
+        self.assertIn("systemctl daemon-reload", calls)
+        self.assertEqual(os.listdir(self.units), [])
+        self.assertFalse(os.path.exists(self.window))
+        os.remove(self.calls)
+        self.assertEqual(self.after_newer(), "")
+        self.assertFalse(os.path.exists(self.calls), "повторный запуск ничего не вызывает")
+
+    def test_logs_that_did_not_close_are_tried_again(self):
+        self.opened_logs("strict")
+        self.fake("systemctl", "[[ $* != *airlok-logs.service ]]")
+        for _ in range(2):
+            self.assertIn("sudo systemctl disable --now airlok-logs", self.after_newer())
+            self.assertTrue(os.path.exists(self.logs_unit + ".timer"), "след остаётся, чтобы попробовать ещё раз")
+
+    def test_logs_stay_on_in_normal_mode(self):
+        self.opened_logs("normal")
+        self.assertEqual(self.after_newer(), "")
+        self.assertNotIn("airlok-logs.service", self.called())
+        self.assertEqual(os.listdir(self.units), [])
+
+    def test_lost_binding_to_repo_is_named(self):
+        shop, blog = "ALLOW_REPO=ivan/shop\n", "ALLOW_REPO=ivan/blog\n"
+        closed = "AIRLOK_MODE=strict\nPROFILE=closed\n"
+        for text, bound, lost in (
+                (closed + shop + blog, "", True),
+                (closed + shop, "", False),
+                (closed + shop, "ivan/shop", False),
+                (closed + shop, "ivan/blog", True),
+                (closed + shop + "ALLOW_REPO=ivan/blog#main\n", "", True),
+                (closed + "ALLOW_REPO=ivan/shop#main\nALLOW_REPO=ivan/blog#main\n", "", False),
+                (closed + shop + "ALLOW_REPO=ivan/shop#main\n", "", False),
+                ("AIRLOK_MODE=strict\n" + shop + blog, "ivan/shop", True),
+                ("AIRLOK_MODE=strict\n" + shop + blog, "", False),
+                ("AIRLOK_MODE=normal\nPROFILE=closed\n" + shop + blog, "ivan/shop", False)):
+            with self.subTest(text, bound=bound):
+                shutil.rmtree(self.apps, ignore_errors=True)
+                if bound:
+                    self.write(os.path.join(self.apps, "blog", "shared", "git.repo"), bound + "\n")
+                self.write(self.policy, text)
+                self.assertEqual("под именем приложения из другого" in self.after_newer(), lost)
 
     def test_live_links_stay(self):
         self.returned_from_newer()

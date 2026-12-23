@@ -35,6 +35,8 @@ APT_FRESH_MINUTES=10
 NEWER_CTL=/usr/local/bin/airlokctl
 NEWER_RECOVER_UNIT=/etc/systemd/system/airlok-recover@.service
 NEWER_UNFINISHED_DIR=/var/lib/airlok/unfinished
+NEWER_LOGS_UNIT=/etc/systemd/system/airlok-logs-off
+NEWER_LOGS_WINDOW=/var/lib/airlok/approvals/logs.json
 
 # Сервер уже готовили раньше: так повторный запуск узнаётся без новых флагов, ведь update.sh
 # прежней версии вызывает server-base.sh по-старому.
@@ -544,7 +546,25 @@ after_newer() {
 		systemctl reset-failed 'airlok-recover@*.service' 2>/dev/null || true
 		ok "служба airlok-recover убрана: в этой версии её нет"
 	fi
+	[[ ! -e $NEWER_LOGS_UNIT.timer ]] || close_newer_logs
 	lost_rules
+}
+
+# close_newer_logs — человек мог открыть дашборду логи на час, а закрывает их программа, которой в этой версии нет. Здесь служба
+# логов о строгом режиме не знает: оставшись включённой, она после перезагрузки отправляла бы вывод всех приложений.
+close_newer_logs() {
+	if strict_mode; then
+		if systemctl disable --quiet --now airlok-logs.service; then
+			ok "строгий режим: вывод приложений в дашборд не уходит"
+		else
+			note "строгий режим: служба логов не выключилась, и вывод приложений может уходить в дашборд. Выключите её: sudo systemctl disable --now airlok-logs"
+			return
+		fi
+	fi
+	systemctl disable --quiet --now airlok-logs-off.timer || true
+	rm -f "$NEWER_LOGS_UNIT.timer" "$NEWER_LOGS_UNIT.service" "$NEWER_LOGS_WINDOW"
+	systemctl daemon-reload
+	systemctl reset-failed airlok-logs-off.service 2>/dev/null || true
 }
 
 # dead_link ПУТЬ — ссылка на рецепт, которого в этой версии нет.
@@ -576,7 +596,7 @@ unfinished_data() {
 # Называем то, что из-за этого снова можно; остальное из запрещённого строгий режим и здесь не выполняет.
 lost_rules() {
 	strict_mode || return 0
-	local profile rule answer lost=""
+	local profile rule answer lost="" bound
 	profile=$(conf_value "$POLICY_CONF" PROFILE)
 	for rule in "deploy публиковать разрешённые репозитории" "domain менять домены приложений" \
 		"restart перезапускать приложения" "remove удалять приложения без данных"; do
@@ -587,9 +607,17 @@ lost_rules() {
 		esac
 		[[ $answer == allow ]] || lost+="${lost:+, }${rule#* }"
 	done
-	[[ -n $lost ]] || return 0
-	note "строгий режим: ваши правила для дашборда эта версия не читает, и он снова может без вопросов: ${lost}"
-	note "сами правила остались в ${POLICY_CONF}; strict.py этой версии их сотрёт, поэтому перед ним сохраните файл"
+	if [[ -n $lost ]]; then
+		note "строгий режим: ваши правила для дашборда эта версия не читает, и он снова может без вопросов: ${lost}"
+		note "сами правила остались в ${POLICY_CONF}; strict.py этой версии их сотрёт, поэтому перед ним сохраните файл"
+	fi
+	# Из какого репозитория приложение, помнит тоже только новая версия. Подменить код есть чем, если здесь разрешён хотя бы один
+	# репозиторий (правило с веткой эта версия не понимает и отклоняет), а всего их больше одного.
+	bound=$(cat "$APPS_ROOT"/*/shared/git.repo 2>/dev/null) || true
+	[[ -n $profile$bound ]] && grep -q '^ALLOW_REPO=[^#]*$' "$POLICY_CONF" || return 0
+	if (($({ sed -n 's/^ALLOW_REPO=\([^#]*\).*/\1/p' "$POLICY_CONF"; echo "$bound"; } | sort -u | grep -c .) > 1)); then
+		note "строгий режим: эта версия не проверяет, из какого репозитория приложение. Дашборд снова может опубликовать код одного разрешённого репозитория под именем приложения из другого, и тот получит его базу, файлы и переменные"
+	fi
 }
 
 main() {

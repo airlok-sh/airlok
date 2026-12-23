@@ -416,25 +416,71 @@ bruteforce() {
 	fi
 }
 
+# Файлы nginx, которые правит web. Сайты приложений дописывает nginx-uploads.
+nginx_files() {
+	printf '/etc/nginx/%s\n' conf.d/00-airlok.conf conf.d/airlok-log.conf conf.d/airlok-no-site.conf \
+		snippets/airlok-security-headers.conf sites-enabled/default
+	compgen -G '/etc/nginx/sites-available/airlok-*.conf' || true
+}
+
+nginx_save() {
+	local f
+	NGINX_SAVED=$(mktemp -d)
+	while read -r f; do
+		[[ -e $f || -L $f ]] || continue
+		mkdir -p "$NGINX_SAVED${f%/*}"
+		cp -a "$f" "$NGINX_SAVED$f"
+	done < <(nginx_files)
+}
+
+nginx_put_back() {
+	local f
+	while read -r f; do
+		rm -f "$f"
+		[[ ! -e $NGINX_SAVED$f && ! -L $NGINX_SAVED$f ]] || cp -a "$NGINX_SAVED$f" "$f"
+	done < <(nginx_files)
+}
+
+nginx_restore() {
+	nginx_put_back
+	rm -rf "${NGINX_SAVED:?}"
+}
+
+# nginx_heal — не наш ли файл мешает nginx: прежние версии ставили server_tokens рядом с такой же строкой человека, а
+# default_server человек мог добавить позже нас. Помогло — эти файлы уже не вернутся, нужный web создаст заново.
+nginx_heal() {
+	local f own
+	for own in /etc/nginx/conf.d/00-airlok.conf /etc/nginx/conf.d/airlok-no-site.conf; do
+		[[ -e $own ]] || continue
+		rm -f "$own"
+		NGINX_HEALED+=" $own"
+		nginx -t -q 2>/dev/null || continue
+		for f in $NGINX_HEALED; do rm -f "$NGINX_SAVED$f"; done
+		return 0
+	done
+	nginx_put_back
+	return 1
+}
+
+# web не ломает nginx, который работал до неё: если он не принял наши правки, файлы возвращаются как были.
 web() {
 	step "nginx"
 	install_mark step nginx
-	local changed=no
+	local changed=no sound=no default="" tokens=/etc/nginx/conf.d/00-airlok.conf
 	nginx_lock
-	# Прошлый запуск записал настройки, но nginx их не принял или не успел перечитать.
-	[[ -e $NGINX_PENDING ]] && changed=yes
-	# В nginx.conf из Ubuntu 26.04 уже стоит server_tokens build, и вторую такую директиву
-	# на уровне http nginx не примет. Сам nginx.conf не правим: изменённый пакетный конфиг
-	# останавливает автообновления nginx. Версию тогда прячет сниппет в каждом server.
-	if grep -qE '^[[:space:]]*server_tokens[[:space:]]' /etc/nginx/nginx.conf; then
-		if [[ -e /etc/nginx/conf.d/00-airlok.conf ]]; then
-			rm -f /etc/nginx/conf.d/00-airlok.conf
+	NGINX_HEALED=""
+	nginx_save
+	if nginx -t -q 2>/dev/null || nginx_heal; then sound=yes; fi
+	# Лечение тоже правка: nginx должен её перечитать.
+	[[ $sound == no || -z $NGINX_HEALED ]] || changed=yes
+	if [[ -e /etc/nginx/sites-enabled/default ]]; then
+		if default_site_pristine; then
+			rm -f /etc/nginx/sites-enabled/default
 			changed=yes
+			default=", стандартная страница убрана"
+		else
+			note "сайт nginx по умолчанию (/etc/nginx/sites-enabled/default) изменён или отдаёт ваши файлы — оставили его: запросы по IP сервера и к доменам без своего сайта пойдут в него"
 		fi
-	else
-		write_if_changed /etc/nginx/conf.d/00-airlok.conf 0644 <<'EOF' && changed=yes
-server_tokens off;
-EOF
 	fi
 	ensure_log_format && changed=yes
 	write_if_changed /etc/nginx/snippets/airlok-security-headers.conf 0644 <<'EOF' && changed=yes
@@ -443,6 +489,25 @@ add_header X-Content-Type-Options nosniff always;
 add_header X-Frame-Options SAMEORIGIN always;
 add_header Referrer-Policy strict-origin-when-cross-origin always;
 EOF
+	# Обновление агента не должно падать оттого, что человек как раз правит свои настройки.
+	if [[ $sound == no && $changed == no ]]; then
+		rm -rf "${NGINX_SAVED:?}"
+		systemctl enable --now nginx >/dev/null 2>&1 || die_as nginx_config "$NGINX_DOWN"
+		nginx_unlock
+		note "в настройках nginx ошибка, поэтому их не трогали. Сайты пока работают на прежних, но после перезапуска не откроются: найдите её командой sudo nginx -t и исправьте"
+		return
+	fi
+	# Прошлый запуск записал настройки, но nginx не успел их перечитать.
+	[[ -e $NGINX_PENDING ]] && changed=yes
+	# Непринятые настройки nginx -T не покажет, а дальше решаем по ним.
+	nginx_test "$sound"
+	# Вторую server_tokens на уровне http nginx не примет, а в nginx.conf из Ubuntu 26.04 она уже есть.
+	# Чужую строку не трогаем: версию тогда прячет сниппет в каждом server.
+	if [[ ! -e $tokens ]] && ! nginx -T 2>/dev/null | python3 "$RECIPES_DIR/serverbase.py" nginx-has server_tokens; then
+		write_if_changed "$tokens" 0644 <<<"server_tokens off;" || true
+		# Из-за одной этой строки установку не останавливаем.
+		if nginx -t -q 2>/dev/null; then changed=yes; else rm -f "$tokens"; fi
+	fi
 	# Сайты, опубликованные раньше, получают запрет ссылок в загрузках без новой публикации.
 	local sites="" rc=0
 	sites=$(python3 "$RECIPES_DIR/serverbase.py" nginx-uploads) || rc=$?
@@ -454,34 +519,32 @@ EOF
 	10) ;;
 	*) note "запрет ссылок в загрузках заработает после следующей публикации сайтов" ;;
 	esac
-	local default=""
-	if [[ -e /etc/nginx/sites-enabled/default ]]; then
-		if default_site_pristine; then
-			rm -f /etc/nginx/sites-enabled/default
-			changed=yes
-			default=", стандартная страница убрана"
-		else
-			note "сайт nginx по умолчанию (/etc/nginx/sites-enabled/default) изменён или отдаёт ваши файлы — оставили его: запросы по IP сервера и к доменам без своего сайта пойдут в него"
-		fi
-	fi
 	no_site && changed=yes
 	if [[ $changed == yes ]]; then
+		nginx_test yes
+		rm -rf "${NGINX_SAVED:?}"
 		mkdir -p "${NGINX_PENDING%/*}" && touch "$NGINX_PENDING"
-		nginx_test
 		systemctl reload-or-restart nginx >/dev/null 2>&1 || die_as nginx_config "$NGINX_DOWN"
 		rm -f "$NGINX_PENDING"
 	fi
+	rm -rf "${NGINX_SAVED:?}"
 	systemctl enable --now nginx >/dev/null 2>&1 || die_as nginx_config "$NGINX_DOWN"
 	nginx_unlock
 	ok "версия скрыта, общие заголовки безопасности готовы${default}"
 }
 
+# nginx_test ГОДНЫЕ — принимает ли nginx настройки. Нет — вернуть файлы и остановиться. ГОДНЫЕ=yes — до наших
+# правок он их принимал, значит, мешают они.
 nginx_test() {
 	local out
 	out=$(nginx -t -q 2>&1) && return 0
 	local re='\[emerg\] ([0-9]+#[0-9]+: )?(.*)'
 	[[ $out =~ $re ]] && out=${BASH_REMATCH[2]}
-	die_as nginx_config "nginx не принимает настройки (${out%%$'\n'*}): исправьте названный файл, проверьте командой sudo nginx -t и запустите команду ещё раз"
+	out=${out%%$'\n'*}
+	nginx_restore
+	[[ $1 != yes ]] ||
+		die_as nginx_conflict "настройки Airlok не сочетаются с вашими настройками nginx (${out}). Мы вернули всё как было, ваших сайтов это не затронуло. Исправьте названное место и запустите команду ещё раз, а если не получится, пришлите эту строку в поддержку: https://app.airlok.ru/support"
+	die_as nginx_config "nginx не принимает настройки (${out}): исправьте названный файл, проверьте командой sudo nginx -t и запустите команду ещё раз"
 }
 
 # default_site_pristine — сайт по умолчанию такой, каким его поставил пакет nginx, и отдаёт только

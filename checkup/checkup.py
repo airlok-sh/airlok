@@ -5821,18 +5821,6 @@ def wrong_docker(server):
                    "Добавить к нему docker compose или взять отдельный сервер. Второй Docker рядом Airlok ставить не станет.")
 
 
-def nginx_conflict(server):
-    """Airlok сам пишет server_tokens на уровне http, а второй такой строки там nginx не примет. Свою строку установка пропускает, только если нашла чужую в самом nginx.conf."""
-    if not exists(server, "/etc/nginx/nginx.conf") or re.search(r"^\s*server_tokens\s", server.read("/etc/nginx/nginx.conf"), re.M):
-        return None
-    # Оборванная установка оставляет свою строку рядом с чужой.
-    ours = exists(server, "/etc/nginx/conf.d/00-airlok.conf")
-    if sum(d.name == "server_tokens" for http in nginx_config(server).tree if http.name == "http" for d in http.block or ()) <= ours:
-        return None
-    return blocker("nginx_tokens", "в настройках nginx уже есть строка server_tokens, и вместе со строкой Airlok nginx их не примет",
-                   "Найти её: `grep -rn server_tokens /etc/nginx`. Удалить ту, что стоит вне блоков `server`, и проверить `nginx -t`. Версию nginx Airlok скроет сам.")
-
-
 def install_warnings(server, version):
     def package(name):
         return seems_installed(server, name)
@@ -5927,8 +5915,6 @@ def readiness(server):
     if has_kubernetes(server):
         blockers.append(blocker("kubernetes", "на сервере работает Kubernetes: порты 80 и 443 обычно держит он, а файрвол и Docker, которые ставит Airlok, оборвут его работу",
                                 "Взять для Airlok отдельный сервер."))
-    with doubt("настройки nginx"):
-        blockers += filter(None, [nginx_conflict(server)])
     with doubt("свободна ли папка /opt/airlok"):
         if exists(server, "/opt/airlok") and ".git" not in (server.names("/opt/airlok") or [".git"]):
             blockers.append(blocker("dir_not_git", "папка /opt/airlok уже занята", "Посмотреть, что в ней, и переименовать: `mv /opt/airlok /opt/airlok.old`."))

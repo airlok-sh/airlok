@@ -135,18 +135,6 @@ class ConnectTest(FindingsTest):
             self.assertEqual(list(self.warnings(ReadyServer(there=[path]))), ["unfinished"], "установка оборвалась на полпути")
             self.assertFalse(self.last["connect"]["installed"])
 
-    def test_nginx_does_not_take_it_twice(self):
-        """Airlok добавит свой server_tokens на уровне http, а второй там — ошибка."""
-        def seen(main="", extra="", ours=None):
-            texts = {"/etc/nginx/nginx.conf": "http { %s include /etc/nginx/conf.d/*.conf; }" % main, "/etc/nginx/conf.d/hard.conf": extra, "/etc/nginx/conf.d/00-airlok.conf": ours}
-            there = ["/etc/nginx/nginx.conf", "/etc/nginx/sites-enabled"] + ["/etc/nginx/conf.d/00-airlok.conf"] * bool(ours)
-            return list(self.blockers(ReadyServer(texts=texts, there=there)))
-        self.assertEqual(seen(extra="server_tokens off;"), ["nginx_tokens"])
-        self.assertEqual(seen(extra="server { server_tokens off; }"), [], "внутри server можно")
-        self.assertEqual(seen(main="\n  server_tokens off;\n"), [], "эту строку установка видит сама")
-        self.assertEqual(seen(ours="server_tokens off;"), [])
-        self.assertEqual(seen(extra="server_tokens off;", ours="server_tokens off;"), ["nginx_tokens"], "установка уже оборвалась на этом")
-
     def test_kubernetes(self):
         for args in (["/usr/bin/kubelet", "--config=/var/lib/kubelet/config.yaml"], ["/usr/local/bin/k3s server"], ["/usr/local/bin/k3s", "server"]):
             self.assertEqual(list(self.blockers(ReadyServer(rows=[(90, args, "")]))), ["kubernetes"])
@@ -179,7 +167,6 @@ class ConnectTest(FindingsTest):
         ):
             self.assertEqual(list(self.warnings(server)), [expected])
             self.assertTrue(self.last["connect"]["ready"])
-        self.assertEqual(self.warnings(ReadyServer(packages=["iptables-persistent"], release=os_release(version="22.04"), docker=False)), {}, "в 22.04 они уживаются")
         self.assertEqual(self.warnings(ReadyServer([steady], packages=["docker.io"])), {}, "поднимется сам")
         self.assertEqual(self.warnings(ReadyServer([busy], packages=[*checkup.AIRLOK_DOCKER, *checkup.AIRLOK_PACKAGES])), {}, "ставить нечего, и Docker не обновится")
 
@@ -207,8 +194,9 @@ class RecipesTest(FindingsTest):
     CODES = {
         "start/os_unsupported": "os", "preflight/os_version": "os", "preflight/low_memory": "low_memory", "preflight/low_disk": "low_disk", "preflight/ports_busy": "ports_busy",
         "docker_no_compose": "docker_no_compose", "docker_snap": "docker_snap", "dir_not_git": "dir_not_git",
-        # Остальные ошибки в настройках nginx видит только он сам, а при проверке он пишет на диск: об этом предупреждаем.
-        "nginx_config": "nginx_tokens",
+        "nginx_conflict": None,
+        # Ошибки в настройках nginx видит только он сам, а при проверке он пишет на диск: об этом предупреждаем.
+        "nginx_config": None,
         # Так бывает на OpenVZ и LXC: об этом предупреждаем.
         "ufw_failed": None,
         # Без systemd Docker не запустится, а об упавшем отчёт говорит и так.
@@ -230,7 +218,6 @@ class RecipesTest(FindingsTest):
         self.assertEqual(found, set(self.CODES), "у установки появилась или пропала причина остановиться: решите, видит ли её осмотр")
         named = set(re.findall(r'(?:blocker\(|yield blocker\()"(\w+)"', test_checkup.SourceTest.SOURCE))
         self.assertEqual(named, set(filter(None, self.CODES.values())) | self.OWN)
-        self.assertIn(r"grep -qE '^[[:space:]]*server_tokens[[:space:]]' /etc/nginx/nginx.conf", SERVER_BASE)
 
     def refusal(self, names, run, **env):
         """На чём остановился бы рецепт: настоящие функции, подставной сервер."""

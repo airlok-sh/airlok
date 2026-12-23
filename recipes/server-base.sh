@@ -12,7 +12,7 @@
 #   server-base.sh letsencrypt [EMAIL] — выпускать для сайтов сертификаты Let's Encrypt
 #   server-base.sh apt-install ЧТО ПАКЕТ… — поставить пакеты, дождавшись занятого apt
 #
-# AIRLOK_FIREWALL=off — при первой установке не включать ufw (опция --no-firewall установщика).
+# AIRLOK_FIREWALL=off — не ставить и не включать ufw (опция --no-firewall установщика).
 
 source "$(dirname "$0")/lib.sh"
 
@@ -31,11 +31,76 @@ APT_LOCK_WAIT=${AIRLOK_APT_LOCK_WAIT:-600}
 # ставит и install.sh, когда ставит git, и ежедневное обновление списков самой Ubuntu.
 APT_STAMPS=(/var/lib/airlok/apt-lists.stamp /var/lib/apt/periodic/update-success-stamp)
 APT_FRESH_MINUTES=10
+NGINX_WHY="посмотрите причину (sudo journalctl -u nginx -n 20), исправьте"
 
 # Сервер уже готовили раньше: так повторный запуск узнаётся без новых флагов, ведь update.sh
 # прежней версии вызывает server-base.sh по-старому.
 installed_before() {
-	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e $DASHBOARD_CONF || -e $SERVER_CONF ]]
+	# Одна строка FIREWALL=off — ещё не установка: её человек пишет сам, когда отказывается от ufw.
+	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e $DASHBOARD_CONF ]] || grep -qsvx 'FIREWALL=off' "$SERVER_CONF"
+}
+
+# iptables_package — пакет, который возвращает правила человека после перезагрузки. С Ubuntu 24.04 apt удаляет его,
+# когда ставит ufw.
+iptables_package() {
+	local p
+	[[ $OS_VERSION != 22.04 ]] || return 1
+	for p in iptables-persistent netfilter-persistent; do
+		pkg_installed "$p" || continue
+		echo "$p"
+		return 0
+	done
+	return 1
+}
+
+# check_firewall — не пропадут ли правила человека. Что делать с ними, решает он сам.
+check_firewall() {
+	local kept
+	[[ ${AIRLOK_FIREWALL:-} != off ]] && ! grep -qsx 'FIREWALL=off' /etc/airlok/server.env && kept=$(iptables_package) || return 0
+	die "ваши правила файрвола хранит ${kept}, а Airlok ставит ufw: вместе они не работают, и после перезагрузки ваши правила пропали бы. Оставить свои правила: выполните sudo mkdir -p /etc/airlok && echo FIREWALL=off | sudo tee -a /etc/airlok/server.env, проверьте, что порты 80 и 443 открыты, и запустите команду ещё раз. Перейти на ufw: сохраните копию /etc/iptables, выполните sudo apt-get remove iptables-persistent netfilter-persistent, перезагрузите сервер и запустите команду ещё раз. Установщик откроет в ufw все порты, которые слушают не только на localhost, поэтому базы и панели заранее привяжите к 127.0.0.1"
+}
+
+# docker_ports — порты, которые контейнеры открыли не только на localhost: Docker пускает к ним мимо ufw.
+docker_ports() {
+	ss -H -tulnp | awk '/"docker(-proxy|d)"/ && $5 !~ /^(127\.|\[::1\])/ { n = split($5, a, ":"); print a[n] "/" $1 }' | sort -un
+}
+
+# web_ports_busy — кто, кроме nginx, слушает 80 и 443: строки ss.
+web_ports_busy() { ss -H -tlnp '( sport = :80 or sport = :443 )' | grep -v nginx || true; }
+
+# port_busy СТРОКИ_SS — чем занят порт. Контейнер с автозапуском Docker поднял бы снова, поэтому одного docker stop мало.
+# Без docker-proxy порт держит сам dockerd, а остановленную задачу Swarm через несколько секунд запускает заново.
+port_busy() {
+	local port service
+	port=$(awk '/"docker(-proxy|d)"/{n=split($4, a, ":"); print a[n]; exit}' <<<"$1")
+	if [[ -z $port ]]; then
+		echo "порты 80/443 заняты не nginx: $1"
+		return
+	fi
+	service=$(swarm_service "$port")
+	if swarm_worker && [[ -n $service || -z $(docker ps -q --filter "publish=$port" 2>/dev/null) ]]; then
+		echo "порт ${port} нужен сайтам Airlok, но его занимает служба Docker Swarm${service:+ ${service}}. Остановить её можно только на управляющем сервере Swarm: найдите её там командой sudo docker service ls и, если она не нужна, остановите: sudo docker service scale ${service:-ИМЯ}=0, а если команда ответит ошибкой, удалите службу: sudo docker service rm ${service:-ИМЯ}. Через полминуты, когда порт освободится, запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+		return
+	fi
+	if [[ -n $service ]]; then
+		echo "порт ${port} нужен сайтам Airlok, но его занимает служба Docker Swarm ${service}. Если она не нужна, остановите её: sudo docker service scale ${service}=0, а если команда ответит ошибкой, удалите службу: sudo docker service rm ${service}. Через полминуты, когда порт освободится, запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+		return
+	fi
+	echo "порт ${port} нужен сайтам Airlok, но его занимает контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, выключите, чтобы сам не поднялся: sudo docker update --restart no ИМЯ, затем sudo docker stop ИМЯ. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+}
+
+# swarm_worker — сервер в Swarm, но не управляющий: командовать службами с него нельзя, а о порте, который Swarm открыл
+# на всех серверах сразу, Docker здесь молчит.
+swarm_worker() { [[ $(docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null) == "active false" ]]; }
+
+# swarm_service ПОРТ — служба Swarm, которая его публикует. Метка контейнера выручает на рабочем узле, если служба
+# открывает порт только там, где запущена.
+swarm_service() {
+	{
+		docker service ls -q | xargs -r docker service inspect \
+			--format "{{\$name := .Spec.Name}}{{range .Endpoint.Ports}}{{if and (eq .PublishedPort $1) (eq .Protocol \"tcp\")}}{{println \$name}}{{end}}{{end}}"
+		docker ps --filter "publish=$1" --format '{{.Label "com.docker.swarm.service.name"}}'
+	} 2>/dev/null | awk 'NF && !found {print; found = 1}' || true
 }
 
 preflight() {
@@ -43,21 +108,23 @@ preflight() {
 	local os mem disk
 	os=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")
 	[[ $os == ubuntu-22.04 || $os == ubuntu-24.04 || $os == ubuntu-26.04 ]] || die "рецепт проверен только на Ubuntu 22.04, 24.04 и 26.04, здесь ${os}"
+	OS_VERSION=${os#ubuntu-}
 	disk=$(df -Pm / | awk 'NR==2{print $4}')
 	# Обновление агента не должно падать оттого, что сервер с тех пор обжили: место кончается,
 	# а на 443 встал VPN.
 	if [[ $FIRST_RUN == no ]]; then
 		((disk >= 5000)) || note "на диске свободно ${disk} МБ: сборкам и копиям базы может не хватить места"
-		ok "Ubuntu ${os#ubuntu-}, ${disk} МБ на диске"
+		ok "Ubuntu ${OS_VERSION}, ${disk} МБ на диске"
 		return
 	fi
 	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
 	((mem >= 700)) || die "нужно хотя бы 1 ГБ памяти, здесь ${mem} МБ"
 	((disk >= 5000)) || die "нужно хотя бы 5 ГБ свободного места, здесь ${disk} МБ"
 	local busy
-	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' | grep -v nginx || true)
-	[[ -z $busy ]] || die "порты 80/443 заняты не nginx: ${busy}"
-	ok "Ubuntu ${os#ubuntu-}, ${mem} МБ памяти, ${disk} МБ на диске"
+	busy=$(web_ports_busy)
+	[[ -z $busy ]] || die "$(port_busy "$busy")"
+	check_firewall
+	ok "Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
 }
 
 # apt_install ЧТО ПАКЕТ… — на только что арендованном сервере apt часто занят автообновлениями.
@@ -98,7 +165,8 @@ apt_lists_fresh() {
 	return 1
 }
 
-pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) == ii* ]]; }
+# Установленный пакет, который человек заморозил через apt-mark hold, помечен hi.
+pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) == [hi]i* ]]; }
 apt_candidate() { [[ $(apt-cache policy "$1" 2>/dev/null) =~ Candidate:\ [^\(] ]]; }
 
 # docker_packages — какие пакеты Docker ставить (DOCKER_PKGS) и что о нём сказать (DOCKER_NOTE).
@@ -135,20 +203,31 @@ docker_packages() {
 	DOCKER_NOTE="Docker оставлен как был"
 }
 
+# needs_ufw — ставить ли ufw. Не ставим, если от него отказались или если на уже настроенном сервере правила с тех
+# пор хранит другой пакет: ufw его удалил бы.
+needs_ufw() {
+	[[ ${AIRLOK_FIREWALL:-} != off && $(conf_value "$SERVER_CONF" FIREWALL) != off ]] && ! iptables_package >/dev/null
+}
+
 packages() {
 	step "Пакеты и обновления"
 	docker_packages
-	local pkgs=("${DOCKER_PKGS[@]}" nginx ufw fail2ban unattended-upgrades python3-yaml openssl rsync) p missing=0
+	local pkgs=("${DOCKER_PKGS[@]}" nginx fail2ban unattended-upgrades python3-yaml openssl rsync) p absent=() names="nginx, fail2ban"
+	if needs_ufw; then
+		pkgs+=(ufw)
+		names="nginx, ufw, fail2ban"
+	fi
 	for p in "${pkgs[@]}"; do
-		pkg_installed "$p" || missing=1
+		pkg_installed "$p" || absent+=("$p")
 	done
 	# Всё уже стоит — apt не трогаем: обновление агента не должно каждый раз скачивать списки пакетов.
 	# Новые версии этих пакетов ставят автообновления безопасности и обновление системы из дашборда.
-	if ((missing)); then
-		apt_install пакеты "${pkgs[@]}"
-		ok "${DOCKER_NOTE}, nginx, ufw, fail2ban установлены"
+	# Просим только недостающие: замороженный через apt-mark hold рядом с ними apt принял бы за попытку его обновить.
+	if ((${#absent[@]})); then
+		apt_install пакеты "${absent[@]}"
+		ok "${DOCKER_NOTE}, ${names} установлены"
 	else
-		ok "${DOCKER_NOTE}, nginx, ufw, fail2ban уже установлены"
+		ok "${DOCKER_NOTE}, ${names} уже установлены"
 	fi
 
 	if write_if_changed /etc/apt/apt.conf.d/20auto-upgrades 0644 <<'EOF'; then
@@ -263,7 +342,7 @@ hub_check() {
 # включён, off — выключен.
 firewall() {
 	step "Файрвол"
-	local state ports port
+	local state ports port enable theirs containers
 	state=$(conf_value "$SERVER_CONF" FIREWALL)
 	if [[ $(ufw status 2>/dev/null) == "Status: active"* ]]; then
 		ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports)
@@ -275,8 +354,23 @@ firewall() {
 	fi
 	if [[ -n $state || $FIRST_RUN == no || ${AIRLOK_FIREWALL:-} == off ]]; then
 		conf_set "$SERVER_CONF" FIREWALL off
+		# Порт SSH — первым и настоящий: включённый ufw закрывает всё, что не разрешили до него. Остальные порты только
+		# называем: базу, которую закрывают правила человека, готовая команда открыла бы всему интернету.
+		ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports)
+		enable=$(sed 's/.*/sudo ufw allow & \&\&/' <<<"$ports" | tr '\n' ' ')"sudo ufw enable"
+		containers=$(docker_ports | grep -vxF "$ports" || true)
+		theirs=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports --listening | grep -vxF "${ports}"$'\n'"${containers:-нет}" | paste -sd ' ' || true)
+		[[ -z $theirs ]] || theirs=". Остальное ufw закроет, а сейчас слушают ещё ${theirs// /, }: те, что нужны снаружи, откройте до включения (sudo ufw allow ПОРТ)"
+		[[ -z $containers ]] || theirs+=". Порты контейнеров (${containers//$'\n'/, }) ufw не закрывает: если снаружи они не нужны, привяжите их к 127.0.0.1"
+		if ! command -v ufw >/dev/null; then
+			ok "ufw на сервере нет, Airlok его не ставит"
+			note "сайтам нужны открытые порты 80 и 443: если у вас другой файрвол, проверьте, что он их пропускает"
+			# Совет поставить ufw удалил бы пакет, который хранит правила человека.
+			iptables_package >/dev/null || note "если файрвола нет совсем, включите ufw: sudo apt-get install -y ufw && ${enable}${theirs}"
+			return
+		fi
 		ok "ufw выключен, Airlok его не включает"
-		note "включить: сначала разрешите нужные порты (sudo ufw allow ПОРТ/tcp), затем sudo ufw enable"
+		note "включить: ${enable}${theirs}"
 		return
 	fi
 	ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports --listening)
@@ -309,42 +403,103 @@ bruteforce() {
 	fi
 }
 
+# Файлы nginx, которые правит web. Сайты приложений дописывает nginx-uploads.
+nginx_files() {
+	printf '/etc/nginx/%s\n' conf.d/00-airlok.conf conf.d/airlok-log.conf conf.d/zz-airlok-sites.conf \
+		snippets/airlok-security-headers.conf sites-enabled/default
+	compgen -G '/etc/nginx/sites-available/airlok-*.conf' || true
+}
+
+# nginx_save — запомнить файлы. Отсюда и до nginx_keep их возвращает любой выход, в том числе по сигналу: иначе
+# повторный запуск принял бы недоделанное за настройки человека. Без своего перехвата bash не дождался бы запущенной
+# команды, и она правила бы файлы уже после возврата.
+nginx_save() {
+	local f
+	NGINX_SAVED=$(mktemp -d)
+	while read -r f; do
+		[[ -e $f || -L $f ]] || continue
+		mkdir -p "$NGINX_SAVED${f%/*}"
+		cp -a "$f" "$NGINX_SAVED$f"
+	done < <(nginx_files)
+	trap nginx_restore EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 141' PIPE
+	trap 'exit 143' TERM
+}
+
+# nginx_keep сначала снимает перехваты: сигнал посреди удаления копии вызвал бы возврат по пустой копии, и он стёр бы
+# сайты как «появившиеся».
+nginx_keep() {
+	trap - EXIT HUP INT PIPE TERM
+	rm -rf "${NGINX_SAVED:?}"
+}
+
+# nginx_restore трогает только изменившееся и подменяет файл целиком: оборвись она, сайт не останется без файла.
+nginx_restore() {
+	trap '' HUP INT PIPE TERM
+	local f saved tmp lost=no
+	while read -r f; do
+		saved=$NGINX_SAVED$f tmp=${f%/*}/.airlok-restore
+		if [[ ! -e $saved && ! -L $saved ]]; then
+			rm -f "$f"
+		elif ! same_file "$saved" "$f"; then
+			rm -f "$tmp"
+			{ cp -a "$saved" "$tmp" && mv -f "$tmp" "$f"; } || lost=yes
+		fi
+	done < <(nginx_files)
+	if [[ $lost == yes ]]; then
+		echo "не удалось вернуть прежние файлы nginx, их копия: ${NGINX_SAVED}/etc/nginx" >&2
+		trap - EXIT HUP INT PIPE TERM
+		return
+	fi
+	nginx_keep
+}
+
+same_file() {
+	if [[ -L $1 || -L $2 ]]; then
+		[[ -L $1 && -L $2 && $(readlink "$1") == "$(readlink "$2")" ]]
+	else
+		cmp -s "$1" "$2"
+	fi
+}
+
+# nginx_before — сервер настраивали и раньше: обновление агента из-за nginx не останавливаем, на сервере могут
+# работать одни боты.
+nginx_before() { [[ -e $NGINX_SAVED/etc/nginx/snippets/airlok-security-headers.conf ]]; }
+
+# nginx_up — запустить nginx, если он не работает. По коду enable --now не судим: в Ubuntu 24.04 он нулевой и тогда,
+# когда служба не поднялась.
+nginx_up() {
+	systemctl enable --now nginx >/dev/null 2>&1 || true
+	systemctl is-active --quiet nginx
+}
+
+# nginx_heal — не наша ли строка мешает nginx: прежние версии ставили server_tokens рядом с такой же
+# строкой человека. Помогло — файл уже не вернётся.
+nginx_heal() {
+	local own=/etc/nginx/conf.d/00-airlok.conf
+	[[ -e $own ]] || return 1
+	rm -f "$own"
+	if nginx -t -q 2>/dev/null; then
+		rm -f "$NGINX_SAVED$own"
+		return 0
+	fi
+	cp -a "$NGINX_SAVED$own" "$own"
+	return 1
+}
+
+# web не ломает nginx, который работал до неё: если он не принял наши правки, файлы возвращаются как были.
 web() {
 	step "nginx"
-	local changed=no
+	local changed=no sound=no default="" tokens=/etc/nginx/conf.d/00-airlok.conf
 	nginx_lock
-	# В nginx.conf из Ubuntu 26.04 уже стоит server_tokens build, и вторую такую директиву
-	# на уровне http nginx не примет. Сам nginx.conf не правим: изменённый пакетный конфиг
-	# останавливает автообновления nginx. Версию тогда прячет сниппет в каждом server.
-	if grep -qE '^[[:space:]]*server_tokens[[:space:]]' /etc/nginx/nginx.conf; then
-		if [[ -e /etc/nginx/conf.d/00-airlok.conf ]]; then
-			rm -f /etc/nginx/conf.d/00-airlok.conf
-			changed=yes
-		fi
-	else
-		write_if_changed /etc/nginx/conf.d/00-airlok.conf 0644 <<'EOF' && changed=yes
-server_tokens off;
-EOF
+	nginx_save
+	if nginx -t -q 2>/dev/null; then
+		sound=yes
+	elif nginx_heal; then
+		sound=yes changed=yes
 	fi
-	ensure_log_format && changed=yes
-	write_if_changed /etc/nginx/snippets/airlok-security-headers.conf 0644 <<'EOF' && changed=yes
-server_tokens off;
-add_header X-Content-Type-Options nosniff always;
-add_header X-Frame-Options SAMEORIGIN always;
-add_header Referrer-Policy strict-origin-when-cross-origin always;
-EOF
-	# Сайты, опубликованные раньше, получают запрет ссылок в загрузках без новой публикации.
-	local sites="" rc=0
-	sites=$(python3 "$RECIPES_DIR/serverbase.py" nginx-uploads) || rc=$?
-	case $rc in
-	0)
-		changed=yes
-		ok "загрузки сайтов ${sites} больше не отдаются по ссылкам на чужие файлы"
-		;;
-	10) ;;
-	*) note "запрет ссылок в загрузках заработает после следующей публикации сайтов" ;;
-	esac
-	local default=""
 	if [[ -e /etc/nginx/sites-enabled/default ]]; then
 		if default_site_pristine; then
 			rm -f /etc/nginx/sites-enabled/default
@@ -354,13 +509,144 @@ EOF
 			note "сайт nginx по умолчанию (/etc/nginx/sites-enabled/default) изменён или отдаёт ваши файлы — оставили его: запросы по IP сервера и к доменам без своего сайта пойдут в него"
 		fi
 	fi
-	if [[ $changed == yes ]]; then
-		nginx -t -q
-		systemctl reload nginx
+	ensure_log_format && changed=yes
+	write_if_changed /etc/nginx/snippets/airlok-security-headers.conf 0644 <<'EOF' && changed=yes
+server_tokens off;
+add_header X-Content-Type-Options nosniff always;
+add_header X-Frame-Options SAMEORIGIN always;
+add_header Referrer-Policy strict-origin-when-cross-origin always;
+EOF
+	# Обновление агента не должно падать оттого, что человек как раз правит свои настройки.
+	if [[ $sound == no ]] && nginx_before && ! nginx -t -q 2>/dev/null; then
+		nginx_restore
+		if nginx_up; then
+			note "в настройках nginx ошибка, поэтому их не трогали. Сайты пока работают на прежних, но после перезапуска не откроются: найдите её командой sudo nginx -t и исправьте"
+		else
+			note "в настройках nginx ошибка, поэтому их не трогали. nginx не работает, и сайты не открываются: найдите ошибку командой sudo nginx -t, исправьте и запустите его: sudo systemctl start nginx"
+		fi
+		nginx_unlock
+		return
 	fi
-	systemctl enable --now nginx >/dev/null 2>&1
+	# Непринятые настройки nginx -T не покажет, а дальше решаем по ним.
+	[[ $changed == no ]] || nginx_test "$sound"
+	# Вторую server_tokens на уровне http nginx не примет, а в nginx.conf из Ubuntu 26.04 она уже есть.
+	# Чужую строку не трогаем: версию тогда прячет сниппет в каждом server. Сам nginx.conf не правим:
+	# изменённый пакетный конфиг останавливает автообновления nginx.
+	if [[ ! -e $tokens ]] && ! nginx -T 2>/dev/null | python3 "$RECIPES_DIR/serverbase.py" nginx-has server_tokens; then
+		write_if_changed "$tokens" 0644 <<<"server_tokens off;" || true
+		# Из-за одной этой строки установку не останавливаем.
+		if nginx -t -q 2>/dev/null; then changed=yes; else rm -f "$tokens"; fi
+	fi
+	# Сайты, опубликованные раньше, получают запрет ссылок в загрузках без новой публикации.
+	# Вывод — в файл: команды внутри $(…) bash при сигнале не ждёт, и она правила бы сайты уже после возврата файлов.
+	local rc=0
+	python3 "$RECIPES_DIR/serverbase.py" nginx-uploads >"$NGINX_SAVED/uploads" || rc=$?
+	case $rc in
+	0)
+		changed=yes
+		ok "загрузки сайтов $(<"$NGINX_SAVED/uploads") больше не отдаются по ссылкам на чужие файлы"
+		;;
+	10) ;;
+	*) note "запрет ссылок в загрузках заработает после следующей публикации сайтов" ;;
+	esac
+	nginx_sites && changed=yes
+	[[ $changed == no ]] || nginx_test yes
+	if { [[ $changed == yes ]] && ! systemctl reload-or-restart nginx >/dev/null 2>&1; } || ! nginx_up; then
+		nginx_before || die "nginx не запускается: ${NGINX_WHY} и запустите команду ещё раз"
+		nginx_keep
+		nginx_unlock
+		note "nginx не запустился или не перечитал настройки, сайты могут не открываться: ${NGINX_WHY} и выполните sudo systemctl restart nginx"
+		return
+	fi
+	nginx_keep
 	nginx_unlock
 	ok "версия скрыта, общие заголовки безопасности готовы${default}"
+}
+
+# nginx_sites — читает ли nginx сайты из sites-enabled. У nginx с nginx.org такой папки нет: заводим её и подключаем
+# своим файлом только сайты Airlok, а nginx.conf не трогаем. Файл читается последним, чтобы запросы без своего сайта,
+# как и раньше, получал сайт человека. Возвращает 0, если настройки изменились.
+nginx_sites() {
+	local conf=/etc/nginx/conf.d/zz-airlok-sites.conf helper=$RECIPES_DIR/serverbase.py dump user changed=1
+	dump=$(nginx -T 2>/dev/null) || nginx_test yes
+	if ! python3 "$helper" nginx-reads /etc/nginx/conf.d/airlok-log.conf <<<"$dump"; then
+		local missing="nginx не читает папку /etc/nginx/conf.d, а в ней общие настройки сайтов Airlok. Добавьте в /etc/nginx/nginx.conf внутри блока http строку include /etc/nginx/conf.d/*.conf;"
+		if nginx_before; then
+			note "$missing"
+			return 1
+		fi
+		die "${missing} и запустите команду ещё раз"
+	fi
+	# Эту папку тоже заводит пакет Ubuntu, а в ней Let's Encrypt проверяет домен. По одной: родительскую install -d из
+	# Ubuntu 26.04 создал бы по umask.
+	local dir
+	for dir in /var/www /var/www/html; do [[ -d $dir ]] || install -d -m 755 "$dir"; done
+	# Нужны публикации, даже если папку в nginx.conf подключил сам человек.
+	mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+	# Загрузки приложений открыты группе www-data, а nginx с nginx.org работает под своим пользователем.
+	user=$(awk '$1 == "user" { sub(/;.*/, "", $2); print $2; exit }' <<<"$dump")
+	if [[ $user == nginx && " $(id -nG nginx 2>/dev/null) " != *" www-data "* ]]; then
+		if usermod -aG www-data nginx; then
+			changed=0
+		else
+			note "nginx не сможет отдавать загруженные файлы: добавьте его в группу (sudo usermod -aG www-data nginx) и перезапустите"
+		fi
+	fi
+	# Подключил ли папку сам человек: наш файл прочёл бы те же сайты раньше его сайта. Без нашего файла это видно по
+	# опубликованным сайтам, а если их ещё нет или он уже стоит — по строкам include. С цифры имя приложения не
+	# начинается: строка одного сайта за всю папку не сойдёт.
+	if { [[ ! -e $conf ]] && python3 "$helper" nginx-reads /etc/nginx/sites-enabled/airlok-*.conf <<<"$dump"; } ||
+		python3 "$helper" nginx-includes /etc/nginx/sites-{enabled,available}/airlok-0.conf <<<"$dump"; then
+		[[ -e $conf ]] || return "$changed"
+		rm -f "$conf"
+		return 0
+	fi
+	if [[ ! -e $conf ]]; then
+		nginx_old_sites || return "$changed"
+		local late
+		late=$(python3 "$helper" nginx-late "$conf" <<<"$dump")
+		[[ -z $late ]] ||
+			note "запросы по IP сервера и по доменам без своего сайта будет получать сайт Airlok: ваши сайты в ${late} nginx читает позже. Чтобы их получал ваш сайт, добавьте в его строку listen слово default_server"
+	fi
+	write_if_changed "$conf" 0644 <<<"include /etc/nginx/sites-enabled/airlok-*.conf;" || return "$changed"
+	# В папке могли остаться сайты, которые nginx до сих пор не читал, в том числе негодные.
+	if nginx_before && ! nginx -t -q 2>/dev/null; then
+		rm -f "$conf"
+		note "сайты Airlok не подключены: nginx не принял один из файлов /etc/nginx/sites-enabled/airlok-*.conf. Уберите лишний и обновите агента ещё раз"
+		return "$changed"
+	fi
+	ok "сайты Airlok подключены отдельным файлом ${conf}, nginx.conf не тронут"
+}
+
+# nginx_old_sites — можно ли подключить сайты Airlok, которые nginx до сих пор не читал: человек мог за это время
+# устроиться без них. Берёт dump и helper из nginx_sites.
+nginx_old_sites() {
+	compgen -G '/etc/nginx/sites-enabled/airlok-*.conf' >/dev/null || return 0
+	# Занятый порт nginx -t ошибкой не считает, а при следующем запуске nginx не поднялся бы вовсе, вместе с сайтами
+	# человека.
+	local busy site domain other
+	busy=$(web_ports_busy)
+	if [[ -n $busy ]]; then
+		note "сайты Airlok не подключены к nginx: порт 80 или 443 занимает другая программа (${busy%%$'\n'*}). Освободите его и обновите агента ещё раз"
+		return 1
+	fi
+	while IFS=$'\t' read -r site domain other; do
+		rm -f "$site"
+		note "домен ${domain} обслуживает ваш сайт nginx ${other}, поэтому сайт Airlok на нём не подключён. Чтобы открывалось приложение, отключите свой сайт и выполните: sudo ln -s /etc/nginx/sites-available/${site##*/} ${site} && sudo systemctl reload nginx"
+	done < <(python3 "$helper" nginx-taken /etc/nginx/sites-enabled/airlok-*.conf <<<"$dump")
+}
+
+# nginx_test ГОДНЫЕ — принимает ли nginx настройки. Нет — остановиться, файлы вернёт nginx_restore. ГОДНЫЕ=yes — до
+# наших правок он их принимал, значит, мешают они.
+nginx_test() {
+	local out
+	out=$(nginx -t -q 2>&1) && return 0
+	local re='\[emerg\] ([0-9]+#[0-9]+: )?(.*)'
+	[[ $out =~ $re ]] && out=${BASH_REMATCH[2]}
+	out=${out%%$'\n'*}
+	[[ $1 != yes ]] ||
+		die "настройки Airlok не сочетаются с вашими настройками nginx (${out}). Мы вернули всё как было, ваших сайтов это не затронуло. Исправьте названное место и запустите команду ещё раз, а если не получится, пришлите эту строку в поддержку: https://app.airlok.ru/support"
+	die "nginx не принимает настройки (${out}): исправьте названный файл, проверьте командой sudo nginx -t и запустите команду ещё раз"
 }
 
 # default_site_pristine — сайт по умолчанию такой, каким его поставил пакет nginx, и отдаёт только

@@ -10,9 +10,11 @@ import io
 import json
 import os
 import re
+import signal
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -29,11 +31,11 @@ serverbase = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(serverbase)
 
 
-def func(*names):
+def func(*names, src=SRC):
     """Текст функций server-base.sh: многострочных и в одну строку."""
     out = []
     for name in names:
-        m = re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, SRC, re.M | re.S) or re.search(r"^%s\(\) \{.*\}\n" % name, SRC, re.M)
+        m = re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S) or re.search(r"^%s\(\) \{.*\}\n" % name, src, re.M)
         out.append(m.group(0))
     return "\n".join(out)
 
@@ -190,6 +192,102 @@ class InstallGitTest(AptCase):
         self.assertEqual(len(self.called()), 1)
 
 
+class PreflightTest(AptCase):
+    """Проверки до установки: подходит ли сервер."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.dirname(self.bin)
+        self.os_release("24.04")
+        self.put("meminfo", "MemTotal: %d kB\n" % (2000 * 1024))
+        self.fake("df", "printf 'Filesystem 1M Used Available\\n/dev/sda 1 1 20000 1 /\\n'")
+        self.fake("ss", "exit 0")
+        self.fake("dpkg-query", '[[ $3 == "${KEEPS:-}" ]] && printf "${STATE:-ii }"')
+        self.fake("docker", "exit 1")
+
+    def put(self, name, text):
+        with open(os.path.join(self.root, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def os_release(self, version):
+        self.put("os-release", 'ID=ubuntu\nVERSION_ID="%s"\n' % version)
+
+    def run_funcs(self, names, command, **env):
+        funcs = func(*names).replace("/etc/os-release", self.root + "/os-release").replace("/proc/meminfo", self.root + "/meminfo") \
+            .replace("/etc/airlok", self.root).replace("/etc/nginx", self.root)
+        script = 'source "$1"; eval "$2"; DASHBOARD_CONF=$3/dashboard.env SERVER_CONF=$3/server.env; ' + command
+        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, self.root], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
+
+    def preflight(self, first_run="yes", **env):
+        return self.run_funcs(("pkg_installed", "iptables_package", "check_firewall", "web_ports_busy", "port_busy", "swarm_worker", "swarm_service", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
+
+    def test_good_server(self):
+        out = self.preflight()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Ubuntu 24.04, 2000 МБ памяти, 20000 МБ на диске", out.stdout)
+
+    def test_busy_port(self):
+        line = 'LISTEN 0 4096 0.0.0.0:%d 0.0.0.0:* users:(("%s",pid=812,fd=4))'
+        self.fake("ss", "echo '%s'; echo '%s'" % (line % (80, "nginx"), line % (443, "docker-proxy")))
+        out = self.preflight()
+        self.assertEqual(out.returncode, 1)
+        for part in ("порт 443 ", "publish=443", "docker update --restart no ИМЯ, затем sudo docker stop ИМЯ"):
+            self.assertIn(part, out.stderr)
+        self.assertEqual(self.preflight("no").returncode, 0, "обновлению занятый порт не мешает")
+        self.fake("ss", "echo '%s'" % (line % (443, "dockerd")))
+        self.assertIn("publish=443", self.preflight().stderr, "без docker-proxy порт держит сам Docker")
+        self.fake("ss", "echo '%s'" % (line % (80, "caddy")))
+        self.assertIn("заняты не nginx", self.preflight().stderr)
+        self.fake("ss", "echo '%s'" % (line % (80, "nginx")))
+        self.assertEqual(self.preflight().returncode, 0)
+
+    def test_port_of_swarm_service(self):
+        """docker stop тут не помогает: Swarm запускает задачу заново."""
+        for holder, answer in (("docker-proxy", '[[ $1 != ps ]] || echo web'),
+                               ("dockerd", 'case "$1 $2" in "service ls") echo id1; echo id2 ;; "service inspect") [[ $* == *"PublishedPort 443"*tcp*id1*id2 ]] && echo web ;; esac')):
+            with self.subTest(holder=holder):
+                self.fake("ss", """echo 'LISTEN 0 4096 *:443 *:* users:(("%s",pid=812,fd=4))'""" % holder)
+                self.fake("docker", answer)
+                err = self.preflight().stderr
+                for part in ("порт 443 ", "Swarm web", "docker service scale web=0", "docker service rm web"):
+                    self.assertIn(part, err)
+                self.assertNotIn("docker stop", err)
+
+    def test_port_of_swarm_on_a_worker_node(self):
+        self.fake("ss", """echo 'LISTEN 0 4096 *:80 *:* users:(("dockerd",pid=812,fd=4))'""")
+        info = 'case "$*" in info*) echo "active false" ;; '
+        manager = "только на управляющем сервере"
+        self.fake("docker", info + "ps*) ;; *) exit 1 ;; esac")
+        self.assertRegex(self.preflight().stderr, "служба Docker Swarm. Остановить её можно %s.*scale ИМЯ=0" % manager)
+        self.fake("docker", info + "'ps -q'*) echo c1 ;; ps*) echo web ;; *) exit 1 ;; esac")
+        self.assertRegex(self.preflight().stderr, "служба Docker Swarm web. Остановить её можно %s.*scale web=0" % manager)
+        self.fake("docker", info + "'ps -q'*) echo c1 ;; ps*) echo ;; *) exit 1 ;; esac")
+        self.assertIn("занимает контейнер Docker", self.preflight().stderr, "обычный контейнер на том же сервере")
+
+    def test_rules_of_the_person_are_not_lost(self):
+        for package in ("iptables-persistent", "netfilter-persistent"):
+            out = self.preflight(KEEPS=package)
+            self.assertEqual(out.returncode, 1, out.stdout)
+            for part in (package, "FIREWALL=off", "/etc/iptables"):
+                self.assertIn(part, out.stderr)
+            self.assertIn(package, self.preflight(KEEPS=package, STATE="hi ").stderr, "заморожен через apt-mark hold")
+            self.assertEqual(self.preflight(KEEPS=package, STATE="rc ").returncode, 0, "удалён, остались настройки")
+            self.assertEqual(self.preflight(KEEPS=package, AIRLOK_FIREWALL="off").returncode, 0)
+            self.assertEqual(self.preflight("no", KEEPS=package).returncode, 0, "обновление агента не останавливается")
+        self.put("server.env", "FIREWALL=off\n")
+        self.assertEqual(self.preflight(KEEPS="iptables-persistent").returncode, 0, "человек уже отказался от ufw")
+        os.unlink(os.path.join(self.root, "server.env"))
+        self.os_release("22.04")
+        self.assertEqual(self.preflight(KEEPS="iptables-persistent").returncode, 0, "там ufw с ними уживается")
+
+    def test_choice_of_firewall_is_not_an_installation(self):
+        for state, want in ((None, False), ("FIREWALL=off\n", False), ("FIREWALL=airlok\n", True), ("FIREWALL=off\nLETSENCRYPT=1\n", True)):
+            if state is not None:
+                self.put("server.env", state)
+            self.assertEqual(self.run_funcs(("installed_before",), "installed_before").returncode == 0, want, state)
+
+
 OURS = {"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}, "live-restore": True}
 # daemon.json, который писал server-base.sh прежних версий.
 OLD_AIRLOK = {**OURS, "no-new-privileges": True}
@@ -312,14 +410,14 @@ class FirewallTest(AptCase):
         self.fake("systemctl", "echo inactive; exit 3")
         self.fake("ss", 'case "$*" in *-tln*) printf %%s "%s" ;; *-uln*) printf %%s "%s" ;; esac' % (SS_TCP, SS_UDP))
 
-    def run_firewall(self, first_run, active=False, state=None, **env):
+    def run_firewall(self, first_run, active=False, state=None, setup="", **env):
         with open(self.status, "w") as f:
             f.write("Status: active\n\nTo Action From\n" if active else "Status: inactive\n")
         if state:
             with open(self.conf, "w") as f:
                 f.write("LETSENCRYPT=1\nFIREWALL=%s\n" % state)
-        script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4; firewall' % PORTABLE_WRITE
-        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall"), self.conf, "yes" if first_run else "no"],
+        script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4 OS_VERSION=24.04; %s firewall' % (PORTABLE_WRITE, setup)
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "docker_ports", "pkg_installed", "iptables_package"), self.conf, "yes" if first_run else "no"],
                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
         self.assertEqual(out.returncode, 0, out.stderr)
         return out
@@ -345,12 +443,38 @@ class FirewallTest(AptCase):
         self.assertEqual(self.ufw(), [])
         self.assertEqual(self.state(), "FIREWALL=off\n")
 
+    def test_server_without_ufw(self):
+        # ufw бывает на машине, где идут тесты: рецепт не должен его увидеть.
+        no_ufw = 'ufw() { return 127; }; command() { [[ $* != "-v ufw" ]] && builtin command "$@"; };'
+        self.fake("dpkg-query", '[[ $3 == "${KEEPS:-}" ]] && printf "ii "')
+        for first_run in (True, False):
+            out = self.run_firewall(first_run, setup=no_ufw, AIRLOK_FIREWALL="off")
+            self.assertIn("ufw на сервере нет, Airlok его не ставит", out.stdout)
+            self.assertIn("80 и 443", out.stdout)
+            self.assertIn("sudo apt-get install -y ufw && sudo ufw allow 22/tcp && sudo ufw allow 2222/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && "
+                          "sudo ufw enable. Остальное ufw закроет, а сейчас слушают ещё 2053/tcp, 8443/tcp, 51820/udp: те, что нужны снаружи, откройте до включения", out.stdout)
+            self.assertEqual(self.state(), "FIREWALL=off\n")
+        out = self.run_firewall(False, setup=no_ufw, KEEPS="iptables-persistent")
+        self.assertIn("ufw на сервере нет", out.stdout)
+        self.assertNotIn("apt-get install", out.stdout, "ufw удалил бы пакет с правилами человека")
+
+    def test_ports_of_containers_are_not_promised_to_be_closed(self):
+        tcp = SS_TCP + "\nLISTEN 0 4096 0.0.0.0:5432 0.0.0.0:*\n"
+        both = ('tcp LISTEN 0 4096 0.0.0.0:5432 0.0.0.0:* users:((\\"docker-proxy\\",pid=9,fd=4))\ntcp LISTEN 0 4096 [::]:5432 [::]:* users:((\\"docker-proxy\\",pid=8,fd=4))\n'
+                'tcp LISTEN 0 4096 127.0.0.1:3100 0.0.0.0:* users:((\\"docker-proxy\\",pid=7,fd=4))\n')
+        self.fake("ss", 'case "$*" in *-tulnp*) printf %%s "%s" ;; *-tln*) printf %%s "%s" ;; *-uln*) printf %%s "%s" ;; esac' % (both, tcp, SS_UDP))
+        out = self.run_firewall(first_run=False).stdout
+        self.assertIn("Порты контейнеров (5432/tcp) ufw не закрывает", out)
+        self.assertIn("слушают ещё 2053/tcp, 8443/tcp, 51820/udp:", out)
+
     def test_update_does_not_enable_ufw_turned_off_by_human(self):
         for state in (None, "airlok"):
             out = self.run_firewall(first_run=False, state=state)
             self.assertEqual(self.ufw(), [])
             self.assertIn("FIREWALL=off\n", self.state())
             self.assertIn("не включает", out.stdout)
+            self.assertIn("включить: sudo ufw allow 22/tcp && sudo ufw allow 2222/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw enable. ", out.stdout)
+            self.assertNotIn("allow 8443", out.stdout, "порт, который закрывали правила человека, готовая команда не открывает")
         self.assertIn("LETSENCRYPT=1\n", self.state(), "другие настройки сервера остаются")
 
     def test_active_ufw_only_gets_ssh_and_web_ports(self):
@@ -361,6 +485,425 @@ class FirewallTest(AptCase):
     def test_active_ufw_keeps_recorded_state(self):
         self.run_firewall(first_run=False, active=True, state="off")
         self.assertIn("FIREWALL=off\n", self.state())
+
+
+class NginxTest(AptCase):
+    """web с подставным nginx: он, как настоящий, не принимает вторую server_tokens на уровне http и печатает настройки по -T."""
+    NGINX = """refuse() { echo "nginx: [emerg] 51#51: $1" >&2; echo 'nginx: configuration file test failed' >&2; exit 1; }
+files() {
+  echo "$ETC/nginx.conf"
+  for f in $(cat "$ETC/nginx.conf" "$ETC/conf.d/zz-airlok-sites.conf" 2>/dev/null | sed -n 's/^ *include \\(.*\\);$/\\1/p' | sed "s#^[^/]#$ETC/&#"); do
+    [ ! -f "$f" ] || echo "$f"
+  done
+}
+[ ! -e "$ETC/broken" ] || refuse "$(cat "$ETC/broken")"
+[ "$(files | xargs grep -h '^ *server_tokens' | wc -l)" -lt 2 ] || refuse '"server_tokens" directive is duplicate in '"$ETC/conf.d/hard.conf:1"
+[ "$1" != -T ] || for f in $(files); do echo "# configuration file $f:"; cat "$f"; echo; done"""
+    # enable --now в Ubuntu 24.04 (systemd 255) отвечает успехом, и когда служба не запустилась, в 22.04 и 26.04 — ошибкой.
+    SYSTEMCTL = """start() { [ -e "$ROOT/active" ] || { [ ! -e "$ROOT/port-is-busy" ] && nginx -t 2>/dev/null && : >"$ROOT/active"; }; }
+case "$1" in
+is-active) [ -e "$ROOT/active" ] || exit 3 ;;
+enable) start || exit %d ;;
+reload-or-restart) if [ -e "$ROOT/active" ]; then nginx -t 2>/dev/null; else start; fi || exit 1 ;;
+esac"""
+    CONF = "user %s;\nhttp {\n    include %s/conf.d/*.conf;\n%s}\n"
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.dirname(self.bin)
+        self.etc = os.path.join(self.root, "nginx")
+        for d in ("conf.d", "snippets", "sites-enabled"):
+            os.makedirs(os.path.join(self.etc, d))
+        self.ubuntu()
+        self.fake("nginx", "ETC=%s\n%s" % (self.etc, self.NGINX))
+        self.systemd(255)
+        self.put("../active", "")
+        self.fake("usermod", "exit 0")
+        self.fake("id", "echo nginx")
+        self.fake("ss", "exit 0")
+        self.fake("python3", '[[ $2 != nginx-uploads ]] || exit 10; exec %s "$@"' % sys.executable)
+
+    def systemd(self, version):
+        self.fake("systemctl", "ROOT=%s\n%s" % (self.root, self.SYSTEMCTL % (version != 255)))
+
+    def active(self):
+        return os.path.exists(os.path.join(self.root, "active"))
+
+    def ubuntu(self, extra=""):
+        self.put("nginx.conf", self.CONF % ("www-data", self.etc, "    include %s/sites-enabled/*;\n%s" % (self.etc, extra)))
+
+    def uploads(self, body):
+        """Что сделает nginx-uploads с сайтами."""
+        self.fake("python3", '[[ $2 != nginx-uploads ]] || { cd "%s"; %s; exit; }; exec %s "$@"' % (self.etc, body, sys.executable))
+
+    def put(self, name, text):
+        with open(os.path.join(self.etc, name), "w") as f:
+            f.write(text)
+
+    def files(self):
+        found = {}
+        for folder, _, names in os.walk(self.etc):
+            for name in names:
+                with open(os.path.join(folder, name)) as f:
+                    found[os.path.relpath(os.path.join(folder, name), self.etc)] = f.read()
+        return found
+
+    def web(self, log_format='write_if_changed /etc/nginx/conf.d/airlok-log.conf 0644 <<<"log_format airlok x;"'):
+        script = ('source "$1"; %s; CALLS=$3; nginx_lock() { echo lock >>"$CALLS"; }; nginx_unlock() { echo unlock >>"$CALLS"; }; default_site_pristine() { :; }; '
+                  'eval "$2"; NGINX_WHY="посмотрите причину"; web; [[ -z $(trap -p) ]] || die "остались перехваты сигналов"' % PORTABLE_WRITE)
+        names = [name for name in re.findall(r"^(\w+)\(\) \{", SRC, re.M) if name.startswith("nginx_")] + ["same_file", "web_ports_busy", "web"]
+        funcs = "ensure_log_format() { %s; }\n" % log_format + func(*names)
+        funcs = funcs.replace("/etc/nginx", self.etc).replace("/var/www", os.path.join(self.root, "www"))
+        open(self.calls, "w").close()
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, funcs, self.calls], capture_output=True, text=True,
+                             env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "TMPDIR": self.root})
+        self.assertEqual([name for name in os.listdir(self.root) if name.startswith("tmp")], [], "копии настроек убраны")
+        self.assertEqual(self.called()[0], "lock", "настройки правим только под замком")
+        return out
+
+    def works(self, **kwargs):
+        out = self.web(**kwargs)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.called()[-1], "unlock")
+        return out
+
+    def reverted(self, code=1, **kwargs):
+        before = self.files()
+        out = self.web(**kwargs)
+        self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+        self.assertEqual(self.files(), before, "остановились — вернули как было")
+        return out
+
+    def refused(self, *parts, **kwargs):
+        out = self.reverted(**kwargs)
+        for part in parts:
+            self.assertIn(part, out.stderr)
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called())
+
+    def test_clean_server(self):
+        self.works()
+        self.assertEqual(sorted(self.files()), ["conf.d/00-airlok.conf", "conf.d/airlok-log.conf", "nginx.conf", "snippets/airlok-security-headers.conf"])
+        self.assertIn("systemctl reload-or-restart nginx", self.called())
+        before = self.files()
+        self.works()
+        self.assertEqual(self.files(), before)
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called(), "ничего не изменилось — nginx не трогаем")
+
+    def test_rejected_config_is_explained_and_checked_again(self):
+        self.put("broken", 'unknown directive "foo" in /etc/nginx/sites-enabled/my:3')
+        for _ in range(2):
+            self.refused('не принимает настройки (unknown directive "foo" in /etc/nginx/sites-enabled/my:3)')
+        os.unlink(os.path.join(self.etc, "broken"))
+        self.works()
+
+    def test_someone_elses_server_tokens(self):
+        for where in ("conf.d/hard.conf", "nginx.conf"):
+            with self.subTest(where=where):
+                self.setUp()
+                if where == "nginx.conf":
+                    self.ubuntu("server_tokens build;\n")
+                else:
+                    self.put(where, "server_tokens off;\n")
+                theirs = self.files()[where]
+                self.works()
+                self.assertNotIn("conf.d/00-airlok.conf", self.files())
+                self.assertEqual(self.files()[where], theirs)
+
+    def test_previous_version_left_nginx_broken(self):
+        self.put("conf.d/hard.conf", "server_tokens off;\n")
+        self.put("conf.d/00-airlok.conf", "server_tokens off;\n")
+        self.works()
+        self.assertNotIn("conf.d/00-airlok.conf", self.files())
+        self.assertIn("conf.d/hard.conf", self.files())
+        self.assertIn("systemctl reload-or-restart nginx", self.called())
+
+    def test_healed_line_does_not_come_back(self):
+        self.put("conf.d/hard.conf", "server_tokens off;\n")
+        self.put("conf.d/00-airlok.conf", "server_tokens off;\n")
+        self.assertEqual(self.web(log_format="echo мешает >/etc/nginx/broken").returncode, 1)
+        self.assertNotIn("conf.d/00-airlok.conf", self.files())
+
+    def test_only_server_tokens_are_added(self):
+        self.works()
+        os.unlink(os.path.join(self.etc, "conf.d", "00-airlok.conf"))
+        self.works()
+        self.assertIn("conf.d/00-airlok.conf", self.files())
+        self.assertIn("systemctl reload-or-restart nginx", self.called())
+
+    def test_our_files_are_not_to_blame(self):
+        self.put("conf.d/hard.conf", "server_tokens off;\nserver_tokens off;\n")
+        self.put("conf.d/00-airlok.conf", "server_tokens off;\n")
+        self.refused("server_tokens")
+
+    def test_line_nginx_does_not_want(self):
+        """Разбор настроек мог ошибиться: из-за одной строки не останавливаемся."""
+        self.fake("python3", '[[ $2 != nginx-uploads && $2 != nginx-has ]] || exit 10; exec %s "$@"' % sys.executable)
+        self.put("conf.d/hard.conf", "server_tokens off;\n")
+        self.works()
+        self.assertNotIn("conf.d/00-airlok.conf", self.files())
+
+    def test_line_that_works_stays(self):
+        self.put("conf.d/00-airlok.conf", "server_tokens off;\n")
+        self.put("conf.d/hard.conf", "server { include %s/snippets/mine.conf; }\n" % self.etc)
+        self.put("snippets/mine.conf", "server_tokens off;\n")
+        self.works()
+        self.assertIn("conf.d/00-airlok.conf", self.files())
+
+    def test_update_survives_broken_settings(self):
+        self.works()
+        self.put("broken", "мешает my")
+        before = self.files()
+        out = self.works()
+        self.assertIn("в настройках nginx ошибка", out.stdout)
+        self.assertIn("Сайты пока работают на прежних", out.stdout)
+        self.assertEqual(self.files(), before)
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called())
+        self.put("conf.d/airlok-log.conf", "# прежний формат\n")
+        before = self.files()
+        self.assertIn("в настройках nginx ошибка", self.works().stdout, "новая версия хотела поменять формат лога")
+        self.assertEqual(self.files(), before)
+        os.unlink(os.path.join(self.root, "active"))
+        for version in (249, 255, 259):
+            with self.subTest(systemd=version):
+                self.systemd(version)
+                out = self.works()
+                self.assertIn("nginx не работает, и сайты не открываются", out.stdout)
+                self.assertNotIn("Сайты пока работают", out.stdout)
+
+    def test_our_edits_are_taken_back(self):
+        self.put("snippets/airlok-security-headers.conf", "# прежний\n")
+        os.symlink("../sites-available/default", os.path.join(self.etc, "sites-enabled", "default"))
+        os.makedirs(os.path.join(self.etc, "sites-available"))
+        self.put("sites-available/default", "server {}\n")
+        self.fake("nginx", 'ETC=%s\n! grep -qs плохой "$ETC/conf.d/airlok-log.conf" || { echo "nginx: [emerg] мешает log_format" >&2; exit 1; }\n%s' % (self.etc, self.NGINX))
+        self.refused("не сочетаются с вашими настройками nginx (мешает log_format)", "вернули всё как было",
+                     log_format="echo плохой >/etc/nginx/conf.d/airlok-log.conf")
+        self.assertEqual(os.readlink(os.path.join(self.etc, "sites-enabled", "default")), "../sites-available/default")
+
+    def test_changed_site_is_taken_back_and_others_are_not_touched(self):
+        os.makedirs(os.path.join(self.etc, "sites-available"))
+        self.put("sites-available/airlok-shop.conf", "# shop\n")
+        self.put("sites-available/airlok-blog.conf", "# blog\n")
+        blog = os.path.join(self.etc, "sites-available", "airlok-blog.conf")
+        untouched = os.stat(blog).st_ino
+        # TERM приходит, когда прежний файл уже пора ставить на место.
+        self.fake("cp", 'case "$2" in */tmp.*/airlok-shop.conf) kill -TERM $PPID ;; esac; exec /bin/cp "$@"')
+        self.uploads('echo "# правка" >sites-available/airlok-shop.conf; echo shop')
+        self.fake("nginx", 'ETC=%s\n! grep -q правка "$ETC/sites-available/airlok-shop.conf" || { echo "nginx: [emerg] мешает правка" >&2; exit 1; }\n%s' % (self.etc, self.NGINX))
+        self.refused("мешает правка")
+        self.assertEqual(os.stat(blog).st_ino, untouched)
+
+    def test_interrupted_step_leaves_nothing(self):
+        for signal, code in (("TERM", 143), ("INT", 130), ("HUP", 129), ("PIPE", 141)):
+            with self.subTest(signal=signal):
+                self.reverted(code, log_format="echo x >/etc/nginx/conf.d/airlok-log.conf; kill -%s $$" % signal)
+
+    def test_signal_while_the_saved_files_are_removed(self):
+        os.makedirs(os.path.join(self.etc, "sites-available"))
+        self.put("sites-available/airlok-shop.conf", "# shop\n")
+        self.works()
+        self.fake("rm", 'case "$*" in "-rf "*/tmp.*) kill -TERM $PPID ;; esac; exec /bin/rm "$@"')
+        self.reverted(-signal.SIGTERM)
+
+    def test_nginx_org_gets_a_folder_and_own_file(self):
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, ""))
+        os.rmdir(os.path.join(self.etc, "sites-enabled"))
+        theirs = self.files()["nginx.conf"]
+        self.works()
+        self.assertEqual(self.files()["nginx.conf"], theirs)
+        self.assertEqual(self.files()["conf.d/zz-airlok-sites.conf"], "include %s/sites-enabled/airlok-*.conf;\n" % self.etc)
+        self.assertTrue(os.path.isdir(os.path.join(self.etc, "sites-enabled")))
+        self.assertIn("usermod -aG www-data nginx", self.called())
+        self.fake("id", "echo nginx www-data")
+        self.put("sites-enabled/airlok-shop.conf", "# shop\n")
+        self.works()
+        self.assertIn("conf.d/zz-airlok-sites.conf", self.files(), "сайт nginx читает только через этот файл")
+        self.assertNotIn("usermod -aG www-data nginx", self.called())
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called())
+        self.ubuntu()
+        self.works()
+        self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files(), "папку подключил сам человек: дважды одни сайты не читаем")
+
+    def test_person_connected_the_folder_to_nginx_org(self):
+        self.works()
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s/sites-enabled/*;\n" % self.etc))
+        self.works()
+        self.assertIn("usermod -aG www-data nginx", self.called())
+        self.assertIn("systemctl reload-or-restart nginx", self.called(), "группу рабочие процессы получат после перечитывания")
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "www", "html")))
+
+    def test_folder_connected_in_an_unusual_way(self):
+        os.makedirs(os.path.join(self.etc, "sites-available"))
+        os.symlink("sites-enabled", os.path.join(self.etc, "sites"))
+        for mask in ("%s//sites-enabled/*" % self.etc, "%s/./sites-enabled/[^.]*" % self.etc, "%s/sites-available/*.conf" % self.etc,
+                     "%s/sites/*" % self.etc):
+            with self.subTest(mask=mask):
+                self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s;\n" % mask))
+                self.works()
+                self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files())
+
+    def test_sites_nginx_already_reads(self):
+        """По маске не понять, но опубликованный сайт nginx уже читает."""
+        self.put("sites-enabled/airlok-shop.conf", "# shop\n")
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s/sites-enabled/airlok-shop.conf;\n" % self.etc))
+        self.works()
+        self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files())
+        self.put("sites-enabled/airlok-blog.conf", "# blog\n")
+        self.works()
+        self.assertIn("conf.d/zz-airlok-sites.conf", self.files(), "второй сайт сам по себе не подключится")
+
+    def test_folder_connected_but_missing(self):
+        """Маску без папки nginx принимает, а публикации без папки некуда положить ссылку."""
+        os.rmdir(os.path.join(self.etc, "sites-enabled"))
+        for mask in ("sites-available/*.conf", "sites-enabled/*"):
+            with self.subTest(mask=mask):
+                self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s/%s;\n" % (self.etc, mask)))
+                self.works()
+                self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files())
+                for folder in ("sites-available", "sites-enabled"):
+                    self.assertTrue(os.path.isdir(os.path.join(self.etc, folder)))
+
+    def test_old_site_does_not_take_the_domain_back(self):
+        """nginx сайт Airlok не читал, и человек устроил на этом домене свой: обновление его не подменяет."""
+        os.mkdir(os.path.join(self.etc, "vhosts"))
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s/vhosts/*.conf;\n" % self.etc))
+        self.put("snippets/airlok-security-headers.conf", "# сервер настроили раньше\n")
+        self.put("vhosts/shop.conf", "server { listen 80; server_name www.example.ru shop.example.ru; }\n")
+        for name in ("shop", "blog"):
+            self.put("sites-enabled/airlok-%s.conf" % name, "server {\n    listen 80;\n    server_name %s.example.ru;\n}\n" % name)
+        out = self.works()
+        self.assertIn("домен shop.example.ru обслуживает ваш сайт nginx %s/vhosts/shop.conf" % self.etc, out.stdout)
+        self.assertIn("sudo ln -s {0}/sites-available/airlok-shop.conf {0}/sites-enabled/airlok-shop.conf".format(self.etc), out.stdout)
+        self.assertNotIn("sites-enabled/airlok-shop.conf", self.files())
+        self.assertIn("sites-enabled/airlok-blog.conf", self.files(), "остальные сайты подключаются")
+        self.assertIn("conf.d/zz-airlok-sites.conf", self.files())
+        self.assertIn("ваши сайты в %s/vhosts/shop.conf nginx читает позже" % self.etc, out.stdout)
+        self.assertNotIn("читает позже", self.works().stdout, "об этом говорим один раз")
+
+    def test_include_of_a_site_named_app(self):
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s/sites-enabled/airlok-app.conf;\n" % self.etc))
+        for name in ("app", "blog"):
+            self.put("sites-enabled/airlok-%s.conf" % name, "# %s\n" % name)
+        self.works()
+        self.assertIn("conf.d/zz-airlok-sites.conf", self.files(), "подключён один сайт, а не папка")
+
+    def test_old_sites_do_not_meet_a_busy_port(self):
+        """nginx -t занятый порт не замечает, но при следующем запуске nginx не поднялся бы вместе с сайтами человека."""
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, ""))
+        self.put("snippets/airlok-security-headers.conf", "# сервер настроили раньше\n")
+        self.put("sites-enabled/airlok-shop.conf", "# shop\n")
+        self.fake("ss", """echo 'LISTEN 0 511 *:80 users:(("nginx",pid=7,fd=6))'; echo 'LISTEN 0 4096 *:443 users:(("xray",pid=9,fd=3))'""")
+        out = self.works()
+        self.assertRegex(out.stdout, "сайты Airlok не подключены к nginx: порт 80 или 443 занимает другая программа .*xray")
+        self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files())
+        self.fake("ss", """echo 'LISTEN 0 511 *:80 users:(("nginx",pid=7,fd=6))'""")
+        self.works()
+        self.assertIn("conf.d/zz-airlok-sites.conf", self.files())
+
+    def test_conf_d_connected_by_relative_path(self):
+        self.put("nginx.conf", "user nginx;\nhttp {\n    include ./conf.d/*.conf;\n    include ./sites-enabled/*;\n}\n")
+        self.works()
+
+    def test_webroot_is_open_to_nginx(self):
+        www = os.path.join(self.root, "www", "html")
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.works()
+        for folder in (www, os.path.dirname(www)):
+            self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o755)
+        os.chmod(www, 0o700)
+        self.works()
+        self.assertEqual(stat.S_IMODE(os.stat(www).st_mode), 0o700, "права папки человека не меняем")
+
+    def test_nginx_that_does_not_read_conf_d(self):
+        self.put("nginx.conf", "user nginx;\nhttp {\n}\n")
+        self.refused("не читает папку", "внутри блока http")
+        self.put("snippets/airlok-security-headers.conf", "# сервер настроили раньше, на нём одни боты\n")
+        self.assertIn("не читает папку", self.works().stdout, "обновление агента не падает")
+
+    def test_old_sites_nginx_never_read(self):
+        """Файлы в sites-enabled остались, а nginx.conf их не подключал: негодный не останавливает обновление."""
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, ""))
+        self.put("snippets/airlok-security-headers.conf", "# сервер настроили раньше\n")
+        self.fake("nginx", 'ETC=%s\n[ ! -e "$ETC/conf.d/zz-airlok-sites.conf" ] || { echo "nginx: [emerg] cannot load certificate" >&2; exit 1; }\n%s' % (self.etc, self.NGINX))
+        self.assertIn("сайты Airlok не подключены", self.works().stdout)
+        self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files())
+        os.unlink(os.path.join(self.etc, "snippets", "airlok-security-headers.conf"))
+        self.refused("не сочетаются с вашими настройками nginx (cannot load certificate)")
+
+    def test_dead_nginx_is_explained(self):
+        for version in (249, 255, 259):
+            with self.subTest(systemd=version):
+                self.setUp()
+                self.systemd(version)
+                os.unlink(os.path.join(self.root, "active"))
+                self.put("../port-is-busy", "")
+                self.assertIn("nginx не запускается", self.reverted().stderr)
+                self.assertIn("nginx не запускается", self.reverted().stderr, "повторная установка — ещё не обновление")
+                os.unlink(os.path.join(self.root, "port-is-busy"))
+                self.works()
+                os.unlink(os.path.join(self.root, "active"))
+                self.works()
+                self.assertTrue(self.active(), "остановленный nginx запускаем")
+                os.unlink(os.path.join(self.root, "active"))
+                self.put("../port-is-busy", "")
+                out = self.works()
+                self.assertIn("nginx не запустился", out.stdout, "обновление агента не падает")
+                self.assertNotIn("готовы", out.stdout)
+
+
+class HttpDirectivesTest(unittest.TestCase):
+    def has(self, text, *args, cmd="nginx-has", path="/etc/nginx/conf.d/my.conf"):
+        out = subprocess.run([sys.executable, os.path.join(RECIPES, "serverbase.py"), cmd, *args], capture_output=True, text=True,
+                             input="# configuration file %s:\n%s\n" % (path, text))
+        self.assertIn(out.returncode, (0, 10), out.stderr)
+        return out.returncode == 0
+
+    def test_only_http_level_counts(self):
+        for text, want in (
+            ("server_tokens off;", True), ("http { gzip on; server_tokens build; }", True), ("  server_tokens\n off ;", True),
+            ("map $a ${b} { default 1; } server_tokens off;", True), ('log_format x \'{"a": "$b"}\' "}"; server_tokens off;', True),
+            ("server { location ~ ^/a\\{ { return 200; } }\nserver_tokens off;", True),
+            ("# server_tokens off;", False), ("http { server { server_tokens off; } }", False), ("server { location / { } server_tokens off; }", False),
+            ("add_header X server_tokens; more on;", False), ("", False),
+        ):
+            self.assertEqual(self.has(text, "server_tokens"), want, text)
+        self.assertFalse(self.has("server_tokens off;", "server_tokens", path="/etc/nginx/conf.d/00-airlok.conf"), "своя строка")
+
+    def test_include_that_takes_our_sites(self):
+        site = "/etc/nginx/sites-enabled/airlok-app.conf"
+        for path, want in (("/etc/nginx/sites-enabled/*", True), ("sites-enabled/*.conf", True), ('"/etc/nginx/sites-enabled/*.conf"', True),
+                           ("/etc/nginx//sites-enabled/*", True), ("./sites-enabled/[^.]*", True), ("../nginx/sites-enabled/[!.]*", True),
+                           ("/etc/nginx/sites-enabled/[^a]*", False), ("/etc/nginx/sites-enabled/shop.conf", False), ("/etc/nginx/*.conf", False),
+                           ("/etc/nginx/conf.d/*.conf", False)):
+            self.assertEqual(self.has("http { include %s; }" % path, site, cmd="nginx-includes"), want, path)
+        self.assertFalse(self.has("http { server { include /etc/nginx/sites-enabled/*; } }", site, cmd="nginx-includes"))
+        self.assertTrue(self.has("include /etc/nginx/sites-available/*;", site, "/etc/nginx/sites-available/airlok-app.conf", cmd="nginx-includes"))
+
+    def test_files_nginx_reads(self):
+        log = "/etc/nginx/conf.d/airlok-log.conf"
+        for path, want in ((log, True), ("/etc/nginx/./conf.d/airlok-log.conf", True), ("/etc/nginx/sites-enabled/airlok-log.conf", False)):
+            self.assertEqual(self.has("", log, cmd="nginx-reads", path=path), want, path)
+
+
+class SitesAfterTest(unittest.TestCase):
+    ZZ = "/etc/nginx/conf.d/zz-airlok-sites.conf"
+
+    def late(self, conf, **files):
+        dump = "# configuration file /etc/nginx/nginx.conf:\nhttp {\n%s\n}\n" % conf
+        for name, text in files.items():
+            dump += "# configuration file /etc/nginx/%s.conf:\n%s\n" % (name.replace("_", "/"), text)
+        return serverbase.sites_after(dump, self.ZZ)
+
+    def test_who_is_read_later(self):
+        site = "server { listen 80; server_name my.example.ru; }"
+        main, vhost = "/etc/nginx/nginx.conf", "/etc/nginx/vhosts/my.conf"
+        self.assertEqual(self.late("include conf.d/*.conf;\n%s" % site), main)
+        self.assertEqual(self.late("include /etc/nginx/conf.d/*.conf; include vhosts/*.conf;", vhosts_my=site), vhost)
+        self.assertEqual(self.late("%s\ninclude conf.d/*.conf;" % site), "", "сайт человека раньше")
+        self.assertEqual(self.late("include vhosts/*.conf; include conf.d/*.conf;", vhosts_my=site, **{"conf.d_a": site}), "")
+        self.assertEqual(self.late("include conf.d/*.conf;\n%s" % site.replace("80", "80 default_server")), "", "отвечать назначен сайт человека")
+        self.assertEqual(self.late("include conf.d/*.conf;\n%s" % site.replace("80", "8080")), "")
+        self.assertEqual(self.late("include conf.d/*.conf; include mime.types; include sites-enabled/*;", **{"sites-enabled_airlok-shop": site}), "")
 
 
 class BruteforceTest(AptCase):
@@ -489,7 +1032,7 @@ class DockerDaemonTest(AptCase):
 class DockerPackagesTest(AptCase):
     def setUp(self):
         super().setUp()
-        self.fake("dpkg-query", 'for p in ${INSTALLED:-}; do [[ $p == "${@: -1}" ]] && { printf "ii "; exit 0; }; done; exit 1')
+        self.fake("dpkg-query", 'for p in ${INSTALLED:-}; do [[ $p == "${@: -1}" ]] && { printf "${STATE:-ii }"; exit 0; }; done; exit 1')
         self.fake("apt-cache", 'for p in ${CANDIDATES:-}; do [[ $p == "$2" ]] && { printf "%s:\\n  Candidate: 5:27.3.1-1\\n" "$2"; exit 0; }; done\n'
                   'printf "%s:\\n  Candidate: (none)\\n" "$2"')
 
@@ -533,22 +1076,34 @@ class DockerPackagesTest(AptCase):
         self.assertTrue(out.stdout.endswith("docker.io docker-compose-v2 docker-buildx|docker\n"))
         self.assertIn("snap", out.stdout)
 
-    def install_packages(self, installed):
+    def install_packages(self, installed, state="", **env):
         self.docker()
-        funcs = func("pkg_installed", "apt_candidate", "docker_packages", "packages").replace("/snap/bin/docker", "/nonexistent")
+        conf = os.path.join(os.path.dirname(self.bin), "server.env")
+        with open(conf, "w") as f:
+            f.write(state)
+        funcs = func("pkg_installed", "apt_candidate", "docker_packages", "iptables_package", "needs_ufw", "packages").replace("/snap/bin/docker", "/nonexistent")
         script = ('source "$1"; eval "$2"; write_if_changed() { cat >/dev/null; return 1; }; '
-                  'apt_install() { echo "apt_install $*"; }; packages')
-        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs], capture_output=True, text=True,
-                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "INSTALLED": installed})
+                  'apt_install() { echo "apt_install $*"; }; OS_VERSION=24.04 SERVER_CONF=$3; packages')
+        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, conf], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "INSTALLED": installed, **env})
 
     def test_installed_packages_do_not_touch_apt(self):
-        everything = "docker.io docker-compose-v2 docker-buildx nginx ufw fail2ban unattended-upgrades python3-yaml openssl rsync"
+        everything = "docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync ufw"
         out = self.install_packages(everything)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn("apt_install", out.stdout, "обновление агента не скачивает списки пакетов зря")
-        out = self.install_packages(everything.replace(" rsync", ""))
-        self.assertIn("apt_install пакеты docker.io docker-compose-v2 docker-buildx nginx ufw fail2ban unattended-upgrades "
-                      "python3-yaml openssl rsync\n", out.stdout, out.stderr)
+        self.assertNotIn("apt_install", self.install_packages(everything, STATE="hi ").stdout, "замороженный пакет apt обновлять отказался бы")
+        out = self.install_packages(everything.replace(" rsync", ""), STATE="hi ")
+        self.assertIn("apt_install пакеты rsync\n", out.stdout, "рядом с замороженными просим только недостающее")
+
+    def test_ufw_is_not_forced(self):
+        others = "docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync"
+        self.assertIn(" ufw\n", self.install_packages(others).stdout)
+        for why in ({"AIRLOK_FIREWALL": "off"}, {"state": "FIREWALL=off\n"}, {"installed": others + " iptables-persistent", "state": "FIREWALL=airlok\n"}):
+            out = self.install_packages(**{"installed": others, **why})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn("apt_install", out.stdout, why)
+            self.assertNotIn("ufw", out.stdout, why)
 
     def test_docker_ce_is_left_alone(self):
         self.docker()
@@ -615,11 +1170,194 @@ class DefaultSiteTest(AptCase):
         self.assertFalse(self.pristine())
 
 
+class DomainFreeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.etc = tmp.name
+        for folder in ("bin", "sites-enabled", "sites-available", "conf.d", "vhosts"):
+            os.mkdir(os.path.join(self.etc, folder))
+        self.nginx("exit 1")
+
+    def put(self, name, text):
+        with open(os.path.join(self.etc, name), "w", newline="") as f:
+            f.write(text)
+
+    def nginx(self, script):
+        self.put("bin/nginx", "#!/bin/bash\n%s\n" % script)
+        os.chmod(os.path.join(self.etc, "bin", "nginx"), 0o755)
+
+    def nginx_reads(self, *names):
+        self.nginx('[[ $1 == -T ]] || exit 1; cd "%s"; for f in %s; do echo "# configuration file $PWD/$f:"; cat "$f"; echo; done' % (self.etc, " ".join(names)))
+
+    def check(self):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            text = func("ensure_domain_free", src=f.read()).replace("/etc/nginx", self.etc)
+        return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; APP_NAME=shop APP_DOMAIN=shop.example.ru; ensure_domain_free; echo "held=${DOMAIN_HELD:-}"', "bash", LIB, text],
+                              capture_output=True, text=True, env={**os.environ, "PATH": os.path.join(self.etc, "bin") + os.pathsep + os.environ["PATH"]})
+
+    def taken(self):
+        out = self.check()
+        self.assertEqual(out.returncode != 0, "домен shop.example.ru уже" in out.stderr, out.stderr)
+        self.assertNotIn("внимание", out.stdout)
+        return out.returncode != 0
+
+    def test_domain_of_another_site(self):
+        self.assertFalse(self.taken())
+        for text, want in (
+            ("server {\n    server_name www.my.example.ru Shop.example.ru;\n}\n", True),
+            ("server { listen 80; server_name shop.example.ru; }", True),
+            ("server {\n    server_name my.example.ru\n        shop.example.ru;\n}\n", True),
+            ("server {\r\n    listen 443 ssl;\r\n    server_name shop.example.ru;\r\n}\r\n", True),
+            ("server { server_name .shop.example.ru; }", True),
+            ("server { server_name 'shop.example.ru'; }", True),
+            ("server { listen [::]:80; location / { return 200; } server_name shop.example.ru; }", True),
+            ("server { listen 203.0.113.5; server_name shop.example.ru; }", True),
+            ("server { listen 8081; listen 443 ssl; server_name shop.example.ru; }", True),
+            ("server {\n    listen 8081;\n    server_name shop.example.ru;\n}\n", False),
+            ("server { listen 203.0.113.5:8080; listen [::]:8080; listen unix:/run/my.sock; server_name shop.example.ru; }", False),
+            ("server { listen 8081; server_name shop.example.ru; }\nserver { listen 80; server_name my.example.ru; }", False),
+            ("server {\n    server_name my.example.ru; # раньше shop.example.ru\n}\n", False),
+            ("server {\n    # server_name shop.example.ru;\n    server_name my.example.ru;\n}\n", False),
+            ("server { server_name .example.ru *.example.ru ~^shop; }", False),
+            ("upstream shop { server shop.example.ru; }", False),
+        ):
+            for name in ("sites-enabled/my", "conf.d/my.conf"):
+                with self.subTest(name=name, text=text):
+                    self.put(name, text)
+                    self.assertEqual(self.taken(), want)
+                    os.unlink(os.path.join(self.etc, name))
+
+    def test_sites_outside_the_usual_folders(self):
+        for name in ("nginx.conf", "vhosts/my.conf"):
+            with self.subTest(name=name):
+                self.put(name, "http { server { server_name shop.example.ru; } }" if name == "nginx.conf" else "server { server_name shop.example.ru; }")
+                self.nginx_reads(name)
+                self.assertTrue(self.taken())
+        self.put("sites-enabled/draft", "server { server_name shop.example.ru; }")
+        self.put("nginx.conf", "http { }")
+        self.nginx_reads("nginx.conf")
+        self.assertFalse(self.taken(), "файл лежит, но nginx его не читает")
+
+    def test_comments_not_in_utf8(self):
+        with open(os.path.join(self.etc, "vhosts", "my.conf"), "wb") as f:
+            f.write("# мой сайт\n".encode("cp1251") + b"server { server_name shop.example.ru; }")
+        self.nginx_reads("vhosts/my.conf")
+        self.assertTrue(self.taken())
+
+    def test_own_site_connected_by_the_person(self):
+        self.put("sites-available/airlok-shop.conf", "server { server_name shop.example.ru; }")
+        for link in ("conf.d/airlok-shop.conf", "conf.d/my-shop.conf"):
+            with self.subTest(link=link):
+                os.symlink("../sites-available/airlok-shop.conf", os.path.join(self.etc, link))
+                self.nginx_reads(link)
+                self.assertFalse(self.taken(), "приложение не занимает домен само у себя")
+                os.unlink(os.path.join(self.etc, link))
+        self.put("conf.d/airlok-blog.conf", "server { server_name shop.example.ru; }")
+        self.nginx_reads("conf.d/airlok-blog.conf")
+        self.assertIn("rm %s/conf.d/airlok-blog.conf" % self.etc, self.check().stderr, "путь настоящий")
+
+    def test_person_took_the_published_site_over(self):
+        self.put("sites-available/airlok-shop.conf", "server { server_name shop.example.ru; }")
+        self.put("conf.d/shop.conf", "server { server_name shop.example.ru www.example.ru; }")
+        self.nginx_reads("conf.d/shop.conf")
+        out = self.check()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("указан и в сайте nginx %s/conf.d/shop.conf" % self.etc, out.stdout)
+        self.assertEqual(out.stdout.splitlines()[-1], "held=%s/conf.d/shop.conf" % self.etc)
+
+    def test_domain_changed_after_publication(self):
+        self.put("conf.d/my.conf", "server { server_name shop.example.ru; }")
+        self.put("sites-enabled/airlok-shop.conf", "server {\n    server_name old.example.ru;\n}\n")
+        self.assertTrue(self.taken(), "на новом домене ответил бы сайт человека")
+
+    def test_published_site_is_not_stopped(self):
+        self.put("sites-enabled/airlok-shop.conf", "server {\n    server_name shop.example.ru;\n}\n")
+        self.assertFalse(self.taken())
+        for name in ("sites-enabled/my", "conf.d/my.conf"):
+            with self.subTest(name=name):
+                self.put(name, "server { server_name shop.example.ru; }")
+                out = self.check()
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("указан и в сайте nginx %s" % os.path.join(self.etc, name), out.stdout)
+
+
+class SiteTest(AptCase):
+    """nginx_site: сайт появляется, только когда на него есть ссылка в sites-enabled."""
+
+    def setUp(self):
+        super().setUp()
+        self.etc = os.path.join(os.path.dirname(self.bin), "etc")
+        os.makedirs(os.path.join(self.etc, "nginx", "sites-available"))
+        self.link = os.path.join(self.etc, "nginx", "sites-enabled", "airlok-shop.conf")
+        self.site = os.path.join(self.etc, "nginx", "sites-available", "airlok-shop.conf")
+        self.fake("openssl", "exit 0")
+        self.fake("systemctl", "exit 0")
+        self.fake("dpkg", "exit 1")
+
+    def publish(self, accepts=True, held="", reads=True):
+        self.fake("nginx", '[[ $1 != -t ]] || exit %d\n[[ $1 != -T ]] || echo "# configuration file %s:"' % (not accepts, self.link if reads else "/etc/nginx/nginx.conf"))
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            text = re.search(r"^nginx_site\(\) \{\n.*?^EOF\n.*?^\}\n", f.read(), re.M | re.S).group(0).replace("/etc/", self.etc + "/")
+        text = text.replace("/var/log/nginx", self.etc)
+        open(self.calls, "w").close()
+        setup = ("DOMAIN_HELD='%s'; stage() { :; };" % held +
+                 "  chmod() { :; }; le_enabled() { return 1; }; ensure_log_format() { return 1; }; UPLOADS_ENABLED=0 UPLOADS_PUBLIC=0 "
+                 "APP_NAME=shop APP_DOMAIN=shop.example.ru APP_PORT=3100 UPLOAD_MAX_MB=10 APP_DIR=/srv/apps/shop")
+        return subprocess.run(["bash", "-c", 'source "$1"; %s; eval "$2"; %s; nginx_site' % (PORTABLE_WRITE, setup), "bash", LIB, text],
+                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+
+    def test_link_is_restored(self):
+        self.assertEqual(self.publish().returncode, 0)
+        self.assertEqual(os.readlink(self.link), self.site)
+        self.assertEqual(self.publish().returncode, 0)
+        self.assertNotIn("systemctl reload nginx", self.called(), "ничего не изменилось")
+        os.unlink(self.link)
+        out = self.publish()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(os.readlink(self.link), self.site, "файл сайта остался от публикации, которая не дошла до ссылки")
+        self.assertIn("systemctl reload nginx", self.called())
+
+    def test_site_turned_off_by_the_person(self):
+        self.publish()
+        os.unlink(self.link)
+        open(os.path.join(self.etc, "airlok-shop.access.log"), "w").close()
+        out = self.publish(reads=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(os.path.lexists(self.link), "nginx этот сайт уже отдавал — значит, его отключили")
+        self.assertIn("сайт приложения отключён: ссылки %s нет" % self.link, out.stdout)
+        self.assertNotIn("✓ https://", out.stdout)
+
+    def test_site_the_person_serves_himself(self):
+        self.publish()
+        os.unlink(self.link)
+        out = self.publish(held="/etc/nginx/conf.d/shop.conf")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(os.path.lexists(self.link), "человек отключил наш сайт и ведёт домен сам")
+        self.assertIn("обслуживает ваш сайт nginx /etc/nginx/conf.d/shop.conf", out.stdout)
+        self.assertNotIn("https://", out.stdout)
+
+    def test_site_nginx_does_not_read(self):
+        out = self.publish(reads=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("nginx не читает сайты Airlok", out.stdout)
+        self.assertNotIn("✓ https://", out.stdout)
+
+    def test_refused_site_is_not_left_connected(self):
+        self.publish()
+        os.unlink(self.link)
+        out = self.publish(accepts=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("nginx не принял", out.stderr)
+        self.assertFalse(os.path.lexists(self.link))
+        self.assertTrue(os.path.exists(self.site))
+
+
 def site_with_uploads(app_dir):
     """Конфиг сайта из шаблона app-deploy.sh с публичными загрузками png."""
     with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
         src = f.read()
-    tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF; then\n(.*?)\nEOF\n',
+    tpl = re.search(r'write_if_changed "/etc/nginx/sites-available/airlok-\$\{APP_NAME\}\.conf" 0644 <<EOF && changed=yes\n(.*?)\nEOF\n',
                     src, re.S).group(1)
     block = re.search(r'\t\tuploads_block="\n(.*?)"\n', src, re.S).group(1) + "\n        return 404;\n    }"
     values = {"APP_NAME": "shop", "APP_DOMAIN": "shop.example.ru", "APP_PORT": "3100", "cert": "/c", "key": "/k",

@@ -155,6 +155,62 @@ class AppTailTest(unittest.TestCase):
             self.assertNotIn("compose logs", source, name)
 
 
+class EnvAdviceTest(unittest.TestCase):
+    """env_advice из lib.sh: в строгом режиме переменные из дашборда не приходят, и советовать его нельзя."""
+
+    def advice(self, mode, *names, panel="", command='env_advice "$@"'):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = os.path.join(tmp, "policy.env")
+            with open(policy, "w", encoding="utf-8") as f:
+                f.write(f"AIRLOK_MODE={mode}\n")
+            os.makedirs(os.path.join(tmp, "shared"))
+            with open(os.path.join(tmp, "shared", "panel.env"), "w", encoding="utf-8") as f:
+                f.write(panel)
+            script = f'source "$1"; POLICY_CONF=$2 APP_DIR=$3; shift 3; {command}'
+            return subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh"), policy, tmp, *names],
+                                  capture_output=True, text=True, check=True).stdout.replace(tmp, "/srv/apps/shop")
+
+    def test_strict_names_the_file_on_server(self):
+        out = self.advice("strict")
+        self.assertIn("/srv/apps/shop/shared/user.env", out)
+        self.assertNotIn("на странице приложения", out)
+
+    def test_normal_mode_names_dashboard_first(self):
+        out = self.advice("normal")
+        self.assertTrue(out.startswith("задайте их на странице приложения в дашборде airlok"), out)
+        self.assertIn("/srv/apps/shop/shared/user.env", out)
+
+    def test_strict_warns_about_values_left_from_dashboard(self):
+        """panel.env в env_file стоит после user.env: его значение, даже пустое, перекрыло бы новое."""
+        panel = "API_KEY=''\nTOKEN='x'\nMY_SECRET='y'\n"
+        out = self.advice("strict", "API_KEY", "TOKEN", "SECRET", panel=panel)
+        self.assertIn("удалите из /srv/apps/shop/shared/panel.env строки API_KEY, TOKEN (", out)
+        self.assertLess(out.index("panel.env"), out.index("user.env"))
+        self.assertNotIn("panel.env", self.advice("strict", "SECRET", panel=panel))
+        self.assertIn("/srv/apps/shop/shared/panel.env строки с теми же именами, если", self.advice("strict", panel=panel), "имена неизвестны")
+        self.assertNotIn("panel.env", self.advice("strict"), "из дашборда ничего не приходило")
+        self.assertNotIn("panel.env", self.advice("normal", "API_KEY", panel=panel))
+
+    def test_missing_variables_read_well(self):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            line = re.search(r'^\t\tdie ("не заданы обязательные переменные: .*")$', f.read(), re.M).group(1)
+        start = "не заданы обязательные переменные: API_KEY. Посмотрите в airlok.yml или compose.yml проекта, что в них должно быть, "
+        for mode, panel, want in (
+            ("normal", "", "задайте их на странице приложения в дашборде airlok или впишите в /srv/apps/shop/shared/user.env в виде ИМЯ=значение"),
+            ("strict", "", "впишите переменные на сервере в /srv/apps/shop/shared/user.env в виде ИМЯ=значение (строгий режим: из дашборда они не приходят)"),
+            ("strict", "API_KEY=''\n", "удалите из /srv/apps/shop/shared/panel.env строки API_KEY (прежние значения из дашборда перекрыли бы новые), "
+             "впишите переменные на сервере в /srv/apps/shop/shared/user.env в виде ИМЯ=значение (строгий режим: из дашборда они не приходят)"),
+        ):
+            self.assertEqual(self.advice(mode, panel=panel, command=f"missing=(API_KEY); echo {line}"), start + want + " и опубликуйте снова\n")
+
+    def test_recipes_do_not_send_to_dashboard_themselves(self):
+        for name in ("app-deploy.sh", "app-restart.sh"):
+            with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
+                source = f.read()
+            self.assertIn("$(env_advice", source, name)
+            self.assertNotIn("на странице приложения в дашборде", source, name)
+
+
 def server_shell():
     return subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0
 

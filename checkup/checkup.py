@@ -223,13 +223,21 @@ SECRETS = tuple((re.compile(pattern), mask) for pattern, mask in (
     (r"(?i)(" + SECRET_NAME + r"(?:\\*[\"']?\s?[:=][=>]?\s?|[\"'],\s?))" + SECRET_VALUE, r"\1***"),
     (r"(?i)(?<!\S)(--[\w-]{0,40}" + SECRET_NAME + r"\s)" + SECRET_VALUE, r"\1***"),
     (r"((?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY)[A-Z0-9_]{0,40}\s)" + SECRET_VALUE, r"\1***"),
-    (r"(?i)([_-]key[\"']?\s?[:=]\s?|[?&](?:key|sig|code)=|\b(?:\w{0,40}password|requirepass|masterauth|identified by)\s)" + SECRET_VALUE, r"\1***"),
+    (r"(?i)([_-]key[\"']?\s?[:=]\s?|[?&](?:key|sig|code)=|\b(?:\w{0,40}password|requirepass|masterauth|identified by)\s(?!is:?\s))" + SECRET_VALUE, r"\1***"),
+    # «Password is required» — не пароль, а «temporary password is generated for root@localhost: …» от MySQL — уже он.
+    (r"(?i)(\bpassword is(?::\s|\sgenerated for\s\S+\s|\s(?=\S*\d)))" + SECRET_VALUE, r"\1***"),
     # -p и -a бывают и портом, поэтому смотрим, чья это команда.
     (r"\b(?:mysql|mariadb|mongo|sshpass|(?:docker|podman) login|(?<!\.)(?:7z|(?:un)?rar\s)).*", lambda m: re.sub(r"(\s-(?:p|hp)\s?)\S+", r"\1***", m.group())),
     (r"\b(?:redis|valkey)-cli.*", lambda m: re.sub(r"(\s-a\s?)\S+", r"\1***", m.group())),
     (r"\b(?<!\.)(?:un)?zip\s.*", lambda m: re.sub(r"(\s-\w*P\s?)\S+", r"\1***", m.group())),
     (r"\bopenssl\s.*", lambda m: re.sub(r"(\s-[kK]\s)\S+", r"\1***", m.group())),
     (r"\blftp\s.*", lambda m: re.sub(r"(\s-u\s?[^\s,]+,)\S+", r"\1***", m.group())),
+    (r"\bsmbclient\s.*", lambda m: re.sub(r"(\s(?:-U|--user)[\s=]?[^\s%]+%)\S+", r"\1***", m.group())),
+    # Файл, имя, пароль; с ключом -n файла нет.
+    (r"\b(htpasswd\s(?=(?:-\S+\s|\d+\s)*-\w*b)(?:-\S+\s|\d+\s)+)(.*)",
+     lambda m: m.group(1) + re.sub(r"^((?:\S+\s){%d})" % (1 if re.search(r"-\w*n", m.group(1)) else 2) + SECRET_VALUE, r"\1***", m.group(2))),
+    # Ключ трансляции — последняя часть адреса.
+    (r"\b(rtmps?://[^\s/]+/(?:[^\s/]+/)+)[^\s/]+", r"\1***"),
     (r"(\s(?:-u|--(?:proxy-)?user)[\s=]?)[^\s:]+:\S+", r"\1***"),
     (r"\bcurl\s.*", lambda m: re.sub(r"(\s-\w*[uU]\s?)[^\s:]+:\S+", r"\1***", m.group())),
     # Пароль, который подают программе на вход.
@@ -5001,8 +5009,10 @@ def blocks(text):
 
 
 UNIT_FIELDS = "Id,Description,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,SourcePath,"
+# Кто запустит службу вместе с собой. Чего systemd не знает, о том он молчит: UpheldBy появилось не сразу.
+WANTED_BY = ("WantedBy", "RequiredBy", "UpheldBy", "BoundBy")
 SERVICE_FIELDS = ("Result,Type,NRestarts,MemoryCurrent,ExecMainStatus,MainPID,TriggeredBy,ActiveEnterTimestampMonotonic,"
-                  "InactiveEnterTimestampMonotonic")
+                  "InactiveEnterTimestampMonotonic," + ",".join(WANTED_BY))
 TIMER_FIELDS = "Unit,TimersCalendar,TimersMonotonic,RandomizedDelayUSec,Persistent"
 
 
@@ -5119,7 +5129,10 @@ def origin(server, name, path):
 def list_services(server):
     # Обычные отметки времени systemd пишет словами и в разных версиях по-разному, поэтому берём время от загрузки.
     booted = time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)
-    for name, unit in sorted(units(server, "service", SERVICE_FIELDS).items()):
+    found = units(server, "service", SERVICE_FIELDS)
+    names = sorted({name for unit in found.values() for name in unit.get("TriggeredBy", "").split()})
+    triggers = show_units(server, "Unit", *names) if names else {}
+    for name, unit in sorted(found.items()):
         whence, package = origin(server, name, unit.get("SourcePath") or unit.get("FragmentPath", ""))
         entered = "ActiveEnterTimestampMonotonic" if unit.get("ActiveState") == "active" else "InactiveEnterTimestampMonotonic"
         since = as_number(unit.get(entered, ""))
@@ -5129,7 +5142,9 @@ def list_services(server):
             "restarts": as_number(unit.get("NRestarts", "")) or 0, "memory": as_number(unit.get("MemoryCurrent", "")),
             "pid": as_number(unit.get("MainPID", "")) or None, "since": int(booted + since / 1e6) if since else None,
             "result": unit.get("Result", ""), "code": as_number(unit.get("ExecMainStatus", "")) or 0, "timer": unit.get("TriggeredBy", ""),
-            "origin": whence, "package": package})
+            # Из timer — только включённое: остальное службу не запустит.
+            "armed": " ".join(name for name in unit.get("TriggeredBy", "").split() if triggers.get(name, {}).get("ActiveState") == "active"),
+            "wanted": any(unit.get(field) for field in WANTED_BY), "origin": whence, "package": package})
 
 
 class Job(NamedTuple):
@@ -5434,7 +5449,7 @@ def list_schedule(server):
             broken = "never" if following == 0 else ""
         yield Item("cron", {
             "id": job.id, "kind": "cron", "name": job.what, "about": "", "user": job.user, "source": job.source, "when": [job.when] if job.when else [],
-            "last": last, "next": following or None, "broken": broken,
+            "last": last, "next": following or None, "broken": broken, "running": False,
             "failed": False, "runs": "", "spread": "", "catch_up": False, "origin": whence, "package": package})
     if not enough and any(job.logged and (job.user, in_journal(job.logged)) not in ran for job in jobs):
         yield Skip("error", f"когда запускались редкие задания: посмотрели только последние {CRON_RECORDS} запусков")
@@ -5444,12 +5459,14 @@ def list_schedule(server):
         service = services.get(runs, {})
         last, following = planned.get(name, (None, None))
         broken = "" if unit.get("ActiveState") == "active" else "file" if unit.get("LoadState") in ("bad-setting", "error") else "off"
+        if broken != "file" and services and runs and runs not in services:
+            broken = "service"
         yield Item("cron", {
             "id": name, "kind": "timer", "name": name, "user": "", "source": unit.get("FragmentPath", ""),
             "about": describe_unit(service if unit.get("Description") == name else unit),
             "when": re.findall(r"\{ OnCalendar=(.*?) ;", unit.get("TimersCalendar", ""))
             + re.findall(r"\{ (On\w+=.*?) ;", unit.get("TimersMonotonic", "")),
-            "last": last, "next": following, "broken": broken,
+            "last": last, "next": following, "broken": broken, "running": unit.get("SubState") == "running",
             "failed": service.get("ActiveState") == "failed", "runs": runs,
             "spread": "" if unit.get("RandomizedDelayUSec") in (None, "0") else unit["RandomizedDelayUSec"],
             "catch_up": unit.get("Persistent") == "yes", "origin": whence, "package": package})
@@ -5472,10 +5489,9 @@ PUBLISHED = re.compile(r"(?:^|, )(\S+):(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(\w+)")
 def published(server):
     """Чьи порты открыл Docker: (протокол, порт) → контейнер."""
     names = {}
-    with contextlib.suppress(Skip):
-        for container in containers(server):
-            for _, first, last, proto in PUBLISHED.findall(container.get("Ports", "")):
-                names.update({(proto, port): container.get("Names", "") for port in range(int(first), int(last or first) + 1)})
+    for container in containers(server):
+        for _, first, last, proto in PUBLISHED.findall(container.get("Ports", "")):
+            names.update({(proto, port): container.get("Names", "") for port in range(int(first), int(last or first) + 1)})
     return names
 
 
@@ -5486,7 +5502,12 @@ def list_ports(server):
     yield from view.missed
     if not server.is_root:
         yield Skip("no_root", "какая программа открыла порт")
-    names, rows = published(server), collections.defaultdict(list)
+    names, rows = {}, collections.defaultdict(list)
+    try:
+        names = published(server)
+    except Skip as why:
+        if why.reason != "absent":
+            yield Skip(why.reason, f"чьи порты открыл Docker: {why.detail}")
     for sock in listening(output):
         # Порты контейнеров держит docker-proxy, а если его выключили — сам dockerd.
         holders = {name for name, _ in sock.programs}
@@ -5684,11 +5705,24 @@ def show_cron(server, wanted):
     yield Item("details", {"command": job.command, "user": job.user, "folder": "", "file": job.source, "changes": []})
 
 
+def arguments(raw):
+    """Команда процесса. Пока аргументы лежат отдельно, видно, где кончается пароль с пробелами внутри."""
+    words = []
+    for word in raw.rstrip("\0").split("\0"):
+        name, equals, _ = word.partition("=")
+        if equals and not re.search(r"\s", name) and SECRET_KEY.search(name):
+            word = name + "=***"
+        elif words and re.match(r"--\S+$", words[-1]) and SECRET_KEY.search(words[-1]):
+            word = "***"
+        words.append(word)
+    return " ".join(words)
+
+
 @check("show_process", "Процесс", about="PID")
 def show_process(server, pid):
     if not re.fullmatch(r"[1-9]\d{0,9}", pid, re.A):
         raise Skip("absent", "такого процесса нет")
-    yield Item("details", {"command": server.read(f"/proc/{pid}/cmdline").strip("\0"), "user": "", "folder": "", "file": "", "changes": []})
+    yield Item("details", {"command": arguments(server.read(f"/proc/{pid}/cmdline")), "user": "", "folder": "", "file": "", "changes": []})
 
 
 # Готовность к Airlok. Условия — те, на которых останавливаются install.sh и recipes/server-base.sh; совпадение проверяет тест.

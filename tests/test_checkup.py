@@ -83,6 +83,13 @@ SECRETS = [
     ("echo 'bot:hunter2' | chpasswd", "echo *** | chpasswd"),
     ("printf hunter2 | docker login -u me --password-stdin ghcr.io", "printf *** | docker login -u me --password-stdin"),
     ("lftp -u me,hunter2 -e 'put copy.zip' ftp.example.ru", "lftp -u me,*** -e 'put copy.zip' ftp.example.ru"),
+    ("smbclient //nas/copies -U me%hunter2 -c 'put copy.zip'", "smbclient //nas/copies -U me%*** -c 'put copy.zip'"),
+    ("ffmpeg -i in.mp4 -f flv rtmp://a.rtmp.youtube.com/live2/ab-hunter2 -y", "rtmp://a.rtmp.youtube.com/live2/*** -y"),
+    ("A temporary password is generated for root@localhost: hunter2", "A temporary password is generated for root@localhost: ***"),
+    ("Admin password is hunter2, change it", "Admin password is"),
+    ("Your password is: hunter2", "Your password is: ***"),
+    ("htpasswd -bB -C 10 /etc/nginx/users shop hunter2 && nginx -s reload", "htpasswd -bB -C 10 /etc/nginx/users shop *** && nginx -s reload"),
+    ("htpasswd -n -b shop 'my hunter2' > /etc/nginx/users", "htpasswd -n -b shop *** > /etc/nginx/users"),
     ("requirepass hunter2", "requirepass"),
     ("db_password hunter2", "db_password"),
     ("curl -u me:hunter2 https://example.ru", "https://example.ru"),
@@ -106,6 +113,8 @@ ORDINARY = [
     "127.0.0.1:5432:5432", "live_stream_for_production.service", "session-12.scope", "ssl_certificate_key /etc/ssl/shop.key",
     "550e8400-e29b-41d4-a716-446655440000", "ёЁ — «»", "mkdir -p /srv/library-rar", "tar czf copy.zip -P /srv", "gunzip -k copy.gz",
     "run-r0123456789abcdef0123456789abcdef.service", "echo готово | tee /srv/log", "openssl x509 -in /srv/cert.pem -noout", "curl -fsSL http://127.0.0.1:3000/health",
+    "password is required for user1", "rtmp://127.0.0.1/live", "date -U +%F", "smbclient -U me //nas/copies",
+    "htpasswd -c /etc/nginx/users shop",
 ]
 
 
@@ -1241,7 +1250,7 @@ class CommandTest(TempTest):
         """Читатель вроде head ушёл: короткий отчёт об этом узнаёт только при выходе, длинный — посреди печати."""
         for units in (1, 3000):
             self.program("systemctl", "for n in $(seq %d); do echo unit$n-%s.service; done" % (units, "x" * 100))
-            proc = subprocess.Popen([sys.executable, "-I", self.script(), "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.Popen([sys.executable, "-I", self.script(), "--json", "--only", "services"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             proc.stdout.close()
             self.assertEqual(proc.stderr.read(), b"", units)
             proc.stderr.close()

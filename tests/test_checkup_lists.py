@@ -95,10 +95,13 @@ class ChoiceTest(CheckTest):
 
 
 class ServicesTest(ListTest):
-    def services(self, shown, switched_off="", **options):
-        show = "systemctl show --all --no-pager --property=" + checkup.UNIT_FIELDS + checkup.SERVICE_FIELDS + " -- "
+    def services(self, shown, switched_off="", triggers=None, **options):
+        show = "systemctl show --all --no-pager --property=" + checkup.UNIT_FIELDS
+        about = show + checkup.SERVICE_FIELDS + " -- "
         # nginx поставили на этом сервере, поэтому о нём спросят отдельно, если среди загруженных его нет.
-        programs = {show + "*.service": "\n".join(shown), show + "nginx.service": "", show + "bot.service nginx.service": switched_off}
+        programs = {about + "*.service": "\n".join(shown), about + "nginx.service": "", about + "bot.service nginx.service": switched_off}
+        for names, states in (triggers or {}).items():
+            programs[show + "Unit -- " + names] = "\n".join(unit(name, ActiveState=state) for name, state in zip(names.split(), states.split()))
         return {row["name"]: row for row in self.rows(server(programs, **options), "list_services", "services")}
 
     def test_whose(self):
@@ -121,13 +124,22 @@ class ServicesTest(ListTest):
             unit("up.service", NRestarts=3, MemoryCurrent=5877760, MainPID=12, ActiveEnterTimestampMonotonic=8000000, TriggeredBy="up.timer"),
             unit("down.service", ActiveState="failed", SubState="failed", Result="exit-code", ExecMainStatus=203, MemoryCurrent="[not set]", MainPID=0,
                  ActiveEnterTimestampMonotonic=1000000, InactiveEnterTimestampMonotonic=9000000),
-            unit("huge.service", MemoryCurrent=UINT64)])
+            unit("huge.service", MemoryCurrent=UINT64)], triggers={"up.timer": "active"})
         up, down = found["up.service"], found["down.service"]
         self.assertEqual((up["restarts"], up["memory"], up["pid"], up["timer"]), (3, 5877760, 12, "up.timer"))
         self.assertEqual((down["state"], down["result"], down["code"], down["memory"], down["pid"]), ("failed", "exit-code", 203, None, None))
         self.assertAlmostEqual(up["since"], boot + 8, delta=2)
         self.assertAlmostEqual(down["since"], boot + 9, delta=2)
         self.assertEqual((found["huge.service"]["memory"], found["huge.service"]["since"]), (None, None))
+
+    def test_who_starts_it(self):
+        """Служба включится сама, если её зовёт другая или работает её таймер."""
+        found = self.services([
+            unit("weekly.service", TriggeredBy="weekly.timer"), unit("off.service", TriggeredBy="off.timer"), unit("web.service", TriggeredBy="off.path web.socket"),
+            unit("db.service", RequiredBy="app.service"), unit("app.service", WantedBy="multi-user.target"), unit("alone.service", WantedBy="", BoundBy="")],
+            triggers={"off.path off.timer web.socket weekly.timer": "inactive inactive active active"})
+        self.assertEqual({name.split(".")[0]: (row["armed"], row["wanted"]) for name, row in found.items()}, {
+            "weekly": ("weekly.timer", False), "off": ("", False), "web": ("web.socket", False), "db": ("", True), "app": ("", True), "alone": ("", False)})
 
     def test_ghosts(self):
         """Файла службы нет: на неё просто ссылаются или она ещё работает."""
@@ -156,7 +168,8 @@ def logged(*lines):
 
 
 class ScheduleTest(ListTest):
-    TIMERS = unit("backup.timer", FragmentPath="/etc/systemd/system/backup.timer", Description="Копия базы", Unit="backup.service", Persistent="yes",
+    TIMERS = unit("backup.timer", FragmentPath="/etc/systemd/system/backup.timer", Description="Копия базы", SubState="waiting", Unit="backup.service",
+                  Persistent="yes",
                   RandomizedDelayUSec="1h", TimersCalendar="{ OnCalendar=*-*-* 03:30:00 ; next_elapse=@1 }\n{ OnCalendar=Sun *-*-* 01:00:00 ; next_elapse=@2 }",
                   TimersMonotonic="{ OnBootUSec=15min ; next_elapse=15min }")
 
@@ -271,11 +284,24 @@ class ScheduleTest(ListTest):
         row = self.schedule({}, {"/etc/systemd/system/backup.timer": (0o644, LATER)}, timers=self.TIMERS, services=failed)["backup.timer"]
         self.assertEqual(row, {
             "id": "backup.timer", "kind": "timer", "name": "backup.timer", "about": "Копия базы", "user": "", "source": "/etc/systemd/system/backup.timer",
-            "when": ["*-*-* 03:30:00", "Sun *-*-* 01:00:00", "OnBootUSec=15min"], "last": None, "next": LATER, "broken": "", "failed": True,
+            "when": ["*-*-* 03:30:00", "Sun *-*-* 01:00:00", "OnBootUSec=15min"], "last": None, "next": LATER, "broken": "", "running": False, "failed": True,
             "runs": "backup.service", "spread": "1h", "catch_up": True, "origin": "manual", "package": ""})
         off = self.TIMERS.replace("ActiveState=active", "ActiveState=inactive")
-        self.assertEqual(self.schedule({}, timers=off)["backup.timer"]["broken"], "off")
+        self.assertEqual(self.schedule({}, timers=off, services=failed)["backup.timer"]["broken"], "off")
         self.assertEqual(self.schedule({}, timers=off.replace("LoadState=loaded", "LoadState=bad-setting"))["backup.timer"]["broken"], "file")
+        busy = self.TIMERS.replace("SubState=waiting", "SubState=running")
+        self.assertTrue(self.schedule({}, timers=busy, services=failed)["backup.timer"]["running"])
+
+    def test_timer_without_service(self):
+        """Таймер есть, а запускать ему нечего. Когда о службах не узнали, не пугаем."""
+        self.assertEqual(self.schedule({}, timers=self.TIMERS)["backup.timer"]["broken"], "service")
+        off = self.TIMERS.replace("ActiveState=active", "ActiveState=inactive")
+        self.assertEqual(self.schedule({}, timers=off)["backup.timer"]["broken"], "service")
+        programs = self.programs(timers=self.TIMERS)
+        asked = next(command for command in programs if "crond.service" in command)
+        for answer in ("", Skip("timeout", "systemctl не ответил")):
+            rows = self.report(server({**programs, asked: answer}), "list_schedule")["inventory"]["cron"]
+            self.assertEqual([row["broken"] for row in rows], [""])
 
     def test_old_systemd(self):
         """Без JSON не знаем только времени запусков."""
@@ -578,6 +604,14 @@ udp UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*
             self.assertEqual(len(report["inventory"]["containers"]), listed, state)
             self.assertEqual([args for args in fake.known if args[0] == "docker"] == [], not listed)
             self.assertEqual([s["reason"] for s in report["skipped"]], [] if listed else ["absent"])
+            self.assertEqual(self.report(fake, "list_ports")["skipped"], [])
+
+    def test_docker_does_not_answer(self):
+        """Порты видны и без Docker, но чьи они — не узнали, и об этом надо сказать."""
+        fake = self.network(docker=Skip("timeout", "docker не ответил за 10 с"))
+        report = self.report(fake, "list_ports")
+        self.assertEqual({row["port"]: row["docker"] for row in report["inventory"]["ports"] if row["port"] in (80, 5432)}, {80: False, 5432: True})
+        self.assertEqual([(s["reason"], s["detail"]) for s in report["skipped"]], [("timeout", "чьи порты открыл Docker: docker не ответил за 10 с")])
 
     def test_unknown_firewall(self):
         denied = {"iptables -t filter -S": (4, "", "iptables v1.8.10 (nf_tables): Could not fetch rule set generation id: Permission denied (you must be root)"),
@@ -811,6 +845,12 @@ class DetailsTest(ListTest):
     def test_process(self):
         fake = FakeServer(texts={"/proc/77/cmdline": "node\0--token\0hunter2\0--port\0003000\0"})
         self.assertEqual(self.details(fake, "show_process", "77")["inventory"]["details"][0]["command"], "node --token *** --port 3000")
+        for words, shown in (
+                ("sync|--password=my hunter2 pass|--port|1", "sync --password=*** --port 1"), ("sync|--password|my hunter2 pass|--port|1", "sync --password *** --port 1"),
+                ("env|PGPASSWORD=my hunter2|pg_dump|shop", "env PGPASSWORD=*** pg_dump shop"), ("sh|-c|run --password=hunter2 && send all", "sh -c run --password=*** && send all"),
+                ("bot|--name=Мой бот|--sort key=2", "bot --name=Мой бот --sort key=2")):
+            fake = FakeServer(texts={"/proc/77/cmdline": words.replace("|", "\0") + "\0"})
+            self.assertEqual(self.details(fake, "show_process", "77")["inventory"]["details"][0]["command"], shown)
         long = "java " + "x" * (checkup.MAX_TEXT - 5)
         self.assertEqual(self.details(FakeServer(texts={"/proc/77/cmdline": long}), "show_process", "77")["inventory"]["details"][0]["command"], long, "команду читают целиком")
         for pid in ("78", "0", "-1", "1/../77", "self", "٧٧"):

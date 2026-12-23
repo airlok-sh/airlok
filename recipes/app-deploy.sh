@@ -1674,6 +1674,10 @@ main() {
 	nginx_lock
 	issue_certificate
 	nginx_unlock
+	if [[ $SITE_OFF == yes ]]; then
+		printf '\n%sГотово:%s приложение работает на 127.0.0.1:%s, его сайт к nginx не подключён\n' "$C_B" "$C_0" "$APP_PORT"
+		return
+	fi
 	printf '\n%sГотово:%s https://%s\n' "$C_B" "$C_0" "$APP_DOMAIN"
 }
 

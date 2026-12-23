@@ -417,7 +417,7 @@ class FirewallTest(AptCase):
             with open(self.conf, "w") as f:
                 f.write("LETSENCRYPT=1\nFIREWALL=%s\n" % state)
         script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4 OS_VERSION=24.04; %s firewall' % (PORTABLE_WRITE, setup)
-        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "pkg_installed", "iptables_package"), self.conf, "yes" if first_run else "no"],
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "docker_ports", "pkg_installed", "iptables_package"), self.conf, "yes" if first_run else "no"],
                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
         self.assertEqual(out.returncode, 0, out.stderr)
         return out
@@ -457,6 +457,15 @@ class FirewallTest(AptCase):
         out = self.run_firewall(False, setup=no_ufw, KEEPS="iptables-persistent")
         self.assertIn("ufw на сервере нет", out.stdout)
         self.assertNotIn("apt-get install", out.stdout, "ufw удалил бы пакет с правилами человека")
+
+    def test_ports_of_containers_are_not_promised_to_be_closed(self):
+        tcp = SS_TCP + "\nLISTEN 0 4096 0.0.0.0:5432 0.0.0.0:*\n"
+        both = ('tcp LISTEN 0 4096 0.0.0.0:5432 0.0.0.0:* users:((\\"docker-proxy\\",pid=9,fd=4))\ntcp LISTEN 0 4096 [::]:5432 [::]:* users:((\\"docker-proxy\\",pid=8,fd=4))\n'
+                'tcp LISTEN 0 4096 127.0.0.1:3100 0.0.0.0:* users:((\\"docker-proxy\\",pid=7,fd=4))\n')
+        self.fake("ss", 'case "$*" in *-tulnp*) printf %%s "%s" ;; *-tln*) printf %%s "%s" ;; *-uln*) printf %%s "%s" ;; esac' % (both, tcp, SS_UDP))
+        out = self.run_firewall(first_run=False).stdout
+        self.assertIn("Порты контейнеров (5432/tcp) ufw не закрывает", out)
+        self.assertIn("слушают ещё 2053/tcp, 8443/tcp, 51820/udp:", out)
 
     def test_update_does_not_enable_ufw_turned_off_by_human(self):
         for state in (None, "airlok"):
@@ -764,6 +773,7 @@ esac"""
             self.put("sites-enabled/airlok-%s.conf" % name, "server {\n    listen 80;\n    server_name %s.example.ru;\n}\n" % name)
         out = self.works()
         self.assertIn("домен shop.example.ru обслуживает ваш сайт nginx %s/vhosts/shop.conf" % self.etc, out.stdout)
+        self.assertIn("sudo ln -s {0}/sites-available/airlok-shop.conf {0}/sites-enabled/airlok-shop.conf".format(self.etc), out.stdout)
         self.assertNotIn("sites-enabled/airlok-shop.conf", self.files())
         self.assertIn("sites-enabled/airlok-blog.conf", self.files(), "остальные сайты подключаются")
         self.assertIn("conf.d/zz-airlok-sites.conf", self.files())

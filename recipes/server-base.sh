@@ -60,6 +60,11 @@ check_firewall() {
 	die "ваши правила файрвола хранит ${kept}, а Airlok ставит ufw: вместе они не работают, и после перезагрузки ваши правила пропали бы. Оставить свои правила: выполните sudo mkdir -p /etc/airlok && echo FIREWALL=off | sudo tee -a /etc/airlok/server.env, проверьте, что порты 80 и 443 открыты, и запустите команду ещё раз. Перейти на ufw: сохраните копию /etc/iptables, выполните sudo apt-get remove iptables-persistent netfilter-persistent, перезагрузите сервер и запустите команду ещё раз. Установщик откроет в ufw все порты, которые слушают не только на localhost, поэтому базы и панели заранее привяжите к 127.0.0.1"
 }
 
+# docker_ports — порты, которые контейнеры открыли не только на localhost: Docker пускает к ним мимо ufw.
+docker_ports() {
+	ss -H -tulnp | awk '/"docker(-proxy|d)"/ && $5 !~ /^(127\.|\[::1\])/ { n = split($5, a, ":"); print a[n] "/" $1 }' | sort -un
+}
+
 # web_ports_busy — кто, кроме nginx, слушает 80 и 443: строки ss.
 web_ports_busy() { ss -H -tlnp '( sport = :80 or sport = :443 )' | grep -v nginx || true; }
 
@@ -337,7 +342,7 @@ hub_check() {
 # включён, off — выключен.
 firewall() {
 	step "Файрвол"
-	local state ports port enable theirs
+	local state ports port enable theirs containers
 	state=$(conf_value "$SERVER_CONF" FIREWALL)
 	if [[ $(ufw status 2>/dev/null) == "Status: active"* ]]; then
 		ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports)
@@ -353,8 +358,10 @@ firewall() {
 		# называем: базу, которую закрывают правила человека, готовая команда открыла бы всему интернету.
 		ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports)
 		enable=$(sed 's/.*/sudo ufw allow & \&\&/' <<<"$ports" | tr '\n' ' ')"sudo ufw enable"
-		theirs=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports --listening | grep -vxF "$ports" | paste -sd ' ' || true)
+		containers=$(docker_ports | grep -vxF "$ports" || true)
+		theirs=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports --listening | grep -vxF "${ports}"$'\n'"${containers:-нет}" | paste -sd ' ' || true)
 		[[ -z $theirs ]] || theirs=". Остальное ufw закроет, а сейчас слушают ещё ${theirs// /, }: те, что нужны снаружи, откройте до включения (sudo ufw allow ПОРТ)"
+		[[ -z $containers ]] || theirs+=". Порты контейнеров (${containers//$'\n'/, }) ufw не закрывает: если снаружи они не нужны, привяжите их к 127.0.0.1"
 		if ! command -v ufw >/dev/null; then
 			ok "ufw на сервере нет, Airlok его не ставит"
 			note "сайтам нужны открытые порты 80 и 443: если у вас другой файрвол, проверьте, что он их пропускает"
@@ -625,7 +632,7 @@ nginx_old_sites() {
 	fi
 	while IFS=$'\t' read -r site domain other; do
 		rm -f "$site"
-		note "домен ${domain} обслуживает ваш сайт nginx ${other}, поэтому сайт Airlok на нём не подключён. Чтобы открывалось приложение, отключите свой сайт и опубликуйте приложение ещё раз"
+		note "домен ${domain} обслуживает ваш сайт nginx ${other}, поэтому сайт Airlok на нём не подключён. Чтобы открывалось приложение, отключите свой сайт и выполните: sudo ln -s /etc/nginx/sites-available/${site##*/} ${site} && sudo systemctl reload nginx"
 	done < <(python3 "$helper" nginx-taken /etc/nginx/sites-enabled/airlok-*.conf <<<"$dump")
 }
 

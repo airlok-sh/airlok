@@ -358,7 +358,9 @@ function refusal(output, target, key) {
     const root = target.user === 'root' ? ` Если пароль точно верный, сервер не пускает root по паролю: ${hoster}.` : ''
     return `Пароль не подошёл. ${password}${root}\n${ownKey}`
   }
-  if (!/Permission denied \(/i.test(output)) return `Сервер ${target.host} не принял ни пароль, ни ключи этого компьютера. ${password}\n${ownKey}`
+  if (!/Permission denied \(/i.test(output)) {
+    return `Сервер ${target.host} не пустил: ни один ключ этого компьютера не подошёл. Если сервер пускает по паролю, проверьте его. ${password} Если только по ключу, ${hoster}.\n${ownKey}`
+  }
   return `Сервер ${target.host} пускает только по ключу, а ключи этого компьютера не подошли. Если своего ключа к нему нет, ${hoster}.\n${ownKey}`
 }
 

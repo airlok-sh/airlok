@@ -226,7 +226,7 @@ test('server connect says why ssh did not let in', async (t) => {
   const cases = [
     [['Permission denied (publickey,password).', 'Permission denied, please try again.\nPermission denied (publickey,password).'], /Пароль не подошёл.*сервер не пускает root по паролю.*airlok_ed25519\.pub.*Host 1\.2\.3\.4\n {2}IdentityFile ПУТЬ_К_КЛЮЧУ\n {2}IdentitiesOnly yes/s],
     [['Too many authentication failures', 'Permission denied, please try again.\nToo many authentication failures'], /Пароль не подошёл/],
-    [['Too many authentication failures', 'Too many authentication failures'], /не принял ни пароль, ни ключи.*IdentityFile/s],
+    [['Too many authentication failures', 'Too many authentication failures'], /ни один ключ этого компьютера не подошёл.*Если только по ключу, добавьте серверу в панели хостера ключ.*IdentityFile/s],
     [['Permission denied (publickey).', 'Permission denied (publickey).'], /пускает только по ключу.*airlok_ed25519\.pub.*IdentityFile/s],
     [['connect to host 1.2.3.4 port 22: Connection refused'], /проверьте адрес и что сервер включён\. Если перед этим не подошёл пароль.*подождите 10 минут/],
     [['Permission denied (publickey,password).', 'kex_exchange_identification: Connection closed by remote host'], /подождите минуту/],

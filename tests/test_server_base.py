@@ -245,7 +245,7 @@ class PreflightTest(AptCase):
     def test_port_of_swarm_service(self):
         """docker stop тут не помогает: Swarm запускает задачу заново."""
         for holder, answer in (("docker-proxy", '[[ $1 != ps ]] || echo web'),
-                               ("dockerd", 'case "$1 $2" in "service ls") echo id1; echo id2 ;; "service inspect") [[ $* == *"PublishedPort 443"*id1*id2 ]] && echo web ;; esac')):
+                               ("dockerd", 'case "$1 $2" in "service ls") echo id1; echo id2 ;; "service inspect") [[ $* == *"PublishedPort 443"*tcp*id1*id2 ]] && echo web ;; esac')):
             with self.subTest(holder=holder):
                 self.fake("ss", """echo 'LISTEN 0 4096 *:443 *:* users:(("%s",pid=812,fd=4))'""" % holder)
                 self.fake("docker", answer)
@@ -452,7 +452,7 @@ class FirewallTest(AptCase):
             self.assertIn("ufw на сервере нет, Airlok его не ставит", out.stdout)
             self.assertIn("80 и 443", out.stdout)
             self.assertIn("sudo apt-get install -y ufw && sudo ufw allow 22/tcp && sudo ufw allow 2222/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && "
-                          "sudo ufw allow 2053/tcp && sudo ufw allow 8443/tcp && sudo ufw allow 51820/udp && sudo ufw enable\n", out.stdout)
+                          "sudo ufw enable. Остальное ufw закроет, а сейчас слушают ещё 2053/tcp, 8443/tcp, 51820/udp: те, что нужны снаружи, откройте до включения", out.stdout)
             self.assertEqual(self.state(), "FIREWALL=off\n")
         out = self.run_firewall(False, setup=no_ufw, KEEPS="iptables-persistent")
         self.assertIn("ufw на сервере нет", out.stdout)
@@ -464,7 +464,8 @@ class FirewallTest(AptCase):
             self.assertEqual(self.ufw(), [])
             self.assertIn("FIREWALL=off\n", self.state())
             self.assertIn("не включает", out.stdout)
-            self.assertIn("sudo ufw allow 22/tcp && sudo ufw allow 2222/tcp && ", out.stdout)
+            self.assertIn("включить: sudo ufw allow 22/tcp && sudo ufw allow 2222/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw enable. ", out.stdout)
+            self.assertNotIn("allow 8443", out.stdout, "порт, который закрывали правила человека, готовая команда не открывает")
         self.assertIn("LETSENCRYPT=1\n", self.state(), "другие настройки сервера остаются")
 
     def test_active_ufw_only_gets_ssh_and_web_ports(self):

@@ -224,10 +224,10 @@ test('server connect in a terminal makes a key, puts it on the server and confir
 
 test('server connect says why ssh did not let in', async (t) => {
   const cases = [
-    [['Permission denied (publickey,password).', 'Permission denied, please try again.\nPermission denied (publickey,password).'], /Пароль не подошёл.*ssh-add/s],
+    [['Permission denied (publickey,password).', 'Permission denied, please try again.\nPermission denied (publickey,password).'], /Пароль не подошёл.*сервер не пускает root по паролю.*airlok_ed25519\.pub.*Host 1\.2\.3\.4\n {2}IdentityFile ПУТЬ_К_КЛЮЧУ\n {2}IdentitiesOnly yes/s],
     [['Too many authentication failures', 'Permission denied, please try again.\nToo many authentication failures'], /Пароль не подошёл/],
-    [['Too many authentication failures', 'Too many authentication failures'], /не принял ни пароль, ни ключи.*ssh-add/],
-    [['Permission denied (publickey).', 'Permission denied (publickey).'], /пускает только по ключу.*ssh-add ПУТЬ_К_КЛЮЧУ.*airlok_ed25519\.pub/],
+    [['Too many authentication failures', 'Too many authentication failures'], /не принял ни пароль, ни ключи.*IdentityFile/s],
+    [['Permission denied (publickey).', 'Permission denied (publickey).'], /пускает только по ключу.*airlok_ed25519\.pub.*IdentityFile/s],
     [['connect to host 1.2.3.4 port 22: Connection refused'], /проверьте адрес и что сервер включён\. Если перед этим не подошёл пароль.*подождите 10 минут/],
     [['Permission denied (publickey,password).', 'kex_exchange_identification: Connection closed by remote host'], /подождите минуту/],
     [['Connection closed by 1.2.3.4 port 22'], /подождите минуту/],
@@ -342,6 +342,10 @@ test('server connect explains a failed install and a changed host key', async (t
   const port = captureIO()
   assert.equal(await main(['server', 'connect', '5.6.7.8', '--port', '2201'], port, env, fakeSystem(dash, [{ code: 255, output: 'Host key verification failed.' }])), 1)
   assert.match(port.errLines.join('\n'), /ssh-keygen -R "\[5\.6\.7\.8\]:2201"\./)
+  const alias = captureIO()
+  const said = 'Host key for [5.6.7.8]:2222 has changed and you have requested strict checking.\nHost key verification failed.'
+  assert.equal(await main(['server', 'connect', 'myvps'], alias, env, fakeSystem(dash, [{ code: 255, output: said }])), 1)
+  assert.match(alias.errLines.join('\n'), /ssh-keygen -R "\[5\.6\.7\.8\]:2222"\./, 'адрес и порт из ~/.ssh/config')
 })
 
 test('server connect stops at once when the server cannot fetch the installer', async (t) => {

@@ -349,13 +349,17 @@ async function ensureAccess(target, key, port, io, sys, echo) {
 // refusal — что делать, когда не подошло ничего. Способы входа сервер называет в отказе, а исчерпав попытки — молчит.
 function refusal(output, target, key) {
   const password = 'Пароль присылает хостер в письме о сервере или показывает в панели управления.'
-  const ownKey = 'Если вы входите на сервер по ключу с фразой или из другого файла, выполните ssh-add ПУТЬ_К_КЛЮЧУ и запустите команду ещё раз.'
-  if (/Permission denied \([^)\n]*(password|keyboard-interactive)|please try again/i.test(output)) return `Пароль не подошёл. ${password} ${ownKey}`
-  if (!/Permission denied \(/i.test(output)) return `Сервер ${target.host} не принял ни пароль, ни ключи этого компьютера. ${password} ${ownKey}`
-  return (
-    `Сервер ${target.host} пускает только по ключу, а ключи этого компьютера не подошли. ${ownKey} ` +
-    `Если такого ключа нет, добавьте серверу в панели хостера ключ из файла ${key}.pub.`
-  )
+  const hoster = `добавьте серверу в панели хостера ключ из файла ${key}.pub`
+  // Не ssh-add: агента может не быть, а в полном агенте до нового ключа попытки не дойдут.
+  const ownKey =
+    `Если вы входите на сервер своим ключом, допишите в файл ~/.ssh/config эти строки и запустите команду ещё раз:\n` +
+    `Host ${target.host}\n  IdentityFile ПУТЬ_К_КЛЮЧУ\n  IdentitiesOnly yes`
+  if (/Permission denied \([^)\n]*(password|keyboard-interactive)|please try again/i.test(output)) {
+    const root = target.user === 'root' ? ` Если пароль точно верный, сервер не пускает root по паролю: ${hoster}.` : ''
+    return `Пароль не подошёл. ${password}${root}\n${ownKey}`
+  }
+  if (!/Permission denied \(/i.test(output)) return `Сервер ${target.host} не принял ни пароль, ни ключи этого компьютера. ${password}\n${ownKey}`
+  return `Сервер ${target.host} пускает только по ключу, а ключи этого компьютера не подошли. Если своего ключа к нему нет, ${hoster}.\n${ownKey}`
 }
 
 // explainFailure объясняет, почему ssh не дошёл до входа. Об отказе во входе решает вызвавший.
@@ -363,11 +367,14 @@ function explainFailure(output, target, port) {
   switch (sshFailure(output)) {
     case 'auth':
       return
-    case 'hostkey':
+    case 'hostkey': {
+      // Имя, под которым ключ записан: порт и адрес бывают и в ~/.ssh/config.
+      const known = /Host key for (\S+) has changed/i.exec(output)?.[1] ?? (port ? `[${target.host}]:${port}` : target.host)
       throw new ServerError(
         `Ключ сервера ${target.host} не совпадает с тем, что этот компьютер помнит. Если сервер переустанавливали, ` +
-          `забудьте старый ключ: ssh-keygen -R ${port ? `"[${target.host}]:${port}"` : target.host}. Если нет — не подключайтесь, это может быть подмена.`,
+          `забудьте старый ключ: ssh-keygen -R ${known.startsWith('[') ? `"${known}"` : known}. Если нет — не подключайтесь, это может быть подмена.`,
       )
+    }
     case 'network':
       throw new ServerError(
         `Не достучаться до ${target.host} по SSH: проверьте адрес${port ? ', порт' : ''} и что сервер включён.` +

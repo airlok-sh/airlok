@@ -44,20 +44,21 @@ start_app() {
 	ok "приложение запущено"
 }
 
-no_room() {
-	die "не хватает места на диске, ${1}: свободно $(mb "$(df -B1 --output=avail "$WORK" | tail -1)"). Освободите место и повторите"
-}
+free_mb() { mb "$(df -B1 --output=avail "$WORK" | tail -1)"; }
+no_room_text() { echo "не хватает места на диске, ${1}: свободно $(free_mb). Освободите место и повторите"; }
+no_room() { die "$(no_room_text "$1")"; }
 
 # Ссылка уходит в curl конфигом из stdin (-K -): в аргументах её прочитал бы любой пользователь
 # сервера. Кавычка или обратная косая черта в ссылке поменяли бы смысл конфига — такие не берём.
 STORE_URL_RE='^https://[^[:space:]"'\''\\]+$'
 check_store_url() { [[ $1 =~ $STORE_URL_RE ]] || die "некорректная ссылка хранилища"; }
 
-# put ФАЙЛ ССЫЛКА — выгрузить по временной ссылке хранилища.
+# put ФАЙЛ ССЫЛКА — выгрузить по временной ссылке хранилища. Не вышло — 1 и причина в LOST, как и у save_part.
 put() {
 	check_store_url "$2"
-	curl -sS --fail --retry 3 --max-time 3600 -T "$1" -o /dev/null -K - <<<"url = \"$2\"" ||
-		die "не удалось выгрузить $(basename "$1") в хранилище"
+	curl -sS --fail --retry 3 --max-time 3600 -T "$1" -o /dev/null -K - <<<"url = \"$2\"" && return 0
+	part_lost failed "не удалось передать в хранилище Airlok" "не удалось выгрузить $(basename "$1") в хранилище"
+	return 1
 }
 
 # get ССЫЛКА ФАЙЛ — скачать по временной ссылке хранилища.
@@ -79,9 +80,15 @@ get() {
 save_part() {
 	local rc=0
 	write_gz "$WORK/$1" "$(disk_room "$WORK")" "${@:2}" || rc=$?
-	((rc != 2)) || no_room "чтобы собрать $1"
-	((rc == 0)) || die "$1 не собрался — причина выше"
+	case $rc in
+	0) return 0 ;;
+	2) part_lost no_space "на сервере не хватило места: свободно $(free_mb)" "$(no_room_text "чтобы собрать $1")" ;;
+	*) part_lost failed "база не отдала данные" "$1 не собрался — причина выше" ;;
+	esac
+	return 1
 }
+
+dump_db() { compose exec -T db pg_dump -U app --no-owner --no-privileges app; }
 
 export_data() {
 	# Оборвётся — приложение запустит on_exit или служба airlok-recover: старое место не должно остаться без сайта.
@@ -90,21 +97,18 @@ export_data() {
 	stop_app
 	if [[ -n ${AIRLOK_DB_URL:-} ]] && has_db; then
 		step "Выгрузка базы"
-		save_part db.sql.gz compose exec -T db pg_dump -U app --no-owner --no-privileges app
-		put "$WORK/db.sql.gz" "$AIRLOK_DB_URL"
+		{ save_part db.sql.gz dump_db && put "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || die "$LOST"
 		ok "база: $(du -h "$WORK/db.sql.gz" | cut -f1) в сжатом виде"
 	fi
 	local uploads=$APP_DIR/shared/uploads
 	if [[ -n ${AIRLOK_FILES_URL:-} && -d $uploads ]]; then
 		step "Выгрузка загрузок"
-		save_part files.tar.gz pack_dir "$uploads"
-		put "$WORK/files.tar.gz" "$AIRLOK_FILES_URL"
+		{ save_part files.tar.gz pack_dir "$uploads" && put "$WORK/files.tar.gz" "$AIRLOK_FILES_URL"; } || die "$LOST"
 		ok "загрузки: $(du -h "$WORK/files.tar.gz" | cut -f1) в сжатом виде"
 	fi
 	if [[ -n ${AIRLOK_DATA_URL:-} ]] && has_data; then
 		step "Выгрузка постоянной папки"
-		save_part data.tar.gz pack_dir "$APP_DIR/shared/data"
-		put "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"
+		{ save_part data.tar.gz pack_dir "$APP_DIR/shared/data" && put "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"; } || die "$LOST"
 		ok "постоянная папка: $(du -h "$WORK/data.tar.gz" | cut -f1) в сжатом виде"
 	fi
 	unfinished_done
@@ -360,38 +364,64 @@ import_data() {
 	printf 'Готово: %s\n' "${1:-данные перенесены, приложение запущено}"
 }
 
-# backup_data — копия базы и постоянной папки в хранилище. Копировать нечего — дашборд увидит, что
-# файлов в хранилище не появилось.
+# backup_data — копия базы и постоянной папки в хранилище. Не снялась папка — команда закончится ошибкой, хотя база уже
+# выгружена: по составу копии дашборд это увидит и базу сохранит, а дашборд, который о составе не знает, не примет её
+# за полную копию. Копировать нечего — файлов в хранилище не появится.
 backup_data() {
-	local room rc=0
 	[[ -n ${AIRLOK_DB_URL:-} ]] || die "нет ссылки на хранилище для копии"
+	PARTS_FILE=${AIRLOK_PARTS_FILE:-}
+	part_uploads
+	has_db || part_mark db absent
+	has_data || part_mark data absent
 	if has_db; then
 		step "Копия базы"
-		save_part db.sql.gz compose exec -T db pg_dump -U app --no-owner --no-privileges app
-		put "$WORK/db.sql.gz" "$AIRLOK_DB_URL"
-		ok "база: $(du -h "$WORK/db.sql.gz" | cut -f1) в сжатом виде"
+		COPY_PART=db
+		backup_db
 	fi
-	if [[ -n ${AIRLOK_DATA_URL:-} ]] && has_data; then
-		step "Копия постоянной папки"
-		room=$(disk_room "$WORK")
-		# Сверх предела хранилища архив не дописываем: место и пауза приложения ушли бы впустую.
-		((room <= DATA_BACKUP_MAX_BYTES)) || room=$((DATA_BACKUP_MAX_BYTES + 1048576))
-		pause_app
-		write_gz "$WORK/data.tar.gz" "$room" pack_dir "$APP_DIR/shared/data" || rc=$?
-		unpause_app || note "приложение ещё на паузе: снять её снова попробует служба airlok-recover@${NAME}"
-		if ((rc == 2 && room > DATA_BACKUP_MAX_BYTES || $(stat -c %s "$WORK/data.tar.gz") > DATA_BACKUP_MAX_BYTES)); then
-			has_db && note "постоянная папка больше 2 ГБ в сжатом виде: в хранилище ушла только база"
-			has_db || die "постоянная папка больше 2 ГБ в сжатом виде: в хранилище она не копируется, копии остались на сервере в ${APP_DIR}/shared/backups"
-		elif ((rc == 2)); then
-			no_room "чтобы собрать копию постоянной папки"
-		elif ((rc)); then
-			die "постоянная папка не скопировалась — причина выше"
+	if has_data; then
+		if [[ -n $LOST ]]; then
+			part_mark data failed 0 "$NOT_TRIED"
+		elif [[ -n ${AIRLOK_DATA_URL:-} ]]; then
+			step "Копия постоянной папки"
+			COPY_PART=data
+			backup_dir
 		else
-			put "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"
-			ok "постоянная папка: $(du -h "$WORK/data.tar.gz" | cut -f1) в сжатом виде"
+			part_mark data failed 0 "дашборд не дал для неё ссылки"
 		fi
 	fi
+	[[ -z $LOST ]] || die "$LOST"
 	printf 'Готово: копия в хранилище\n'
+}
+
+backup_db() {
+	{ save_part db.sql.gz dump_db && put "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || return 0
+	part_done "$WORK/db.sql.gz"
+	ok "база: $(du -h "$WORK/db.sql.gz" | cut -f1) в сжатом виде"
+}
+
+backup_dir() {
+	local room rc=0 big="постоянная папка больше 2 ГБ в сжатом виде"
+	room=$(disk_room "$WORK")
+	# Сверх предела хранилища архив не дописываем: место и пауза приложения ушли бы впустую.
+	((room <= DATA_BACKUP_MAX_BYTES)) || room=$((DATA_BACKUP_MAX_BYTES + 1048576))
+	pause_app
+	write_gz "$WORK/data.tar.gz" "$room" pack_dir "$APP_DIR/shared/data" || rc=$?
+	unpause_app || note "приложение ещё на паузе: снять её снова попробует служба airlok-recover@${NAME}"
+	if ((rc == 2 && room > DATA_BACKUP_MAX_BYTES || $(stat -c %s "$WORK/data.tar.gz") > DATA_BACKUP_MAX_BYTES)); then
+		if has_db; then
+			part_mark data too_big 0 "больше 2 ГБ в сжатом виде"
+			note "${big}: в хранилище её не отправляем"
+		else
+			part_lost too_big "больше 2 ГБ в сжатом виде" "${big}: в хранилище она не копируется, копии остались на сервере в ${APP_DIR}/shared/backups"
+		fi
+	elif ((rc == 2)); then
+		part_lost no_space "на сервере не хватило места: свободно $(free_mb)" "$(no_room_text "чтобы собрать копию постоянной папки")"
+	elif ((rc)); then
+		part_lost failed "папку не удалось упаковать" "постоянная папка не скопировалась — причина выше"
+	elif put "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"; then
+		part_done "$WORK/data.tar.gz"
+		ok "постоянная папка: $(du -h "$WORK/data.tar.gz" | cut -f1) в сжатом виде"
+	fi
 }
 
 # on_exit убирает временное и, если работа оборвалась, возвращает приложение в целое состояние. Не вышло — журнал
@@ -401,6 +431,7 @@ on_exit() {
 	# Процесс конвейера, которого сигнал застал сразу после fork, ещё с нашими ловушками: убирать дважды нельзя.
 	[[ $BASHPID == "$$" ]] || exit "$rc"
 	trap '' TERM INT HUP
+	part_cut
 	if [[ -e $UNFINISHED_DIR/$NAME ]]; then
 		[[ $(unfinished phase) == unpacking ]] || echo "не получилось — возвращаем приложение в работу"
 		settle || echo "приложение не вернулось в работу: служба airlok-recover@${NAME} попробует ещё раз"

@@ -305,6 +305,29 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(self.payload("result", "success", "Готово", path)["title"], "Корзина")
         self.assertNotIn("title", self.payload("result", "success", "Готово"), "у GitHub заголовок дашборд знает сам")
 
+    def test_copy_parts_go_with_result(self):
+        """run_data_move отдаёт состав, который записал рецепт, и при неудаче: база уже может быть в хранилище."""
+        func = re.search(r"^run_data_move\(\) \{\n.*?^\}$", SOURCE, re.S | re.M).group(0)
+        part = {"part": "db", "status": "done", "bytes": 10, "reason": ""}
+        with open(os.path.join(self.tmp.name, "app-data.sh"), "w", encoding="utf-8") as f:
+            f.write(f"""#!/bin/bash
+[[ $1 == start ]] && exit 0
+echo '{json.dumps(part)}' >>"$AIRLOK_PARTS_FILE"; printf '{{"part"' >>"$AIRLOK_PARTS_FILE"; exit 1
+""")
+            os.chmod(f.name, 0o755)
+        script = f"""
+CMD_LOG={self.tmp.name}/log RUN_DIR={self.tmp.name} RECIPES_DIR={self.tmp.name} DATA_TIMEOUT=20
+timeout() {{ "${{@:3}}"; }}; recipe_wait() {{ wait "$1"; }}
+send_result() {{ python3 -c "$PAYLOAD_PY" result "${{@:2}}"; }}
+{func}
+run_data_move 1 backup shop "" "" ""; run_data_move 2 start shop "" "" ""
+"""
+        out = subprocess.run(["bash", "-c", script], env={**os.environ, "PAYLOAD_PY": PAYLOAD_PY}, capture_output=True, text=True, check=True, timeout=30)
+        copy, start = (json.loads(line) for line in out.stdout.splitlines() if line.startswith("{"))
+        self.assertEqual((copy["status"], copy["parts"]), ("failed", [part]))
+        self.assertEqual(start["status"], "success")
+        self.assertNotIn("parts", start, "состав прошлой копии к другой команде не относится")
+
     def test_progress(self):
         self.assertEqual(self.payload("progress")["stages"], [], "до первой отметки этапов нет")
         self.mark("1793000000 source running acme/shop · abc1234", "1793000005 build running Go", "1793000009 build running")
@@ -680,7 +703,7 @@ class HeartbeatTest(unittest.TestCase):
             self.source = f.read()
         self.code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", self.source, re.S).group(1)
 
-    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None):
+    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None, copies=None):
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         with tempfile.TemporaryDirectory() as tmp:
@@ -689,7 +712,12 @@ class HeartbeatTest(unittest.TestCase):
                 paths.append(os.path.join(tmp, name))
                 with open(paths[-1], "w", encoding="utf-8") as f:
                     json.dump(value or {}, f)
-            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy],
+            folder = os.path.join(tmp, "copies")
+            for name, text in (copies or {}).items():
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy, folder],
                                  capture_output=True, text=True, check=True)
         return json.loads(out.stdout)
 
@@ -725,6 +753,39 @@ class HeartbeatTest(unittest.TestCase):
         beat = self.beat()
         self.assertIn("release_links", beat["caps"])
         self.assertNotIn("ai_agent", beat, "без агента поля нет: дашборд не покажет пустой блок")
+
+    def test_reports_copies_left_on_server(self):
+        self.assertNotIn("local_backups", self.beat())
+        part = {"part": "db", "status": "done", "bytes": 10, "reason": ""}
+        copies = {"shop": "nightly 1766450000\n" + json.dumps(part) + "\n", "cut": 'nightly 1766450000\n{"part"', "empty": ""}
+        for strict in ("0", "1"):
+            self.assertEqual(self.beat(strict=strict, copies=copies)["local_backups"],
+                             [{"app": "shop", "kind": "nightly", "at": 1766450000, "parts": [part]}], "недописанное отметку не роняет")
+
+    def test_copy_report_waits_for_dashboard(self):
+        """Итог копии уходит, пока дашборд его не принял, и новый не пропадает, даже если лёг во время запроса."""
+        funcs = [re.search(r"^%s\(\) \{\n.*?^\}$" % name, self.source, re.S | re.M).group(0) for name in ("claim_copies", "heartbeat")]
+        with open(LIB, encoding="utf-8") as f:
+            sending = re.search(r"(?m)^COPIES_SENDING=.*$", f.read()).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            copies = os.path.join(tmp, "copies")
+            script = f"""
+STATE_DIR={tmp} COPIES_DIR={copies} RECIPES_DIR={tmp} SERVER_CONF=/dev/null
+{sending}
+strict_mode() {{ return 0; }}; ctl_installed() {{ return 1; }}; sshd() {{ return 1; }}; conf_value() {{ :; }}; agent_version() {{ echo v; }}
+timeout() {{ return 1; }}
+python3() {{ [[ $1 != -c ]] || cat "${{@: -1}}"/* 2>/dev/null || true; }}
+dashboard_call() {{ cat {tmp}/heartbeat.json >>{tmp}/sent; [[ -z ${{LATE:-}} ]] || echo "$LATE" >{copies}/shop; echo "$CODE"; }}
+{chr(10).join(funcs)}
+CODE=204 heartbeat
+mkdir {copies}; echo first >{copies}/shop
+CODE=000 heartbeat; CODE=500 LATE=second heartbeat
+CODE=204 LATE=third heartbeat; CODE=204 heartbeat; CODE=204 heartbeat
+echo named >{copies}/sending; CODE=204 heartbeat; CODE=204 heartbeat; true
+"""
+            subprocess.run(["bash", "-c", script], check=True, capture_output=True, timeout=30)
+            with open(os.path.join(tmp, "sent"), encoding="utf-8") as f:
+                self.assertEqual(f.read().split(), ["first", "first", "second", "third", "named"], "имя приложения не спорит со служебной папкой")
 
     def test_reports_ai_agent(self):
         beat = self.beat(ai_report={"tools": {"claude": "2.1.0"}, "login": "yes", "remote": "running"})

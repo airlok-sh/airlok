@@ -476,16 +476,28 @@ def apt_percent(path):
     return 0
 
 
+# copy_parts — состав копии от app-data.sh, по объекту JSON в строке. Недописанную строку пропускаем.
+def copy_parts(path):
+    out = []
+    for line in read(path).splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
 mode, status, message, log_path, stages_path = sys.argv[1:6]
 title_path = sys.argv[6] if len(sys.argv) > 6 else ""
-status_path = sys.argv[7] if len(sys.argv) > 7 else ""
+# progress — строки APT::Status-Fd, result — состав копии.
+extra_path = sys.argv[7] if len(sys.argv) > 7 else ""
 log = ANSI.sub("", read(log_path))
 tail = log.encode()[-32768:].decode("utf-8", "ignore")
 st = stages(stages_path, status if mode == "result" else "running", time.time())
 if mode == "progress":
     body = {"log": tail, "stages": st or []}
-    if status_path:
-        body["percent"] = apt_percent(status_path)
+    if extra_path:
+        body["percent"] = apt_percent(extra_path)
     print(json.dumps(body, ensure_ascii=False))
     sys.exit(0)
 if not message:
@@ -503,6 +515,9 @@ if st is not None:
 title = " ".join(read(title_path).split())[:500]
 if title:
     body["title"] = title
+parts = copy_parts(extra_path)
+if parts:
+    body["parts"] = parts
 print(json.dumps(body, ensure_ascii=False))
 '
 
@@ -514,7 +529,7 @@ jitter() { echo $(($1 + RANDOM % ($1 / 2 + 1))); }
 # отправляется. Не дошёл — его дошлёт основной цикл, а агент тем временем берёт новые команды.
 # Дашборд принимает повтор итога без последствий: закрытая команда второй раз не закрывается.
 send_result() {
-	local id=$1 status=$2 message=$3 log=${4:-} stages=${5:-} title=${6:-} name up
+	local id=$1 status=$2 message=$3 log=${4:-} stages=${5:-} title=${6:-} parts=${7:-} name up
 	# Службу остановили посреди долгой команды: рецепт оборван, и причина не в проекте.
 	if [[ ${LONG_STOP:-} == 1 && $status == failed ]]; then
 		message=$STOP_MESSAGE
@@ -526,8 +541,8 @@ send_result() {
 	name=$(printf '%015d' "$up")-${id}-${status}
 	# Вид команды неизвестен, если её не удалось разобрать: это могла быть и выкатка.
 	[[ ${CMD_KIND:-} == deploy || ${CMD_KIND:-} == unknown ]] && name+=-hold
-	if ! result_file "$name" "$status" "$message" "$log" "$stages" "$title" &&
-		! { [[ ${LONG_STOP:-} == 1 ]] && result_file "$name" "$status" "$message" "$log" "$stages" "$title"; }; then
+	if ! result_file "$name" "$status" "$message" "$log" "$stages" "$title" "$parts" &&
+		! { [[ ${LONG_STOP:-} == 1 ]] && result_file "$name" "$status" "$message" "$log" "$stages" "$title" "$parts"; }; then
 		echo "итог команды ${id} (${status}) не удалось сохранить в ${RESULTS_DIR} (кончилось место?), в дашборд он не уйдёт"
 		return
 	fi
@@ -537,7 +552,7 @@ send_result() {
 	return 0
 }
 
-# result_file ИМЯ СТАТУС СООБЩЕНИЕ ЛОГ ЭТАПЫ ЗАГОЛОВОК — итог в очередь. Через временный файл: отправка не
+# result_file ИМЯ СТАТУС СООБЩЕНИЕ ЛОГ ЭТАПЫ ЗАГОЛОВОК СОСТАВ — итог в очередь. Через временный файл: отправка не
 # должна подхватить недописанный.
 result_file() {
 	local tmp=$RESULTS_DIR/.$1.tmp
@@ -912,21 +927,19 @@ run_ssh_password() {
 # run_data_move — данные приложения: выгрузить и загрузить при переезде, запустить остановленное
 # снова, сделать копию базы или восстановить её. Ссылки на хранилище — только в окружении app-data.sh.
 run_data_move() {
-	local id=$1 op=$2 app=$3 db_url=$4 files_url=$5 data_url=$6 log=$CMD_LOG rc message=""
+	local id=$1 op=$2 app=$3 db_url=$4 files_url=$5 data_url=$6 log=$CMD_LOG parts=$RUN_DIR/copy-parts rc status=failed message=""
 	echo "команда ${id}: данные ${app} — ${op}"
 	install -m 600 /dev/null "$log"
-	AIRLOK_DB_URL=$db_url AIRLOK_FILES_URL=$files_url AIRLOK_DATA_URL=$data_url timeout --kill-after=60 "$DATA_TIMEOUT" \
+	rm -f "$parts"
+	AIRLOK_DB_URL=$db_url AIRLOK_FILES_URL=$files_url AIRLOK_DATA_URL=$data_url AIRLOK_PARTS_FILE=$parts timeout --kill-after=60 "$DATA_TIMEOUT" \
 		"$RECIPES_DIR/app-data.sh" "$op" "$app" </dev/null >"$log" 2>&1 &
 	recipe_wait $!
 	rc=$?
 	if ((rc == 124 || rc == 137)); then
 		message="работа с данными не уложилась в $((DATA_TIMEOUT / 60)) минут и была остановлена"
 	fi
-	if ((rc == 0)); then
-		send_result "$id" success "$message" "$log"
-	else
-		send_result "$id" failed "$message" "$log"
-	fi
+	((rc)) || status=success
+	send_result "$id" "$status" "$message" "$log" "" "" "$parts"
 }
 
 # heartbeat_now — отметка с состоянием сервера сразу, а не через минуту: дашборд покажет,

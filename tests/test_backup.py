@@ -7,7 +7,9 @@ import concurrent.futures
 import fcntl
 import gzip
 import io
+import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -67,7 +69,7 @@ while [ $# -gt 0 ]; do
 	case $1 in -T) put=$2; shift ;; -o) out=$2; shift ;; --max-filesize) max=$2; shift ;; esac
 	shift
 done
-[ -n "$put" ] && exec cp "$put" "$file"
+[ -n "$put" ] && { [ -e "$FAKE/no-put-${url##*/}" ] && exit 22; exec cp "$put" "$file"; }
 [ -e "$file" ] || exit 22
 [ "$(stat -c %s "$file")" -le "$max" ] || exit 63
 exec cp "$file" "$out"
@@ -129,6 +131,14 @@ def dump(value, end=DUMP_END):
     return gzip.compress(f"-- VALUE {value}\n{end}".encode())
 
 
+def by_part(lines):
+    parts = [json.loads(line) for line in lines]
+    found = {p["part"]: (p["status"], p["reason"]) for p in parts}
+    assert len(found) == len(parts), f"часть названа дважды: {parts}"
+    assert all((p["bytes"] > 0) == (p["status"] == "done") for p in parts), parts
+    return found
+
+
 class Server:
     """Каталог, в котором рецепты видят сервер с одним приложением shop."""
 
@@ -174,6 +184,19 @@ class Server:
 
     def shell(self, code):
         return subprocess.run(["bash", "-c", f'source "{self.recipes}/lib.sh"; NAME=shop APP_DIR={self.app}; {code}'], env=self.env, capture_output=True, text=True, timeout=60)
+
+    def parts(self, *args, **env):
+        """Копия в хранилище: ответ рецепта и состав, который он записал для агента."""
+        path = os.path.join(self.root, "parts")
+        if os.path.exists(path):
+            os.unlink(path)
+        out = self.run("app-data.sh", "backup", "shop", *args, AIRLOK_PARTS_FILE=path, **env)
+        return out, by_part(self.read(path).splitlines())
+
+    def report(self):
+        """Итог последней копии на сервере, который заберёт отметка: вид и состав."""
+        head, *lines = self.read(os.path.join(self.root, "run/airlok-copies/shop")).splitlines()
+        return head.split()[0], by_part(lines)
 
     def put(self, db=None, data=None):
         for name, value in (("db.sql.gz", db), ("data.tar.gz", data)):
@@ -344,6 +367,124 @@ used=$(cat "{s.backups}"/*.data.tar.gz "{s.backups}"/before-deploy/*.data.tar.gz
         self.assertEqual(len(s.files()), 2)
 
 
+class PartsTest(ServerCase):
+    """Состав копии: что в неё попало, чего нет и почему."""
+    DONE, ABSENT = ("done", ""), ("absent", "")
+    TOO_BIG = ("too_big", "больше 2 ГБ в сжатом виде")
+
+    def compose(self, *volumes, db=True):
+        self.server.write(os.path.join(self.server.app, "compose.yml"),
+                          f"services:\n  app:\n    volumes: [{', '.join(volumes)}]\n" + ("  db:\n" if db else ""))
+
+    def big_folder(self):
+        # Архив больше предела, не занимая места: сам предел в рецепте уменьшен.
+        path = os.path.join(self.server.recipes, "app-data.sh")
+        source, count = re.subn(r"(?m)^DATA_BACKUP_MAX_BYTES=.*$", "DATA_BACKUP_MAX_BYTES=1000000", self.server.read(path))
+        self.assertEqual(count, 1)
+        self.server.write(path, source + "\n", 0o755)
+        with open(os.path.join(self.server.data, "random"), "wb") as f:
+            f.write(os.urandom(3 << 20))
+
+    def test_full_copy(self):
+        out, parts = self.server.parts()
+        self.ok(out)
+        self.assertEqual(parts, {"uploads": self.ABSENT, "db": self.DONE, "data": self.DONE})
+        self.ok(self.server.run("app-backup.sh", "shop", "--nightly"))
+        self.assertEqual(self.server.report(), ("nightly", parts))
+
+    def test_uploads_are_not_called_absent(self):
+        self.compose("/srv/apps/shop/shared/uploads:/data/uploads")
+        out, parts = self.server.parts()
+        self.ok(out)
+        self.assertEqual(parts, {"db": self.DONE, "data": self.ABSENT}, "загрузки есть, а в копии их нет: молчим, но «нет» не говорим")
+
+    def test_nothing_to_copy_is_not_an_error(self):
+        self.compose(db=False)
+        nothing = {"uploads": self.ABSENT, "db": self.ABSENT, "data": self.ABSENT}
+        out, parts = self.server.parts()
+        self.ok(out)
+        self.assertEqual(parts, nothing)
+        self.ok(self.server.run("app-backup.sh", "shop"))
+        self.assertEqual(self.server.report(), ("manual", nothing))
+
+    def test_folder_only(self):
+        self.compose("/shared/data:/data", db=False)
+        out, parts = self.server.parts()
+        self.ok(out)
+        self.assertEqual((parts["db"], parts["data"]), (self.ABSENT, self.DONE))
+
+    def test_big_folder_does_not_spoil_base(self):
+        self.big_folder()
+        out, parts = self.server.parts()
+        self.ok(out)
+        self.assertEqual((parts["db"], parts["data"]), (self.DONE, self.TOO_BIG))
+        self.assertEqual(os.listdir(self.server.store), ["db.sql.gz"])
+        self.ok(self.server.run("app-backup.sh", "shop"))
+        self.assertEqual(self.server.report()[1]["data"], self.DONE, "на самом сервере предела нет")
+        self.compose("/shared/data:/data", db=False)
+        out, parts = self.server.parts()
+        self.failed(out, "постоянная папка больше 2 ГБ")
+        self.assertEqual((parts["db"], parts["data"]), (self.ABSENT, self.TOO_BIG))
+
+    def test_no_space(self):
+        s = self.server
+        with open(os.path.join(s.data, "random"), "wb") as f:
+            f.write(os.urandom(3 << 20))
+        s.write(os.path.join(s.fake, "free"), str(2 << 20))
+        lost = ("no_space", "на сервере не хватило места: свободно 2 МБ")
+        out, parts = s.parts()
+        self.failed(out, "не хватает места на диске")
+        self.assertEqual((parts["db"], parts["data"]), (self.DONE, lost))
+        self.assertEqual(os.listdir(s.store), ["db.sql.gz"], "база уже в хранилище")
+        self.failed(s.run("app-backup.sh", "shop", "--before-deploy"), "не хватает места на диске для копии (папка /data)")
+        self.assertEqual(s.report(), ("before-deploy", {"uploads": self.ABSENT, "db": self.DONE, "data": lost}))
+        self.assertEqual(s.state, (WAS, []))
+
+    def test_base_failed(self):
+        s = self.server
+        s.write(os.path.join(s.fake, "dump-fails"), "")
+        skipped = ("failed", "не снимали: база не скопировалась")
+        out, parts = s.parts()
+        self.failed(out, "db.sql.gz не собрался")
+        self.assertEqual((parts["db"], parts["data"]), (("failed", "база не отдала данные"), skipped))
+        self.failed(s.run("app-backup.sh", "shop", "--nightly"), "копия не снялась (база)")
+        self.assertEqual(s.report()[1]["data"], skipped)
+        self.assertEqual(s.files(), [])
+
+    def test_storage_refused(self):
+        self.server.write(os.path.join(self.server.fake, "no-put-data.tar.gz"), "")
+        out, parts = self.server.parts()
+        self.failed(out, "не удалось выгрузить data.tar.gz")
+        self.assertEqual((parts["db"], parts["data"]), (self.DONE, ("failed", "не удалось передать в хранилище Airlok")))
+
+    def test_cut_in_the_middle(self):
+        hook = {"BASH_ENV": os.path.join(self.server.root, "hook.sh"), "ARM_ON": "pause_app", "KILL_AT": "6", "KILL_SIG": str(int(signal.SIGTERM))}
+        self.failed(self.server.run("app-backup.sh", "shop", "--nightly", **hook), "")
+        kind, parts = self.server.report()
+        self.assertEqual((kind, parts["db"], parts["data"]), ("nightly", self.DONE, ("failed", "копия оборвалась")))
+        out, parts = self.server.parts(**hook)
+        self.assertEqual((parts["db"], parts["data"]), (self.DONE, ("failed", "копия оборвалась")))
+        self.assertEqual(os.listdir(os.path.join(self.server.root, "run/airlok-copies")), ["shop"], "черновик состава убран")
+
+    def test_cut_between_parts(self):
+        """Обрыв, когда база готова, а до папки не дошли: копия без папки не должна сойти за полную."""
+        cut = ("failed", "копия оборвалась")
+        hook = {"BASH_ENV": os.path.join(self.server.root, "hook.sh"), "KILL_AT": "1", "KILL_SIG": str(int(signal.SIGTERM))}
+        self.failed(self.server.run("app-backup.sh", "shop", "--nightly", ARM_ON="rotate", **hook), "")
+        self.assertEqual(self.server.report(), ("nightly", {"uploads": self.ABSENT, "db": self.DONE, "data": cut}))
+        out, parts = self.server.parts(ARM_ON="Копия постоянной папки", **hook)
+        self.failed(out, "")
+        self.assertEqual(parts, {"uploads": self.ABSENT, "db": self.DONE, "data": cut})
+        out, parts = self.server.parts(ARM_ON="Копия базы", **hook)
+        self.failed(out, "")
+        self.assertEqual(parts, {"uploads": self.ABSENT, "db": cut, "data": cut})
+
+    def test_report_does_not_stop_copy(self):
+        self.server.write(os.path.join(self.server.root, "run/airlok-copies"), "")
+        self.ok(self.server.run("app-backup.sh", "shop", "--nightly"))
+        self.assertEqual(len(self.server.files()), 2)
+
+
 class LockTest(ServerCase):
     def hold(self, who):
         """Замок приложения занят: кем — в файле рядом, как его пишет app_lock."""
@@ -370,6 +511,16 @@ class LockTest(ServerCase):
             lock.close()
             self.ok(copy.result())
         self.assertEqual(len(self.server.files()), 2)
+
+    def test_missed_night_copy_is_reported(self):
+        self.hold("deploy")
+        path = os.path.join(self.server.recipes, "app-backup.sh")
+        source, count = re.subn(r"(?m)^(\t--nightly\) .*wait=)\d+", r"\g<1>1", self.server.read(path))
+        self.assertEqual(count, 1, "время ожидания ночной копии")
+        self.server.write(path, source + "\n", 0o755)
+        self.failed(self.server.run("app-backup.sh", "shop", "--nightly"), "копия не снята: у shop идёт публикация")
+        kind, parts = self.server.report()
+        self.assertEqual((kind, parts["db"], parts["data"]), ("nightly", *[("failed", "у shop идёт публикация")] * 2))
 
     def test_deploy_waits_only_for_copy(self):
         self.hold("deploy")

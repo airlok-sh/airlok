@@ -109,7 +109,26 @@ check_app() {
 HEARTBEAT_PY='
 import json, os, sys
 
-version, password, letsencrypt, env_key, ssh_report, os_report, strict, ai_report, ctl, policy = sys.argv[1:11]
+
+# local_backups — итоги копий, которые остались на сервере (app-backup.sh): строка «вид время», дальше состав.
+def local_backups(folder):
+    out = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                kind, at = f.readline().split()
+                out.append({"app": name, "kind": kind, "at": int(at), "parts": [json.loads(line) for line in f]})
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+version, password, letsencrypt, env_key, ssh_report, os_report, strict, ai_report, ctl, policy, copies = sys.argv[1:12]
+backups = local_backups(copies)
 mem = {}
 with open("/proc/meminfo") as f:
     for line in f:
@@ -171,15 +190,28 @@ print(json.dumps({
     "os_reboot_required": os_updates.get("reboot_required"),
     # Пользователь ai и его инструменты: без содержимого сессий, только версии, вход и Remote Control.
     **({"ai_agent": ai_agent} if isinstance(ai_agent, dict) and ai_agent else {}),
+    # Только состояние: что в копии есть и чего нет. Поэтому и в строгом режиме.
+    **({"local_backups": backups} if backups else {}),
 }))
 '
+
+# claim_copies — забрать итоги копий в отправку переименованием: итог, который ляжет, пока идёт запрос, с отправленным не
+# спутается. Не ушедшее прошлым разом остаётся там же, если его не сменило новое.
+claim_copies() {
+	local f
+	compgen -G "$COPIES_DIR/*" >/dev/null || return 0
+	install -d -m 700 "$COPIES_SENDING"
+	for f in "$COPIES_DIR"/*; do
+		[[ ! -f $f ]] || mv -f "$f" "$COPIES_SENDING/"
+	done
+}
 
 # Отметка «сервер на связи» с его состоянием: о сайтах healthcheck сообщает только при
 # изменениях, и без неё молчащий исправный сервер выглядел бы в дашборде пропавшим. В ней же —
 # опись SSH-ключей и новые входы: тело бывает в сотни килобайт, поэтому идёт из файла.
 heartbeat() {
 	local conf password=null le=false key="" strict=0 body=$STATE_DIR/heartbeat.json ssh=$STATE_DIR/ssh-report.json os=$STATE_DIR/os-report.json
-	local ai=$STATE_DIR/ai-report.json ctl=0 policy="" code
+	local ai=$STATE_DIR/ai-report.json copies=$COPIES_SENDING ctl=0 policy="" code
 	if strict_mode; then
 		strict=1
 		policy=$(python3 "$RECIPES_DIR/strict.py" answers 2>/dev/null) || policy=""
@@ -201,15 +233,17 @@ heartbeat() {
 	fi
 	timeout 120 python3 "$RECIPES_DIR/osupdates.py" report "$STATE_DIR" >"$os" 2>/dev/null || echo '{}' >"$os"
 	timeout 60 python3 "$RECIPES_DIR/aiagent.py" report >"$ai" 2>/dev/null || echo '{}' >"$ai"
-	python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" >"$body" || return
+	claim_copies
+	python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
 	code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	# Дашборд старше описи ключей не примет большое тело: отмечаемся без неё, опись уйдёт позже.
 	if [[ $code == 413 ]]; then
-		python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" >"$body" || return
+		python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
 		code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	elif [[ $code == 2?? ]] && ! ((strict)); then
 		python3 "$RECIPES_DIR/sshkeys.py" report-sent "$STATE_DIR"
 	fi
+	[[ $code != 2?? ]] || rm -f "$copies"/*
 	# Дашборд старой версии heartbeat не знает — отмечаемся, как раньше.
 	[[ $code == 404 ]] && dashboard_call GET /agent/v1/ping >/dev/null
 }

@@ -66,20 +66,32 @@ check_room() {
 	need=$(last_size "$1")
 	((need <= now)) || need=$now
 	[[ $KIND != before-deploy ]] || need=0
-	((room > 0 && need <= room)) || no_room "$2"
+	((room > 0 && need <= room)) && return 0
+	no_room "$2"
+	return 1
 }
 
 no_room() {
-	die "не хватает места на диске для копии (${1}): свободно $(mb "$(df -B1 --output=avail "$DIR" | tail -1)"). Освободите место или уберите лишние копии из ${BACKUPS}"
+	local free
+	free=$(mb "$(df -B1 --output=avail "$DIR" | tail -1)")
+	part_lost no_space "на сервере не хватило места: свободно ${free}" \
+		"не хватает места на диске для копии (${1}): свободно ${free}. Освободите место или уберите лишние копии из ${BACKUPS}"
 }
 
-# write_part РАСШИРЕНИЕ ЧТО КОМАНДА… — вывод команды в недописанную копию.
+# write_part РАСШИРЕНИЕ ЧТО КОМАНДА… — вывод команды в недописанную копию. Не вышло — 1, причина в LOST.
 write_part() {
 	local what=$2 rc=0
 	PART=$DIR/$STAMP$SUFFIX.$1.part
 	write_gz "$PART" "$(disk_room "$DIR")" "${@:3}" || rc=$?
-	((rc != 2)) || no_room "$what"
-	((rc == 0)) || die "копия не снялась (${what}) — причина выше"
+	((rc)) || return 0
+	rm -f "$PART"
+	PART=""
+	if ((rc == 2)); then
+		no_room "$what"
+	else
+		part_lost failed "данные не прочитались" "копия не снялась (${what}) — причина выше"
+	fi
+	return 1
 }
 
 # keep_part РАСШИРЕНИЕ ЧТО — копия готова: дать ей имя и убрать лишние прежние того же вида.
@@ -90,6 +102,7 @@ keep_part() {
 	sync "$DIR"
 	PART=""
 	size=$(stat -c %s "$out")
+	part_done "$out"
 	rotate "$DIR" "$SUFFIX" "$1" "$KEEP" "$out"
 	# Не поместится следующая — встанут и публикации, и ночные копии.
 	if tight "$size"; then rotate "$BACKUPS/before-deploy" "" "$1" 1 "$out"; fi
@@ -127,12 +140,58 @@ rotate() {
 	done
 }
 
+copy_db() {
+	COPY_PART=db
+	check_room sql.gz "база" "$(compose exec -T db psql -U app -d app -tAc "SELECT pg_database_size('app')" 2>/dev/null || echo 0)" || return 0
+	write_part sql.gz "база" compose exec -T db pg_dump -U app app || return 0
+	keep_part sql.gz "база"
+}
+
+copy_data() {
+	local ready=0
+	COPY_PART=data
+	check_room data.tar.gz "папка /data" "$(du -sB1 "$APP_DIR/shared/data" | cut -f1)" || return 0
+	pause_app
+	write_part data.tar.gz "папка /data" pack_dir "$APP_DIR/shared/data" links && ready=1
+	unpause_app || note "приложение ещё на паузе: снять её снова попробует служба airlok-recover@${NAME}"
+	((!ready)) || keep_part data.tar.gz "папка /data"
+}
+
+# report_start и report_save — итог копии для дашборда. Пишется рядом и меняется целиком: отметка могла бы прочитать его
+# на середине.
+report_start() {
+	local file=$COPIES_DIR/.$NAME.$$
+	# Сведения о копии не важнее самой копии: не записались — снимаем без них.
+	install -d -m 700 "$COPIES_DIR" && : >"$file" && PARTS_FILE=$file || true
+}
+
+report_save() {
+	[[ -n ${PARTS_FILE:-} ]] || return 0
+	{ printf '%s %s\n' "$KIND" "$(date +%s)" && cat "$PARTS_FILE"; } >"$PARTS_FILE.new" && mv -f "$PARTS_FILE.new" "$COPIES_DIR/$NAME" || true
+	rm -f "$PARTS_FILE" "$PARTS_FILE.new"
+}
+
+has_db() { grep -q '^  db:' "$APP_DIR/compose.yml"; }
+has_data() { grep -q '/shared/data:/data' "$APP_DIR/compose.yml"; }
+
+# missed_night — ночная копия так и не дождалась замка. Остальные виды заказывает человек или публикация: они узнают сразу.
+missed_night() {
+	[[ $KIND == nightly ]] || return 0
+	report_start
+	part_uploads
+	if has_db; then part_mark db failed 0 "$1"; else part_mark db absent; fi
+	if has_data; then part_mark data failed 0 "$1"; else part_mark data absent; fi
+	report_save
+}
+
 on_exit() {
 	local rc=$?
 	# Процесс конвейера, которого сигнал застал сразу после fork, ещё с нашими ловушками: убирать дважды нельзя.
 	[[ $BASHPID == "$$" ]] || exit "$rc"
 	trap '' TERM INT HUP
 	[[ -z ${PART:-} ]] || rm -f "$PART"
+	part_cut
+	report_save
 	unpause_app || note "приложение ещё на паузе: снять её снова попробует служба airlok-recover@${NAME}"
 	exit "$rc"
 }
@@ -158,31 +217,28 @@ main() {
 	esac
 	[[ -f $APP_DIR/compose.yml ]] || die "приложение ${NAME} на этом сервере ещё не публиковали"
 
-	app_lock "$NAME" copy "$wait" || die "копия не снята: $(app_lock_reason "$NAME")"
+	if ! app_lock "$NAME" copy "$wait"; then
+		missed_night "$(app_lock_reason "$NAME")"
+		die "копия не снята: $(app_lock_reason "$NAME")"
+	fi
 	# Только под замком: до него в журнале может быть пауза, которую поставила чужая копия.
 	trap on_exit EXIT
 	trap 'exit 143' TERM INT HUP
-	local db=0 data=0
-	grep -q '^  db:' "$APP_DIR/compose.yml" && db=1
-	grep -q '/shared/data:/data' "$APP_DIR/compose.yml" && data=1
-	((db || data)) || return 0
+	report_start
+	part_uploads
+	has_db || part_mark db absent
+	has_data || part_mark data absent
+	has_db || has_data || return 0
 	install -d -m 700 "$BACKUPS" "$DIR"
 	# Недописанное прошлым разом: .part пишут только под этим замком, .tmp — скрипт прежней версии, без замка.
 	find "$BACKUPS" -maxdepth 2 -type f -regextype posix-extended -regex ".*/${STAMP_RE}(-manual)?\.(sql|data\.tar)\.gz\.(part|tmp)" \
 		\( -name '*.part' -o -mmin +60 \) -delete
 	STAMP=$(date +%Y%m%d-%H%M%S)
-	if ((db)); then
-		check_room sql.gz "база" "$(compose exec -T db psql -U app -d app -tAc "SELECT pg_database_size('app')" 2>/dev/null || echo 0)"
-		write_part sql.gz "база" compose exec -T db pg_dump -U app app
-		keep_part sql.gz "база"
+	! has_db || copy_db
+	if has_data; then
+		if [[ -z $LOST ]]; then copy_data; else part_mark data failed 0 "$NOT_TRIED"; fi
 	fi
-	if ((data)); then
-		check_room data.tar.gz "папка /data" "$(du -sB1 "$APP_DIR/shared/data" | cut -f1)"
-		pause_app
-		write_part data.tar.gz "папка /data" pack_dir "$APP_DIR/shared/data" links
-		unpause_app || note "приложение ещё на паузе: снять её снова попробует служба airlok-recover@${NAME}"
-		keep_part data.tar.gz "папка /data"
-	fi
+	[[ -z $LOST ]] || die "$LOST"
 }
 
 main "$@"

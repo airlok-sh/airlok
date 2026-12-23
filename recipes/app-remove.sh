@@ -170,7 +170,7 @@ main() {
 	remove_site
 	remove_git_cache
 	remove_files
-	rm -f "/var/lib/airlok/health/${NAME}" "$JOBS_DIR/airlok-publish-${NAME}".* "$JOBS_DIR/airlok-restart-${NAME}".*
+	rm -f "/var/lib/airlok/health/${NAME}" "$COPIES_DIR/$NAME" "$COPIES_SENDING/$NAME" "$JOBS_DIR/airlok-publish-${NAME}".* "$JOBS_DIR/airlok-restart-${NAME}".*
 	# Кэш сборки — не данные: без приложения он только занимает диск.
 	rm -rf --one-file-system "/var/lib/airlok/cache/${NAME}" "/var/lib/airlok/cache/${NAME}.used" "/var/lib/airlok/cache/${NAME}.deps" \
 		"/var/lib/airlok/cache/${NAME}.modules" "/var/lib/airlok/cache/${NAME}.modules.key" "/var/lib/airlok/cache/${NAME}.modules.tmp" \

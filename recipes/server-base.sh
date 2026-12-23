@@ -70,6 +70,10 @@ port_busy() {
 		return
 	fi
 	service=$(swarm_service "$port")
+	if swarm_worker && [[ -n $service || -z $(docker ps -q --filter "publish=$port" 2>/dev/null) ]]; then
+		echo "порт ${port} нужен сайтам Airlok, но его занимает служба Docker Swarm${service:+ ${service}}. Остановить её можно только на управляющем сервере Swarm: найдите её там командой sudo docker service ls и, если она не нужна, остановите: sudo docker service scale ${service:-ИМЯ}=0, а если команда ответит ошибкой, удалите службу: sudo docker service rm ${service:-ИМЯ}. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+		return
+	fi
 	if [[ -n $service ]]; then
 		echo "порт ${port} нужен сайтам Airlok, но его занимает служба Docker Swarm ${service}. Если она не нужна, остановите её: sudo docker service scale ${service}=0, а если команда ответит ошибкой, удалите службу: sudo docker service rm ${service}. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
 		return
@@ -77,8 +81,12 @@ port_busy() {
 	echo "порт ${port} нужен сайтам Airlok, но его занимает контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, выключите, чтобы сам не поднялся: sudo docker update --restart no ИМЯ, затем sudo docker stop ИМЯ. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
 }
 
-# swarm_service ПОРТ — служба Swarm, которая его публикует. Метка контейнера выручает на рабочем узле: там Docker о
-# службах не рассказывает.
+# swarm_worker — сервер в Swarm, но не управляющий: командовать службами с него нельзя, а о порте, который Swarm открыл
+# на всех серверах сразу, Docker здесь молчит.
+swarm_worker() { [[ $(docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null) == "active false" ]]; }
+
+# swarm_service ПОРТ — служба Swarm, которая его публикует. Метка контейнера выручает на рабочем узле, если служба
+# открывает порт только там, где запущена.
 swarm_service() {
 	{
 		docker service ls -q | xargs -r docker service inspect \
@@ -196,18 +204,19 @@ needs_ufw() {
 packages() {
 	step "Пакеты и обновления"
 	docker_packages
-	local pkgs=("${DOCKER_PKGS[@]}" nginx fail2ban unattended-upgrades python3-yaml openssl rsync) p missing=0 names="nginx, fail2ban"
+	local pkgs=("${DOCKER_PKGS[@]}" nginx fail2ban unattended-upgrades python3-yaml openssl rsync) p missing=() names="nginx, fail2ban"
 	if needs_ufw; then
 		pkgs+=(ufw)
 		names="nginx, ufw, fail2ban"
 	fi
 	for p in "${pkgs[@]}"; do
-		pkg_installed "$p" || missing=1
+		pkg_installed "$p" || missing+=("$p")
 	done
 	# Всё уже стоит — apt не трогаем: обновление агента не должно каждый раз скачивать списки пакетов.
 	# Новые версии этих пакетов ставят автообновления безопасности и обновление системы из дашборда.
-	if ((missing)); then
-		apt_install пакеты "${pkgs[@]}"
+	# Просим только недостающие: замороженный через apt-mark hold рядом с ними apt принял бы за попытку его обновить.
+	if ((${#missing[@]})); then
+		apt_install пакеты "${missing[@]}"
 		ok "${DOCKER_NOTE}, ${names} установлены"
 	else
 		ok "${DOCKER_NOTE}, ${names} уже установлены"

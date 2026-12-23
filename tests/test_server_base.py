@@ -219,7 +219,7 @@ class PreflightTest(AptCase):
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
 
     def preflight(self, first_run="yes", **env):
-        return self.run_funcs(("pkg_installed", "iptables_package", "check_firewall", "port_busy", "swarm_service", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
+        return self.run_funcs(("pkg_installed", "iptables_package", "check_firewall", "port_busy", "swarm_worker", "swarm_service", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
 
     def test_good_server(self):
         out = self.preflight()
@@ -252,6 +252,17 @@ class PreflightTest(AptCase):
                 for part in ("порт 443 ", "Swarm web", "docker service scale web=0", "docker service rm web"):
                     self.assertIn(part, err)
                 self.assertNotIn("docker stop", err)
+
+    def test_port_of_swarm_on_a_worker_node(self):
+        self.fake("ss", """echo 'LISTEN 0 4096 *:80 *:* users:(("dockerd",pid=812,fd=4))'""")
+        info = 'case "$*" in info*) echo "active false" ;; '
+        manager = "только на управляющем сервере"
+        self.fake("docker", info + "ps*) ;; *) exit 1 ;; esac")
+        self.assertRegex(self.preflight().stderr, "служба Docker Swarm. Остановить её можно %s.*scale ИМЯ=0" % manager)
+        self.fake("docker", info + "'ps -q'*) echo c1 ;; ps*) echo web ;; *) exit 1 ;; esac")
+        self.assertRegex(self.preflight().stderr, "служба Docker Swarm web. Остановить её можно %s.*scale web=0" % manager)
+        self.fake("docker", info + "'ps -q'*) echo c1 ;; ps*) echo ;; *) exit 1 ;; esac")
+        self.assertIn("занимает контейнер Docker", self.preflight().stderr, "обычный контейнер на том же сервере")
 
     def test_rules_of_the_person_are_not_lost(self):
         for package in ("iptables-persistent", "netfilter-persistent"):
@@ -994,9 +1005,8 @@ class DockerPackagesTest(AptCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn("apt_install", out.stdout, "обновление агента не скачивает списки пакетов зря")
         self.assertNotIn("apt_install", self.install_packages(everything, STATE="hi ").stdout, "замороженный пакет apt обновлять отказался бы")
-        out = self.install_packages(everything.replace(" rsync", ""))
-        self.assertIn("apt_install пакеты docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades "
-                      "python3-yaml openssl rsync ufw\n", out.stdout, out.stderr)
+        out = self.install_packages(everything.replace(" rsync", ""), STATE="hi ")
+        self.assertIn("apt_install пакеты rsync\n", out.stdout, "рядом с замороженными просим только недостающее")
 
     def test_ufw_is_not_forced(self):
         others = "docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync"

@@ -243,7 +243,7 @@ set_sudo() {
 install_packages() {
 	local missing=() p
 	for p in "${PACKAGES[@]}"; do
-		[[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null) == ii* ]] || missing+=("$p")
+		[[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null) == [hi]i* ]] || missing+=("$p")
 	done
 	if ((${#missing[@]})); then
 		"$RECIPES_DIR/server-base.sh" apt-install "пакеты для ИИ-агента" "${missing[@]}" || exit 1

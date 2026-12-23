@@ -118,11 +118,9 @@ export const system = {
 function sshArgs(key, target, opts = {}) {
   // ControlPath: через уже открытое соединение человека вход «проходит», даже если ключа на сервере нет.
   const args = ['-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30', '-o', 'ControlPath=none']
-  // Сервер считает каждый предложенный ключ попыткой входа, а их обычно шесть. Ключи из ssh-agent исчерпали бы
-  // их раньше, чем дело дошло до пароля или до ключа Airlok. Ключи после пароля — для серверов, где его нет:
-  // ssh спросит фразу ключа.
-  if (opts.batch === false) args.push('-o', 'PreferredAuthentications=keyboard-interactive,password,publickey')
-  else args.push('-o', 'BatchMode=yes')
+  if (opts.batch !== false) args.push('-o', 'BatchMode=yes')
+  if (opts.passwordFirst) args.push('-o', 'PreferredAuthentications=keyboard-interactive,password,publickey')
+  // Без IdentitiesOnly ключи из ssh-agent исчерпали бы попытки входа раньше ключа Airlok.
   if (key) args.push('-i', key, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none')
   if (opts.port) args.push('-p', String(opts.port))
   return [...args, '--', target.dest]
@@ -165,7 +163,7 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
 
   io.err('\nЖду, когда агент выйдет на связь…')
   const online = await waitOnline(api, server.id, sys)
-  const access = `${usedKey ? ` -i ${usedKey} -o IdentitiesOnly=yes` : ''}${port ? ` -p ${port}` : ''} ${target.dest}`
+  const access = `${usedKey ? ` -i ${/\s/.test(usedKey) ? `"${usedKey}"` : usedKey} -o IdentitiesOnly=yes` : ''}${port ? ` -p ${port}` : ''} ${target.dest}`
   const login = `ssh${access}`
   // Вход в Claude и вопросы первого запуска — только в терминале человека: ssh -t даёт его на сервере.
   const aiConnect = ai.split(',').includes('claude') ? `ssh -t${access} ${AI_CONNECT}` : ''
@@ -312,7 +310,7 @@ async function ensureAccess(target, key, port, io, sys, echo) {
   for (const used of hasKey ? [key, ''] : ['']) {
     const probe = await sys.run('ssh', [...sshArgs(used, target, { port }), 'true'])
     if (probe.code === 0) return used
-    explainFailure(probe.output, target)
+    explainFailure(probe.output, target, port)
     refused = probe.output
   }
 
@@ -333,39 +331,48 @@ async function ensureAccess(target, key, port, io, sys, echo) {
   io.err(`Кладу ключ на ${target.host}. ssh спросит пароль от сервера или фразу вашего ключа — это последний раз.`)
   // Ключ приходит через stdin; дубль в authorized_keys не добавляем.
   const add = 'read -r k; umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && { grep -qxF "$k" ~/.ssh/authorized_keys || printf "%s\\n" "$k" >> ~/.ssh/authorized_keys; }'
-  const copy = await sys.run('ssh', [...sshArgs('', target, { port, batch: false }), add], { input: `${pub}\n`, out: echo })
+  // Сервер считает каждый предложенный ключ попыткой входа, а их обычно шесть. Если ключи из ssh-agent их исчерпали,
+  // начинаем с пароля. Иначе порядок обычный: у кого ключ с фразой, тому пароль ни к чему.
+  const passwordFirst = /Too many authentication failures/i.test(refused)
+  const copy = await sys.run('ssh', [...sshArgs('', target, { port, batch: false, passwordFirst }), add], { input: `${pub}\n`, out: echo })
   if (copy.code !== 0) {
     // 255 — код самого ssh, остальные вернула команда на сервере.
     if (copy.code !== 255) throw new ServerError(`Не удалось положить ключ на сервер (код ${copy.code}).`)
-    explainFailure(copy.output, target)
-    throw new ServerError(
-      takesPassword(`${refused}\n${copy.output}`)
-        ? 'Пароль не подошёл. Его присылает хостер в письме о сервере или показывает в панели управления. ' +
-          'Если вы входите на сервер по ключу с фразой, добавьте его командой ssh-add и запустите команду ещё раз.'
-        : `Сервер ${target.host} пускает только по ключу, а ключи этого компьютера не подошли. ` +
-          `Добавьте серверу в панели хостера ключ из файла ${key}.pub и запустите команду ещё раз.`,
-    )
+    explainFailure(copy.output, target, port)
+    throw new ServerError(refusal(`${refused}\n${copy.output}`, target, key))
   }
   const check = await sys.run('ssh', [...sshArgs(key, target, { port }), 'true'])
   if (check.code !== 0) throw new ServerError(`Ключ добавлен, но сервер всё равно не пускает по нему: ${check.output.trim()}`)
   return key
 }
 
-// takesPassword — принимает ли сервер пароль: в отказе он называет способы входа, а неверный пароль просит повторить.
-const takesPassword = (output) => /Permission denied \([^)\n]*(password|keyboard-interactive)|please try again/i.test(output)
+// refusal — что делать, когда не подошло ничего. Способы входа сервер называет в отказе, а исчерпав попытки — молчит.
+function refusal(output, target, key) {
+  const password = 'Пароль присылает хостер в письме о сервере или показывает в панели управления.'
+  const ownKey = 'Если вы входите на сервер по ключу с фразой или из другого файла, выполните ssh-add ПУТЬ_К_КЛЮЧУ и запустите команду ещё раз.'
+  if (/Permission denied \([^)\n]*(password|keyboard-interactive)|please try again/i.test(output)) return `Пароль не подошёл. ${password} ${ownKey}`
+  if (!/Permission denied \(/i.test(output)) return `Сервер ${target.host} не принял ни пароль, ни ключи этого компьютера. ${password} ${ownKey}`
+  return (
+    `Сервер ${target.host} пускает только по ключу, а ключи этого компьютера не подошли. ${ownKey} ` +
+    `Если такого ключа нет, добавьте серверу в панели хостера ключ из файла ${key}.pub.`
+  )
+}
 
 // explainFailure объясняет, почему ssh не дошёл до входа. Об отказе во входе решает вызвавший.
-function explainFailure(output, target) {
+function explainFailure(output, target, port) {
   switch (sshFailure(output)) {
     case 'auth':
       return
     case 'hostkey':
       throw new ServerError(
         `Ключ сервера ${target.host} не совпадает с тем, что этот компьютер помнит. Если сервер переустанавливали, ` +
-          `забудьте старый ключ: ssh-keygen -R ${target.host}. Если нет — не подключайтесь, это может быть подмена.`,
+          `забудьте старый ключ: ssh-keygen -R ${port ? `"[${target.host}]:${port}"` : target.host}. Если нет — не подключайтесь, это может быть подмена.`,
       )
     case 'network':
-      throw new ServerError(`Не достучаться до ${target.host} по SSH: проверьте адрес и что сервер включён.\n${output.trim()}`)
+      throw new ServerError(
+        `Не достучаться до ${target.host} по SSH: проверьте адрес${port ? ', порт' : ''} и что сервер включён.` +
+          `${/Connection refused/i.test(output) ? ' Если перед этим не подошёл пароль, сервер мог закрыться от вас на время: подождите 10 минут и запустите команду ещё раз.' : ''}\n${output.trim()}`,
+      )
     case 'closed':
       throw new ServerError(
         `Сервер ${target.host} закрыл соединение, не дойдя до входа. Так бывает после нескольких неудачных попыток: подождите минуту ` +

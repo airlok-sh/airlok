@@ -210,8 +210,7 @@ test('server connect in a terminal makes a key, puts it on the server and confir
   assert.equal(sys.calls[1].args.at(-1), key)
   assert.equal(sys.calls[2].input, 'ssh-ed25519 AAAA airlok@test\n')
   assert.ok(!sys.calls[2].args.includes('BatchMode=yes'), 'здесь ssh спрашивает пароль')
-  assert.ok(sys.calls[2].args.includes('PreferredAuthentications=keyboard-interactive,password,publickey'),
-    'ключи из ssh-agent не съедают попытки входа до пароля, а ключ с фразой подходит серверу без пароля')
+  assert.ok(!sys.calls[2].args.some((a) => a.startsWith('PreferredAuthentications')), 'у кого ключ с фразой, у того пароль не спрашиваем')
   assert.ok(['IdentitiesOnly=yes', 'IdentityAgent=none'].every((o) => sys.calls[3].args.includes(o)), 'проверяем именно ключ Airlok')
   assert.ok(sys.calls.filter((c) => c.cmd === 'ssh').every((c) => c.args.includes('ControlPath=none')), 'и новым соединением')
   assert.ok(sys.calls[4].args.includes(key))
@@ -227,7 +226,9 @@ test('server connect says why ssh did not let in', async (t) => {
   const cases = [
     [['Permission denied (publickey,password).', 'Permission denied, please try again.\nPermission denied (publickey,password).'], /Пароль не подошёл.*ssh-add/s],
     [['Too many authentication failures', 'Permission denied, please try again.\nToo many authentication failures'], /Пароль не подошёл/],
-    [['Permission denied (publickey).', 'Permission denied (publickey).'], /пускает только по ключу.*airlok_ed25519\.pub/],
+    [['Too many authentication failures', 'Too many authentication failures'], /не принял ни пароль, ни ключи.*ssh-add/],
+    [['Permission denied (publickey).', 'Permission denied (publickey).'], /пускает только по ключу.*ssh-add ПУТЬ_К_КЛЮЧУ.*airlok_ed25519\.pub/],
+    [['connect to host 1.2.3.4 port 22: Connection refused'], /проверьте адрес и что сервер включён\. Если перед этим не подошёл пароль.*подождите 10 минут/],
     [['Permission denied (publickey,password).', 'kex_exchange_identification: Connection closed by remote host'], /подождите минуту/],
     [['Connection closed by 1.2.3.4 port 22'], /подождите минуту/],
   ]
@@ -239,6 +240,9 @@ test('server connect says why ssh did not let in', async (t) => {
     assert.equal(await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys), 1)
     assert.match(io.errLines.join('\n'), want)
     assert.deepEqual(dash.state.created, [])
+    const agentFull = probe.startsWith('Too many')
+    assert.equal(Boolean(sys.calls[2]?.args.includes('PreferredAuthentications=keyboard-interactive,password,publickey')), agentFull,
+      'пароль раньше ключей — только когда ключи из ssh-agent исчерпали попытки входа')
   }
 })
 
@@ -334,7 +338,10 @@ test('server connect explains a failed install and a changed host key', async (t
 
   const changed = captureIO()
   assert.equal(await main(['server', 'connect', '5.6.7.8'], changed, env, fakeSystem(dash, [{ code: 255, output: 'Host key verification failed.' }])), 1)
-  assert.match(changed.errLines.join('\n'), /ssh-keygen -R 5\.6\.7\.8/)
+  assert.match(changed.errLines.join('\n'), /ssh-keygen -R 5\.6\.7\.8\./)
+  const port = captureIO()
+  assert.equal(await main(['server', 'connect', '5.6.7.8', '--port', '2201'], port, env, fakeSystem(dash, [{ code: 255, output: 'Host key verification failed.' }])), 1)
+  assert.match(port.errLines.join('\n'), /ssh-keygen -R "\[5\.6\.7\.8\]:2201"\./)
 })
 
 test('server connect stops at once when the server cannot fetch the installer', async (t) => {

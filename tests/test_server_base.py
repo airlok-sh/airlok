@@ -329,7 +329,7 @@ class CheckServerTest(AptCase):
         for prog, owner, addr, want in (
             ("apache2", "apache2", "*:80", ("порт 80 ", "Apache", "systemctl disable --now apache2")),
             ("caddy", "caddy", "[::]:443", ("порт 443 ", "Caddy")),
-            ("docker-proxy", "docker-proxy", "0.0.0.0:80", ("контейнер Docker", "publish=80")),
+            ("docker-proxy", "docker-proxy", "0.0.0.0:80", ("контейнер Docker", "publish=80", "docker update --restart no ИМЯ, затем sudo docker stop ИМЯ")),
             ("xray-linux-amd6", "xray", "*:443", ("VPN (xray-linux-amd6)", "другой порт")),
             ("3x-ui", "x-ui", "*:443", ("VPN (3x-ui)",)),
             ("traefik", "traefik", "*:443", ("программа traefik",)),

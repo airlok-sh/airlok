@@ -94,7 +94,7 @@ port_busy() {
 	case $prog in
 	apache2) who="веб-сервер Apache. Если он не нужен, выключите его: sudo systemctl disable --now apache2" ;;
 	caddy) who="веб-сервер Caddy. Если он не нужен, выключите его: sudo systemctl disable --now caddy" ;;
-	docker-proxy) who="контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, остановите: sudo docker stop ИМЯ" ;;
+	docker-proxy) who="контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, выключите, чтобы сам не поднялся: sudo docker update --restart no ИМЯ, затем sudo docker stop ИМЯ" ;;
 	x-ui | 3x-ui | xray* | v2ray* | sing-box) who="VPN (${prog}). Переведите его на другой порт, например 8443, в настройках VPN" ;;
 	"") who="другая программа. Узнайте какая: sudo ss -tlnp 'sport = :${port}', и остановите её, если она не нужна" ;;
 	*) who="программа ${prog}. Остановите её, если она не нужна, или переведите на другой порт" ;;

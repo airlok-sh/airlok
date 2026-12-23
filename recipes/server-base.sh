@@ -46,7 +46,7 @@ iptables_package() {
 	local p
 	[[ $OS_VERSION != 22.04 ]] || return 1
 	for p in iptables-persistent netfilter-persistent; do
-		[[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null) == ii* ]] || continue
+		pkg_installed "$p" || continue
 		echo "$p"
 		return 0
 	done
@@ -61,14 +61,30 @@ check_firewall() {
 }
 
 # port_busy СТРОКИ_SS — чем занят порт. Контейнер с автозапуском Docker поднял бы снова, поэтому одного docker stop мало.
+# Без docker-proxy порт держит сам dockerd, а остановленную задачу Swarm через несколько секунд запускает заново.
 port_busy() {
-	local port
-	port=$(awk '/"docker-proxy"/{n=split($4, a, ":"); print a[n]; exit}' <<<"$1")
+	local port service
+	port=$(awk '/"docker(-proxy|d)"/{n=split($4, a, ":"); print a[n]; exit}' <<<"$1")
 	if [[ -z $port ]]; then
 		echo "порты 80/443 заняты не nginx: $1"
 		return
 	fi
+	service=$(swarm_service "$port")
+	if [[ -n $service ]]; then
+		echo "порт ${port} нужен сайтам Airlok, но его занимает служба Docker Swarm ${service}. Если она не нужна, остановите её: sudo docker service scale ${service}=0, а если команда ответит ошибкой, удалите службу: sudo docker service rm ${service}. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+		return
+	fi
 	echo "порт ${port} нужен сайтам Airlok, но его занимает контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, выключите, чтобы сам не поднялся: sudo docker update --restart no ИМЯ, затем sudo docker stop ИМЯ. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+}
+
+# swarm_service ПОРТ — служба Swarm, которая его публикует. Метка контейнера выручает на рабочем узле: там Docker о
+# службах не рассказывает.
+swarm_service() {
+	{
+		docker service ls -q | xargs -r docker service inspect \
+			--format "{{\$name := .Spec.Name}}{{range .Endpoint.Ports}}{{if eq .PublishedPort $1}}{{println \$name}}{{end}}{{end}}"
+		docker ps --filter "publish=$1" --format '{{.Label "com.docker.swarm.service.name"}}'
+	} 2>/dev/null | awk 'NF && !found {print; found = 1}' || true
 }
 
 preflight() {
@@ -133,7 +149,8 @@ apt_lists_fresh() {
 	return 1
 }
 
-pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) == ii* ]]; }
+# Установленный пакет, который человек заморозил через apt-mark hold, помечен hi.
+pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) == [hi]i* ]]; }
 apt_candidate() { [[ $(apt-cache policy "$1" 2>/dev/null) =~ Candidate:\ [^\(] ]]; }
 
 # docker_packages — какие пакеты Docker ставить (DOCKER_PKGS) и что о нём сказать (DOCKER_NOTE).
@@ -308,7 +325,7 @@ hub_check() {
 # включён, off — выключен.
 firewall() {
 	step "Файрвол"
-	local state ports port
+	local state ports port enable
 	state=$(conf_value "$SERVER_CONF" FIREWALL)
 	if [[ $(ufw status 2>/dev/null) == "Status: active"* ]]; then
 		ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports)
@@ -320,13 +337,17 @@ firewall() {
 	fi
 	if [[ -n $state || $FIRST_RUN == no || ${AIRLOK_FIREWALL:-} == off ]]; then
 		conf_set "$SERVER_CONF" FIREWALL off
+		# Порт SSH — первым и настоящий: включённый ufw закрывает всё, что не разрешили до него.
+		enable=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports --listening | sed 's/.*/sudo ufw allow & \&\&/' | tr '\n' ' ')"sudo ufw enable"
 		if ! command -v ufw >/dev/null; then
-			ok "ufw не ставили, ваш файрвол не тронут"
-			note "сайтам нужны открытые порты 80 и 443: проверьте, что ваши правила их пропускают"
+			ok "ufw на сервере нет, Airlok его не ставит"
+			note "сайтам нужны открытые порты 80 и 443: если у вас другой файрвол, проверьте, что он их пропускает"
+			# Совет поставить ufw удалил бы пакет, который хранит правила человека.
+			iptables_package >/dev/null || note "если файрвола нет совсем, включите ufw, открыв в нём всё, что сейчас доступно снаружи: sudo apt-get install -y ufw && ${enable}"
 			return
 		fi
 		ok "ufw выключен, Airlok его не включает"
-		note "включить: сначала разрешите нужные порты (sudo ufw allow ПОРТ/tcp), затем sudo ufw enable"
+		note "включить, открыв в нём всё, что сейчас доступно снаружи: ${enable}"
 		return
 	fi
 	ports=$(python3 "$RECIPES_DIR/serverbase.py" firewall-ports --listening)

@@ -201,7 +201,8 @@ class PreflightTest(AptCase):
         self.put("meminfo", "MemTotal: %d kB\n" % (2000 * 1024))
         self.fake("df", "printf 'Filesystem 1M Used Available\\n/dev/sda 1 1 20000 1 /\\n'")
         self.fake("ss", "exit 0")
-        self.fake("dpkg-query", '[[ $3 == "${KEEPS:-}" ]] && printf "ii "')
+        self.fake("dpkg-query", '[[ $3 == "${KEEPS:-}" ]] && printf "${STATE:-ii }"')
+        self.fake("docker", "exit 1")
 
     def put(self, name, text):
         with open(os.path.join(self.root, name), "w", encoding="utf-8") as f:
@@ -218,7 +219,7 @@ class PreflightTest(AptCase):
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
 
     def preflight(self, first_run="yes", **env):
-        return self.run_funcs(("iptables_package", "check_firewall", "port_busy", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
+        return self.run_funcs(("pkg_installed", "iptables_package", "check_firewall", "port_busy", "swarm_service", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
 
     def test_good_server(self):
         out = self.preflight()
@@ -233,10 +234,24 @@ class PreflightTest(AptCase):
         for part in ("порт 443 ", "publish=443", "docker update --restart no ИМЯ, затем sudo docker stop ИМЯ"):
             self.assertIn(part, out.stderr)
         self.assertEqual(self.preflight("no").returncode, 0, "обновлению занятый порт не мешает")
+        self.fake("ss", "echo '%s'" % (line % (443, "dockerd")))
+        self.assertIn("publish=443", self.preflight().stderr, "без docker-proxy порт держит сам Docker")
         self.fake("ss", "echo '%s'" % (line % (80, "caddy")))
         self.assertIn("заняты не nginx", self.preflight().stderr)
         self.fake("ss", "echo '%s'" % (line % (80, "nginx")))
         self.assertEqual(self.preflight().returncode, 0)
+
+    def test_port_of_swarm_service(self):
+        """docker stop тут не помогает: Swarm запускает задачу заново."""
+        for holder, answer in (("docker-proxy", '[[ $1 != ps ]] || echo web'),
+                               ("dockerd", 'case "$1 $2" in "service ls") echo id1; echo id2 ;; "service inspect") [[ $* == *"PublishedPort 443"*id1*id2 ]] && echo web ;; esac')):
+            with self.subTest(holder=holder):
+                self.fake("ss", """echo 'LISTEN 0 4096 *:443 *:* users:(("%s",pid=812,fd=4))'""" % holder)
+                self.fake("docker", answer)
+                err = self.preflight().stderr
+                for part in ("порт 443 ", "Swarm web", "docker service scale web=0", "docker service rm web"):
+                    self.assertIn(part, err)
+                self.assertNotIn("docker stop", err)
 
     def test_rules_of_the_person_are_not_lost(self):
         for package in ("iptables-persistent", "netfilter-persistent"):
@@ -244,6 +259,8 @@ class PreflightTest(AptCase):
             self.assertEqual(out.returncode, 1, out.stdout)
             for part in (package, "FIREWALL=off", "/etc/iptables"):
                 self.assertIn(part, out.stderr)
+            self.assertIn(package, self.preflight(KEEPS=package, STATE="hi ").stderr, "заморожен через apt-mark hold")
+            self.assertEqual(self.preflight(KEEPS=package, STATE="rc ").returncode, 0, "удалён, остались настройки")
             self.assertEqual(self.preflight(KEEPS=package, AIRLOK_FIREWALL="off").returncode, 0)
             self.assertEqual(self.preflight("no", KEEPS=package).returncode, 0, "обновление агента не останавливается")
         self.put("server.env", "FIREWALL=off\n")
@@ -381,14 +398,14 @@ class FirewallTest(AptCase):
         self.fake("systemctl", "echo inactive; exit 3")
         self.fake("ss", 'case "$*" in *-tln*) printf %%s "%s" ;; *-uln*) printf %%s "%s" ;; esac' % (SS_TCP, SS_UDP))
 
-    def run_firewall(self, first_run, active=False, state=None, **env):
+    def run_firewall(self, first_run, active=False, state=None, setup="", **env):
         with open(self.status, "w") as f:
             f.write("Status: active\n\nTo Action From\n" if active else "Status: inactive\n")
         if state:
             with open(self.conf, "w") as f:
                 f.write("LETSENCRYPT=1\nFIREWALL=%s\n" % state)
-        script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4; firewall' % PORTABLE_WRITE
-        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall"), self.conf, "yes" if first_run else "no"],
+        script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4 OS_VERSION=24.04; %s firewall' % (PORTABLE_WRITE, setup)
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "pkg_installed", "iptables_package"), self.conf, "yes" if first_run else "no"],
                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
         self.assertEqual(out.returncode, 0, out.stderr)
         return out
@@ -415,15 +432,19 @@ class FirewallTest(AptCase):
         self.assertEqual(self.state(), "FIREWALL=off\n")
 
     def test_server_without_ufw(self):
-        os.unlink(os.path.join(self.bin, "ufw"))
-        if shutil.which("ufw"):
-            self.skipTest("на этой машине есть ufw")
+        # ufw бывает на машине, где идут тесты: рецепт не должен его увидеть.
+        no_ufw = 'ufw() { return 127; }; command() { [[ $* != "-v ufw" ]] && builtin command "$@"; };'
+        self.fake("dpkg-query", '[[ $3 == "${KEEPS:-}" ]] && printf "ii "')
         for first_run in (True, False):
-            out = self.run_firewall(first_run, AIRLOK_FIREWALL="off")
-            self.assertIn("ufw не ставили", out.stdout)
+            out = self.run_firewall(first_run, setup=no_ufw, AIRLOK_FIREWALL="off")
+            self.assertIn("ufw на сервере нет, Airlok его не ставит", out.stdout)
             self.assertIn("80 и 443", out.stdout)
-            self.assertNotIn("sudo ufw", out.stdout)
+            self.assertIn("sudo apt-get install -y ufw && sudo ufw allow 22/tcp && sudo ufw allow 2222/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && "
+                          "sudo ufw allow 2053/tcp && sudo ufw allow 8443/tcp && sudo ufw allow 51820/udp && sudo ufw enable\n", out.stdout)
             self.assertEqual(self.state(), "FIREWALL=off\n")
+        out = self.run_firewall(False, setup=no_ufw, KEEPS="iptables-persistent")
+        self.assertIn("ufw на сервере нет", out.stdout)
+        self.assertNotIn("apt-get install", out.stdout, "ufw удалил бы пакет с правилами человека")
 
     def test_update_does_not_enable_ufw_turned_off_by_human(self):
         for state in (None, "airlok"):
@@ -431,6 +452,7 @@ class FirewallTest(AptCase):
             self.assertEqual(self.ufw(), [])
             self.assertIn("FIREWALL=off\n", self.state())
             self.assertIn("не включает", out.stdout)
+            self.assertIn("sudo ufw allow 22/tcp && sudo ufw allow 2222/tcp && ", out.stdout)
         self.assertIn("LETSENCRYPT=1\n", self.state(), "другие настройки сервера остаются")
 
     def test_active_ufw_only_gets_ssh_and_web_ports(self):
@@ -911,7 +933,7 @@ class DockerDaemonTest(AptCase):
 class DockerPackagesTest(AptCase):
     def setUp(self):
         super().setUp()
-        self.fake("dpkg-query", 'for p in ${INSTALLED:-}; do [[ $p == "${@: -1}" ]] && { printf "ii "; exit 0; }; done; exit 1')
+        self.fake("dpkg-query", 'for p in ${INSTALLED:-}; do [[ $p == "${@: -1}" ]] && { printf "${STATE:-ii }"; exit 0; }; done; exit 1')
         self.fake("apt-cache", 'for p in ${CANDIDATES:-}; do [[ $p == "$2" ]] && { printf "%s:\\n  Candidate: 5:27.3.1-1\\n" "$2"; exit 0; }; done\n'
                   'printf "%s:\\n  Candidate: (none)\\n" "$2"')
 
@@ -971,6 +993,7 @@ class DockerPackagesTest(AptCase):
         out = self.install_packages(everything)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn("apt_install", out.stdout, "обновление агента не скачивает списки пакетов зря")
+        self.assertNotIn("apt_install", self.install_packages(everything, STATE="hi ").stdout, "замороженный пакет apt обновлять отказался бы")
         out = self.install_packages(everything.replace(" rsync", ""))
         self.assertIn("apt_install пакеты docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades "
                       "python3-yaml openssl rsync ufw\n", out.stdout, out.stderr)

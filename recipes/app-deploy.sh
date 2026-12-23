@@ -184,13 +184,13 @@ secrets() {
 		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || missing+=("$name")
 	done
 	if ((${#missing[@]})); then
-		die "не заданы обязательные переменные: ${missing[*]}. Что в них, описано в airlok.yml или compose.yml проекта. Чтобы задать, $(env_advice) и опубликуйте снова"
+		die "не заданы обязательные переменные: ${missing[*]}. Посмотрите в airlok.yml или compose.yml проекта, что в них должно быть, $(env_advice "${missing[@]}") и опубликуйте снова"
 	fi
 	for name in ${ENV_HINTS:-}; do
 		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || waiting+=("$name")
 	done
 	if ((${#waiting[@]})); then
-		note "проект ждёт переменные из .env.example: ${waiting[*]} — если приложение без них не запустится, $(env_advice)"
+		note "проект ждёт переменные из .env.example: ${waiting[*]} — если приложение без них не запустится, $(env_advice "${waiting[@]}")"
 	fi
 
 	# Переменные сборки: NEXT_PUBLIC_*, VITE_* и отмеченные build: true в airlok.yml — их

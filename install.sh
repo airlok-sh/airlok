@@ -195,7 +195,7 @@ report_finish() {
 	kill -KILL "$REPORT_PID" 2>/dev/null || true
 }
 
-# check_os — та ли система. Эта функция и шесть следующих слово в слово повторены в recipes/server-base.sh: рецептов
+# check_os — та ли система. Эта функция и восемь следующих слово в слово повторены в recipes/server-base.sh: рецептов
 # ещё нет, а отказать надо сразу, до вопроса о токене. Совпадение проверяет тест.
 check_os() {
 	local id name code=start/os_unsupported
@@ -279,10 +279,31 @@ apt_repair() {
 	dpkg --force-confdef --force-confold --configure -a || apt-get install -y -qq --no-remove --fix-broken
 }
 
+# iptables_package — пакет, который возвращает правила человека после перезагрузки. С Ubuntu 24.04 apt удаляет его,
+# когда ставит ufw.
+iptables_package() {
+	local p
+	[[ $OS_VERSION != 22.04 ]] || return 1
+	for p in iptables-persistent netfilter-persistent; do
+		[[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null) == ii* ]] || continue
+		echo "$p"
+		return 0
+	done
+	return 1
+}
+
+# check_firewall — не пропадут ли правила человека. Что делать с ними, решает он сам.
+check_firewall() {
+	local kept
+	[[ ${AIRLOK_FIREWALL:-} != off ]] && ! grep -qsx 'FIREWALL=off' /etc/airlok/server.env && kept=$(iptables_package) || return 0
+	die_as preflight/iptables_rules "ваши правила файрвола хранит ${kept}, а Airlok ставит ufw: вместе они не работают, и после перезагрузки ваши правила пропали бы. Оставить свои правила: выполните sudo mkdir -p /etc/airlok && echo FIREWALL=off | sudo tee -a /etc/airlok/server.env, проверьте, что порты 80 и 443 открыты, и запустите команду ещё раз. Перейти на ufw: сохраните копию /etc/iptables, выполните sudo apt-get remove iptables-persistent netfilter-persistent, перезагрузите сервер и запустите команду ещё раз"
+}
+
 # Сервер уже готовили раньше — тот же признак, что в server-base.sh: занятые порты и нехватка места
 # обновлению не мешают.
 installed_before() {
-	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e /etc/airlok/dashboard.env || -e /etc/airlok/server.env ]]
+	# Одна строка FIREWALL=off — ещё не установка: её человек пишет сам, когда отказывается от ufw.
+	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e /etc/airlok/dashboard.env ]] || grep -qsvx 'FIREWALL=off' /etc/airlok/server.env
 }
 
 # token_ok — годится ли токен из $token; нет — причина в $token_problem и её код в $token_code. Проверяем до установки, чтобы
@@ -459,6 +480,7 @@ install_mark step preflight
 if ! installed_before; then
 	echo "→ Проверяем сервер"
 	check_resources
+	check_firewall
 	echo "  ✓ ${SERVER_FACTS}"
 fi
 

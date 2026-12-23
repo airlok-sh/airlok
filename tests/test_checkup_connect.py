@@ -135,6 +135,14 @@ class ConnectTest(FindingsTest):
             self.assertEqual(list(self.warnings(ReadyServer(there=[path]))), ["unfinished"], "установка оборвалась на полпути")
             self.assertFalse(self.last["connect"]["installed"])
 
+    def test_rules_of_the_person(self):
+        for name in ("iptables-persistent", "netfilter-persistent"):
+            found = self.connect(ReadyServer(packages=[name], docker=False))
+            self.assertEqual([b["id"] for b in found["blockers"]], ["iptables_rules"])
+            self.assertIn("--no-firewall", found["blockers"][0]["fix"])
+        self.assertEqual(self.blockers(ReadyServer(packages=["iptables-persistent"], texts={"/etc/airlok/server.env": "FIREWALL=off\n"}, there=["/etc/airlok/server.env"], docker=False)), {})
+        self.assertEqual(self.blockers(ReadyServer(packages=["iptables-persistent"], release=os_release(version="22.04"), docker=False)), {}, "в 22.04 они уживаются")
+
     def test_kubernetes(self):
         for args in (["/usr/bin/kubelet", "--config=/var/lib/kubelet/config.yaml"], ["/usr/local/bin/k3s server"], ["/usr/local/bin/k3s", "server"]):
             self.assertEqual(list(self.blockers(ReadyServer(rows=[(90, args, "")]))), ["kubernetes"])
@@ -158,7 +166,6 @@ class ConnectTest(FindingsTest):
     def test_warnings(self):
         busy, steady = container("shop", "me/shop", RestartPolicy={"Name": "no"}), container("shop", "me/shop")
         for expected, server in (
-            ("iptables_persistent", ReadyServer(packages=["iptables-persistent"], docker=False)),
             ("firewalld", ReadyServer(rows=[(90, ["/usr/bin/python3", "-s", "/usr/sbin/firewalld"], "")])),
             ("nginx_config", ReadyServer(there=["/etc/nginx/nginx.conf", "/etc/nginx/sites-enabled"], texts=NGINX)),
             ("docker_restart", ReadyServer([busy], packages=["docker.io"])),
@@ -194,7 +201,7 @@ class RecipesTest(FindingsTest):
     CODES = {
         "start/os_unsupported": "os", "preflight/os_version": "os", "preflight/low_memory": "low_memory", "preflight/low_disk": "low_disk", "preflight/ports_busy": "ports_busy",
         "docker_no_compose": "docker_no_compose", "docker_snap": "docker_snap", "dir_not_git": "dir_not_git",
-        "nginx_conflict": None,
+        "preflight/iptables_rules": "iptables_rules", "nginx_conflict": None,
         # Ошибки в настройках nginx видит только он сам, а при проверке он пишет на диск: об этом предупреждаем.
         "nginx_config": None,
         # Так бывает на OpenVZ и LXC: об этом предупреждаем.
@@ -264,6 +271,14 @@ class RecipesTest(FindingsTest):
                 self.assertEqual(self.seen(ReadyServer(memory=memory, disk=disk, there=there, sockets=sockets)), expected)
         self.assertIn("'( sport = :80 or sport = :443 )'", SERVER_BASE, "других портов установка не проверяет")
 
+    def test_firewall_rules(self):
+        for version in checkup.AIRLOK_UBUNTU:
+            for package in ("", "iptables-persistent", "netfilter-persistent"):
+                with self.subTest(version=version, package=package):
+                    expected = self.refusal(["iptables_package", "check_firewall"], 'dpkg-query() { [[ $3 != "$PACKAGES" ]] || printf "ii "; }; check_firewall',
+                                            OS_VERSION=version, PACKAGES=package or "none")
+                    self.assertEqual(self.seen(ReadyServer(release=os_release(version=version), packages=[package], docker=False)), expected)
+
     def test_docker(self):
         every = [(packages, snap, there, compose, candidate) for packages in ((), ("docker.io",), ("docker-ce",)) for snap in (False, True) for there in (False, True)
                  for compose in (False, True) for candidate in (False, True) if there or not (packages or compose)]
@@ -277,10 +292,10 @@ class RecipesTest(FindingsTest):
                 self.assertEqual(self.seen(server), expected)
 
     def test_what_is_told_about_the_installation(self):
-        marks = re.findall(r"-e (/\S+)", functions(INSTALL, "installed_before"))
+        marks = re.findall(r"/etc/\S+", functions(INSTALL, "installed_before"))
         self.assertEqual(set(marks), set(checkup.AIRLOK_MARKS))
         listed = re.search(r'pkgs=\("\$\{DOCKER_PKGS\[@\]\}" ([^)]*)\)', SERVER_BASE).group(1).split()
-        self.assertEqual(listed[:3], list(checkup.AIRLOK_PACKAGES))
+        self.assertEqual({"ufw", *listed[:2]}, set(checkup.AIRLOK_PACKAGES))
         self.assertIn("swap > 0 || mem >= %d" % checkup.SWAP_BELOW_MB, SERVER_BASE)
         self.assertIn("ufw_run --force enable", SERVER_BASE)
         self.assertIn("--no-firewall) export AIRLOK_FIREWALL=off", INSTALL)

@@ -37,10 +37,11 @@ NGINX_DOWN="nginx не запускается: посмотрите причин
 # Сервер уже готовили раньше: так повторный запуск узнаётся без новых флагов, ведь update.sh
 # прежней версии вызывает server-base.sh по-старому.
 installed_before() {
-	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e $DASHBOARD_CONF || -e $SERVER_CONF ]]
+	# Одна строка FIREWALL=off — ещё не установка: её человек пишет сам, когда отказывается от ufw.
+	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e $DASHBOARD_CONF ]] || grep -qsvx 'FIREWALL=off' "$SERVER_CONF"
 }
 
-# check_os — та ли система. Эта функция и шесть следующих слово в слово повторены в install.sh: там
+# check_os — та ли система. Эта функция и восемь следующих слово в слово повторены в install.sh: там
 # рецептов ещё нет, а отказать надо сразу, до вопроса о токене. Совпадение проверяет тест.
 check_os() {
 	local id name code=start/os_unsupported
@@ -124,6 +125,26 @@ apt_repair() {
 	dpkg --force-confdef --force-confold --configure -a || apt-get install -y -qq --no-remove --fix-broken
 }
 
+# iptables_package — пакет, который возвращает правила человека после перезагрузки. С Ubuntu 24.04 apt удаляет его,
+# когда ставит ufw.
+iptables_package() {
+	local p
+	[[ $OS_VERSION != 22.04 ]] || return 1
+	for p in iptables-persistent netfilter-persistent; do
+		[[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null) == ii* ]] || continue
+		echo "$p"
+		return 0
+	done
+	return 1
+}
+
+# check_firewall — не пропадут ли правила человека. Что делать с ними, решает он сам.
+check_firewall() {
+	local kept
+	[[ ${AIRLOK_FIREWALL:-} != off ]] && ! grep -qsx 'FIREWALL=off' /etc/airlok/server.env && kept=$(iptables_package) || return 0
+	die_as preflight/iptables_rules "ваши правила файрвола хранит ${kept}, а Airlok ставит ufw: вместе они не работают, и после перезагрузки ваши правила пропали бы. Оставить свои правила: выполните sudo mkdir -p /etc/airlok && echo FIREWALL=off | sudo tee -a /etc/airlok/server.env, проверьте, что порты 80 и 443 открыты, и запустите команду ещё раз. Перейти на ufw: сохраните копию /etc/iptables, выполните sudo apt-get remove iptables-persistent netfilter-persistent, перезагрузите сервер и запустите команду ещё раз"
+}
+
 preflight() {
 	step "Предварительная проверка"
 	local disk
@@ -137,6 +158,7 @@ preflight() {
 		return
 	fi
 	check_resources
+	check_firewall
 	{ mkdir -p /var/lib/airlok && touch /var/lib/airlok/setup-started; } 2>/dev/null || true
 	ok "$SERVER_FACTS"
 }
@@ -216,10 +238,20 @@ docker_packages() {
 	DOCKER_NOTE="Docker оставлен как был"
 }
 
+# needs_ufw — ставить ли ufw. Не ставим, если от него отказались или если на уже настроенном сервере правила с тех
+# пор хранит другой пакет: ufw его удалил бы.
+needs_ufw() {
+	[[ ${AIRLOK_FIREWALL:-} != off && $(conf_value "$SERVER_CONF" FIREWALL) != off ]] && ! iptables_package >/dev/null
+}
+
 packages() {
 	step "Пакеты и обновления"
 	docker_packages
-	local pkgs=("${DOCKER_PKGS[@]}" nginx ufw fail2ban unattended-upgrades python3-yaml openssl rsync) p missing=0
+	local pkgs=("${DOCKER_PKGS[@]}" nginx fail2ban unattended-upgrades python3-yaml openssl rsync) p missing=0 names="nginx, fail2ban"
+	if needs_ufw; then
+		pkgs+=(ufw)
+		names="nginx, ufw, fail2ban"
+	fi
 	for p in "${pkgs[@]}"; do
 		pkg_installed "$p" || missing=1
 	done
@@ -227,9 +259,9 @@ packages() {
 	# Новые версии этих пакетов ставят автообновления безопасности и обновление системы из дашборда.
 	if ((missing)); then
 		apt_install пакеты "${pkgs[@]}"
-		ok "${DOCKER_NOTE}, nginx, ufw, fail2ban установлены"
+		ok "${DOCKER_NOTE}, ${names} установлены"
 	else
-		ok "${DOCKER_NOTE}, nginx, ufw, fail2ban уже установлены"
+		ok "${DOCKER_NOTE}, ${names} уже установлены"
 	fi
 
 	if write_if_changed /etc/apt/apt.conf.d/20auto-upgrades 0644 <<'EOF'; then
@@ -374,6 +406,11 @@ firewall() {
 	fi
 	if [[ -n $state || $FIRST_RUN == no || ${AIRLOK_FIREWALL:-} == off ]]; then
 		conf_set "$SERVER_CONF" FIREWALL off
+		if ! command -v ufw >/dev/null; then
+			ok "ufw не ставили, ваш файрвол не тронут"
+			note "сайтам нужны открытые порты 80 и 443: проверьте, что ваши правила их пропускают"
+			return
+		fi
 		ok "ufw выключен, Airlok его не включает"
 		note "включить: сначала разрешите нужные порты (sudo ufw allow ПОРТ/tcp), затем sudo ufw enable"
 		return

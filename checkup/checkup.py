@@ -5821,7 +5821,19 @@ def wrong_docker(server):
                    "Добавить к нему docker compose или взять отдельный сервер. Второй Docker рядом Airlok ставить не станет.")
 
 
-def install_warnings(server, version):
+def lost_rules(server, version):
+    """С Ubuntu 24.04 ufw вытесняет пакеты, которые возвращают правила файрвола после перезагрузки."""
+    if version == "22.04" or exists(server, "/etc/airlok/server.env") and "FIREWALL=off" in server.read("/etc/airlok/server.env").split("\n"):
+        return None
+    kept = next((name for name in ("iptables-persistent", "netfilter-persistent") if has_package(server, name)), None)
+    if not kept:
+        return None
+    return blocker("iptables_rules", f"ваши правила файрвола хранит {kept}, а Airlok ставит ufw: вместе они не работают",
+                   "Оставить свои правила: запустить установку с ключом `--no-firewall` и проверить, что порты 80 и 443 открыты. "
+                   "Перейти на ufw: сохранить копию /etc/iptables и удалить пакеты: `apt-get remove iptables-persistent netfilter-persistent` — и перезагрузить сервер.")
+
+
+def install_warnings(server):
     def package(name):
         return seems_installed(server, name)
 
@@ -5835,10 +5847,6 @@ def install_warnings(server, version):
         note("unfinished", "Airlok здесь уже ставили, но сервер к дашборду не подключён. Запустить команду установки ещё раз: она доделает остальное.")
     if in_container(server):
         note("container", "Этот сервер сам — контейнер (LXC или OpenVZ). Файрвол и Docker в нём могут не заработать, и тогда установка остановится. Надёжнее сервер с KVM.")
-    # С версии из Ubuntu 24.04 ufw не уживается с этим пакетом, и apt его удаляет.
-    if version != "22.04" and package("iptables-persistent") and not package("ufw"):
-        note("iptables_persistent", "Правила файрвола хранит iptables-persistent, а установка заменит его на ufw. После перезагрузки ваших правил не будет: до установки "
-             "сохранить копию /etc/iptables и решить, какие из них перенести в ufw.")
     if any("firewalld" in " ".join(p.args[:3]) for p in processes(server)):
         note("firewalld", "Работает firewalld, а установка включит рядом ufw. Два файрвола мешают друг другу: оставить один или запретить установке включать ufw ключом `--no-firewall`.")
     if exists(server, "/etc/nginx/nginx.conf"):
@@ -5903,6 +5911,8 @@ def readiness(server):
         # Остальное исчезнет вместе с этой системой, а память останется.
         yield Readiness(blockers=[system] + [b for b in blockers if b["id"] == "low_memory"])
         return
+    release = re.search(r'^VERSION_ID="?([\d.]+)', server.read("/etc/os-release"), re.M)
+    version = release.group(1) if release else ""
     if not exists(server, "/run/systemd/system"):
         blockers.append(blocker("no_systemd", "на сервере не работает systemd, а через него Airlok запускает службы", "Взять обычный сервер с KVM и Ubuntu 24.04."))
     with doubt("порты 80 и 443"):
@@ -5915,11 +5925,12 @@ def readiness(server):
     if has_kubernetes(server):
         blockers.append(blocker("kubernetes", "на сервере работает Kubernetes: порты 80 и 443 обычно держит он, а файрвол и Docker, которые ставит Airlok, оборвут его работу",
                                 "Взять для Airlok отдельный сервер."))
+    with doubt("не пропадут ли правила файрвола"):
+        blockers += filter(None, [lost_rules(server, version)])
     with doubt("свободна ли папка /opt/airlok"):
         if exists(server, "/opt/airlok") and ".git" not in (server.names("/opt/airlok") or [".git"]):
             blockers.append(blocker("dir_not_git", "папка /opt/airlok уже занята", "Посмотреть, что в ней, и переименовать: `mv /opt/airlok /opt/airlok.old`."))
-    release = re.search(r'^VERSION_ID="?([\d.]+)', server.read("/etc/os-release"), re.M)
-    yield Readiness(blockers=blockers, warnings=install_warnings(server, release.group(1) if release else ""), changes=list(install_changes(server)), unchecked=unchecked)
+    yield Readiness(blockers=blockers, warnings=install_warnings(server), changes=list(install_changes(server)), unchecked=unchecked)
 
 
 # Что повторяется в советах слово в слово, и чем это заменить во второй раз.

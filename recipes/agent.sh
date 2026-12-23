@@ -495,19 +495,24 @@ def mask(text, cut=False):
     if len(text) > MASK_WINDOW:
         text = text[-MASK_WINDOW:]
         text = text[text.find("\n") + 1:]
+    try:
+        return MASK(text, cut)
+    except (ImportError, OSError) as e:
+        # Итог команды дойти должен, а текст, в котором могли остаться секреты, — нет.
+        return text and "вывод скрыт: переменные приложения не прочитать (%s)" % e
+
+
+def app_mask(text, cut):
+    global MASK
+    from secretmask import Mask
+    MASK = Mask(os.environ["MASK_APP"], [os.environ.get("PANEL_ENV")])
     return MASK(text, cut)
 
 
 MASK, MASK_WINDOW = None, 256 << 10
 if os.environ.get("MASK_APP"):
-    try:
-        sys.path.insert(0, os.environ["RECIPES_DIR"])
-        from secretmask import Mask
-        MASK = Mask(os.environ["MASK_APP"], [os.environ.get("PANEL_ENV")])
-        MASK.current()
-    except (ImportError, OSError) as e:
-        # Итог команды дойти должен, а текст, в котором могли остаться секреты, — нет.
-        MASK = lambda text, cut=False, why="вывод скрыт: переменные приложения не прочитать (%s)" % e: text and why
+    sys.path.insert(0, os.environ["RECIPES_DIR"])
+    MASK = app_mask
 mode, status, message, log_path, stages_path = sys.argv[1:6]
 title_path = sys.argv[6] if len(sys.argv) > 6 else ""
 # progress — строки APT::Status-Fd, result — состав копии.

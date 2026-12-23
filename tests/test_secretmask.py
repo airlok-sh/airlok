@@ -149,6 +149,33 @@ class FileTest(unittest.TestCase):
         self.assertEqual(self.mask(f"{TOKEN} previous-value-777 /usr/local/bin:/usr/bin"), f"{TOKEN} {LABEL} /usr/local/bin:/usr/bin",
                          "контейнер ещё работает с прежними значениями")
 
+    def test_file_removed_while_reading(self):
+        self.write("panel.env", "A=gone-value-000111\n")
+        self.write("user.env", f"A={TOKEN}\n")
+        files, stale = self.mask.files, []
+
+        def racing():
+            stamp = list(files())
+            if not stale:
+                stale.append(1)
+                os.remove(os.path.join(self.shared, "panel.env"))
+            return stamp
+
+        self.mask.files = racing
+        self.assertEqual(self.mask(TOKEN), LABEL, "остальные файлы прочитаны заново")
+        self.mask.files = lambda: [(os.path.join(self.shared, "panel.env"), 1, 1, 1)]
+        with self.assertRaises(OSError):
+            self.mask(TOKEN)
+        self.mask.files = files
+        self.assertEqual(self.mask(TOKEN), LABEL)
+
+    def test_half_of_a_surrogate_pair(self):
+        self.write("user.env", 'A={"key":"\\ud800abcdefghijk"}\nB=123456789012\n')
+        line = '{"a":"\\ud800","text":"x 123456789012","n":123456789012,"o":{"123456789012":"\\"123456789012"}}'
+        out = self.mask(line)
+        out.encode()
+        self.assertNotIn("123456789012", out)
+
     def test_values_before_they_are_saved(self):
         path = os.path.join(self.tmp.name, "panel.env")
         mask = secretmask.Mask("shop", [path, None], self.tmp.name)

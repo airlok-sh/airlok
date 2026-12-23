@@ -144,7 +144,11 @@ class Buffer:
                 return
         # До обрезки: половину секрета на конце строки по значению уже не узнать. Запас — потому что строка могла прийти
         # обрезанной: docker logs режет по байтам, очередь задач — до пометки с именем задачи.
-        line = self.mask(app)(line, cut=len(line) >= MAX_LINE - 64)[:MAX_LINE]
+        try:
+            line = self.mask(app)(line, cut=len(line) >= MAX_LINE - 64)[:MAX_LINE]
+        except OSError as e:
+            # Поток чтения должен жить: без него docker logs упрётся в полный канал, и вывод приложения встанет.
+            line = "строка скрыта: переменные приложения не прочитать (%s)" % e.strerror
         with self.lock:
             self._push({"app": app, "ts": ts, "stream": stream, "line": line})
 

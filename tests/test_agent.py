@@ -369,6 +369,17 @@ run_data_move 1 backup shop "" "" ""; run_data_move 2 start shop "" "" ""
         self.assertIn("вывод скрыт", got["log"])
         self.assertIn("вывод скрыт", got["message"])
 
+    def test_result_survives_when_variables_vanish_between_reads(self):
+        with open(os.path.join(self.tmp.name, "secretmask.py"), "w", encoding="utf-8") as f:
+            f.write("class Mask:\n    calls = 0\n\n    def __init__(self, *args):\n        pass\n\n    def __call__(self, text, cut=False):\n"
+                    "        Mask.calls += 1\n        if Mask.calls > 1:\n            raise FileNotFoundError(2, 'нет файла')\n        return 'первый'\n")
+        out = subprocess.run([sys.executable, "-c", PAYLOAD_PY, "result", "failed", "", self.log, "", ""], capture_output=True, check=True,
+                             env={**os.environ, "MASK_APP": "shop", "RECIPES_DIR": self.tmp.name})
+        got = json.loads(out.stdout)
+        self.assertEqual((got["status"], got["log"]), ("failed", "первый"))
+        self.assertIn("вывод скрыт", got["message"])
+        self.assertNotIn("сборка не удалась", out.stdout.decode())
+
     def test_failed_result(self):
         self.mark("1793000000 source running", "1793000005 build running Go")
         got = self.payload("result", "failed")

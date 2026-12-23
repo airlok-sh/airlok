@@ -23,6 +23,7 @@ MIN_DISTINCT = 5
 # Начало секрета короче этого на обрезанном конце строки не прячем: так кончается и обычный текст.
 MIN_PART = 6
 MAX_CONTAINERS = 50
+READ_TRIES = 3
 PUBLIC_PREFIXES = (*BUILD_PREFIXES, "REACT_APP_", "PUBLIC_", "NUXT_PUBLIC_", "EXPO_PUBLIC_", "GATSBY_")
 # Их пишут рецепты, секрет среди них только адрес базы.
 NOT_SECRET = (RESERVED - {"DATABASE_URL"}) | {"POSTGRES_USER", "POSTGRES_DB", "DATA_DIR"}
@@ -110,10 +111,15 @@ def spellings(value):
     return {value, repr(value)[1:-1], *quoted, *urls, *lower}
 
 
+def encodable(text):
+    """В JSON бывает половина суррогатной пары (\\ud800): в UTF-8 такой текст не записать."""
+    return text.encode("utf-8", "replace").decode()
+
+
 def patterns(values):
     """Что искать в тексте. Сначала длинное: пароль внутри адреса базы не должен разбить сам адрес."""
     found = set()
-    for part in {part for value in values for part in parts(value)}:
+    for part in {encodable(part) for value in values for part in parts(value)}:
         if worth_hiding(part):
             found |= spellings(part)
     return sorted(found, key=lambda p: (-len(p), p))
@@ -177,7 +183,7 @@ def keep_json(text, out, secrets):
     quoted = replace(text[at:], secrets, f'"{LABEL}"')
     if parse_json(quoted) is not None:
         return head + quoted
-    return head + json.dumps(hide_in_json(was, secrets), ensure_ascii=False, separators=(",", ":"))
+    return head + encodable(json.dumps(hide_in_json(was, secrets), ensure_ascii=False, separators=(",", ":")))
 
 
 class Mask:
@@ -209,15 +215,27 @@ class Mask:
             self.containers = dict([*self.containers.items(), (cid, list(container_values(env)))][-MAX_CONTAINERS:])
             self.stamp = None
 
+    def read(self, stamp):
+        values = {v for env in self.containers.values() for v in env}
+        for path, *_ in stamp:
+            with open(path, encoding="utf-8", errors="replace", newline="") as f:
+                values.update(file_values(f.read()))
+        return patterns(values)
+
     def current(self):
+        """Секреты сейчас. OSError — значений не узнать: такой текст показывать нельзя."""
         with self.lock:
-            stamp = tuple(self.files())
-            if stamp != self.stamp:
-                values = {v for env in self.containers.values() for v in env}
-                for path, *_ in stamp:
-                    with open(path, encoding="utf-8", errors="replace", newline="") as f:
-                        values.update(file_values(f.read()))
-                self.secrets, self.stamp = patterns(values), stamp
+            for left in reversed(range(READ_TRIES)):
+                stamp = tuple(self.files())
+                if stamp == self.stamp:
+                    break
+                try:
+                    self.secrets, self.stamp = self.read(stamp), stamp
+                    break
+                except FileNotFoundError:
+                    # Публикация или удаление убрали файл, пока мы читали список: смотрим его заново.
+                    if not left:
+                        raise
             return self.secrets
 
     def __call__(self, text, cut=False):

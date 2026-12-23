@@ -138,6 +138,15 @@ class FollowerReadTest(unittest.TestCase):
         self.assertIn(("stderr", "early error"), lines, "строка stderr раньше прочитанных stdout не теряется")
         self.assertEqual(f.position(), logs.parse_ts("2026-10-27T10:00:02Z"))
 
+    def test_unreadable_variables_do_not_stop_reading(self):
+        f = self.follower()
+        mask = f.buf.masks["blog"] = mock.Mock(side_effect=[FileNotFoundError(2, "нет файла"), PermissionError(13, "нельзя"), "дальше"])
+        f.read(io.BytesIO(b"2026-10-27T10:00:01Z secret-1\n2026-10-27T10:00:02Z secret-2\n2026-10-27T10:00:03Z next\n"), "stdout")
+        lines = [e["line"] for e in f.buf.take_batch()]
+        self.assertEqual(mask.call_count, 3)
+        self.assertEqual(lines[2], "дальше")
+        self.assertTrue(all(line.startswith("строка скрыта") for line in lines[:2]), lines)
+
     def test_since_boundary_is_skipped(self):
         f = self.follower(after=logs.parse_ts("2026-10-27T10:00:01Z"))
         f.service = "db"

@@ -1418,8 +1418,11 @@ ensure_project_free() {
 # приложения и отдал другому. Вызывать после ensure_domain_free: приложение, которое домен ещё отдаёт, записывает его
 # за собой раньше, чем меняет конфиг (hold_domains).
 claim_domain() {
+	local answer
 	[[ -n ${AIRLOK_GIT_REPO:-} ]] || return 0
-	domain_record claim-domain "$APP_NAME" "$AIRLOK_GIT_REPO" "$APP_DOMAIN"
+	answer=$(python3 "$RECIPES_DIR/approvals.py" claim-domain "$APP_NAME" "$AIRLOK_GIT_REPO" "$APP_DOMAIN" 2>&1) && return 0
+	strict_mode && die "${answer:-строгий режим: не удалось проверить, чей это домен}"
+	note "не проверили, чей это домен: ${answer}"
 }
 
 deploy_finished() {
@@ -1507,7 +1510,7 @@ claim_source() {
 	local answer
 	SOURCE_CHANGED=0
 	[[ -n ${AIRLOK_GIT_REPO:-} ]] || return 0
-	if ! answer=$(python3 "$RECIPES_DIR/strict.py" claim "$APP_NAME" "$AIRLOK_GIT_REPO" 2>&1); then
+	if ! answer=$(python3 "$RECIPES_DIR/approvals.py" claim "$APP_NAME" "$AIRLOK_GIT_REPO" 2>&1); then
 		strict_mode && die "${answer:-строгий режим: не удалось проверить репозиторий приложения}"
 		note "не записали, из какого репозитория приложение: ${answer}"
 	fi

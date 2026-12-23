@@ -162,7 +162,8 @@ REF_RE='^[A-Za-z0-9._/][A-Za-z0-9._/-]*$'
 resolve() {
 	local ref=$1 sha
 	[[ $ref =~ $REF_RE ]] || die "некорректное имя ветки или коммита: ${ref}"
-	if sha=$(git --git-dir="$GIT_DIR_PATH" rev-parse -q --verify "refs/heads/${ref}^{commit}" 2>/dev/null); then
+	# Полный хеш — это всегда коммит: веткой с таким именем хозяин репозитория подменил бы код, который человек разрешил.
+	if [[ ! $ref =~ ^[0-9a-f]{40}$ ]] && sha=$(git --git-dir="$GIT_DIR_PATH" rev-parse -q --verify "refs/heads/${ref}^{commit}" 2>/dev/null); then
 		REF_KIND="ветка ${ref}"
 	elif [[ $ref =~ ^[0-9a-f]{7,40}$ ]] && sha=$(git --git-dir="$GIT_DIR_PATH" rev-parse -q --verify "${ref}^{commit}" 2>/dev/null); then
 		REF_KIND="коммит"
@@ -203,7 +204,7 @@ dashboard_branches() {
 	local list
 	BRANCHES=()
 	[[ -n ${AIRLOK_JOB_ID:-} ]] || return 0
-	list=$(python3 "$RECIPES_DIR/strict.py" branches "$1") && [[ -n $list ]] ||
+	list=$(python3 "$RECIPES_DIR/approvals.py" branches "$1") && [[ -n $list ]] ||
 		die "строгий режим: публиковать ${REPO} из дашборда нельзя"
 	[[ $list == '*' ]] || mapfile -t BRANCHES <<<"$list"
 }

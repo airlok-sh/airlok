@@ -359,7 +359,7 @@ class AgentHandleStopTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.t = tmp.name
-        with open(os.path.join(self.t, "strict.py"), "w") as f:
+        with open(os.path.join(self.t, "approvals.py"), "w") as f:
             f.write("import sys\nsys.exit(0)\n")
 
     def run_agent(self, cmd, stubs, recipe):

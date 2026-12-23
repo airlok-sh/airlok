@@ -77,7 +77,7 @@ EOF
 # прочитанное она досылает при остановке, а место в каждом контейнере помнит на диске.
 # Перезапуск всегда — так обновлённый logs.py начинает работать сразу.
 install_logs() {
-	if strict_mode; then
+	if strict_mode && ! python3 "$RECIPES_DIR/approvals.py" logs-open; then
 		note "строгий режим: вывод приложений в дашборд не уходит"
 		return 0
 	fi

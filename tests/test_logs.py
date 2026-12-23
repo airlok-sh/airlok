@@ -262,6 +262,18 @@ class ReconcileTest(unittest.TestCase):
             logs.spool("shop", [], spool_dir)
         self.assertEqual(len(os.listdir(spool_dir)), 1, "служба логов не разбирает очередь — она не растёт")
 
+    def test_only_open_windows_in_strict_mode(self):
+        opened = logs.parse_ts("2026-12-23T10:00:00Z") // 10**9
+        with tempfile.TemporaryDirectory() as spool_dir:
+            logs.spool("shop", [{"ts": f"2026-12-23T{t}Z", "stream": "stdout", "line": t} for t in ("09:59:59", "10:00:01")], spool_dir)
+            logs.spool("blog", [{"ts": "2026-12-23T10:00:01Z", "stream": "stdout", "line": "blog"}], spool_dir)
+            buf, window = logs.Buffer(), {"shop": opened}
+            logs.drain_spool(logs.allowed({"shop", "blog"}, window), buf, spool_dir, window)
+        self.assertEqual([e["line"] for e in buf.items], ["10:00:01"], "что было до открытия, не уходит")
+        self.assertEqual((logs.allowed({"shop"}, None), logs.allowed({"shop"}, {})), ({"shop"}, set()))
+        buf.keep(set())
+        self.assertEqual((len(buf), buf.size), (0, 0))
+
     def test_quiet_when_nothing_to_collect(self):
         self.assertEqual(logs.send_every({"blog"}, {"blog"}), logs.LIVE_EVERY)
         self.assertEqual(logs.send_every({"blog"}, set()), logs.IDLE_EVERY)

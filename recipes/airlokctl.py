@@ -10,6 +10,9 @@
   policy set ДЕЙСТВИЕ allow|ask|deny
                             одно правило
   policy disable            выключить строгий режим
+  approvals                 что дашборд просит разрешить
+  approve НОМЕР             посмотреть запрос и разрешить
+  deny НОМЕР|--all          отклонить
   repo                      разрешённые репозитории
   repo allow РЕПО[#ветка]   разрешить публикацию
   repo deny РЕПО[#ветка]    запретить
@@ -21,6 +24,8 @@
   env unset ИМЯ ПЕРЕМЕННАЯ  убрать
   logs ИМЯ [--lines N] [--follow]
                             вывод приложения
+  logs ИМЯ --share|--hide   показать вывод дашборду на час
+                            или закрыть
   restart ИМЯ               перезапустить
   remove ИМЯ [--with-data]  убрать приложение с сервера
   backup                    копии на сервере
@@ -58,15 +63,23 @@ from typing import NamedTuple, Optional
 # Команда работает от root прямо из клона рецептов: __pycache__ там ни к чему.
 sys.dont_write_bytecode = True
 
+import approvals  # noqa: E402
 import envkey  # noqa: E402
 import osupdates  # noqa: E402
+import sshkeys  # noqa: E402
 import strict  # noqa: E402
 
 WIDTH = 60
+QUOTE = "  │ "
+# Печатные по Unicode, но пустые на экране.
+BLANK = "\u115f\u1160\u2800\u3164\uffa0"
+# Сколько строк экрана оставить под вопрос после текста.
+QUESTION_LINES = 8
 RECIPES = os.path.dirname(os.path.realpath(__file__))
 HEALTH_DIR = "/var/lib/airlok/health"
 DASHBOARD_CONF = "/etc/airlok/dashboard.env"
 SIGNERS_CONF = "/etc/airlok/allowed_signers"
+SITES = "/etc/nginx/sites-enabled"
 AUDIT_LOG = "/var/log/airlok-commands.log"
 BACKUP = "/usr/local/sbin/airlok-backup"
 BEFORE_DEPLOY = "before-deploy/"
@@ -83,10 +96,11 @@ TTY_LINE = 4095
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?)")
 COMMAND = re.compile(r"(sudo (?:(?!\. [А-ЯЁ]| или ).)+)")
 ENV_LINE = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*)", re.S)
-DECISIONS = {"accepted": "принята", "refused": "отказ", "needs_approval": "отказ, нужно согласие", "invalid": "ошибка в команде"}
-ANSWERS = {"allow": "Можно дашборду", "ask": "Спросить вас (пока это отказ)", "deny": "Нельзя дашборду"}
-ASK_NOTE = ("«Спросить» пока значит «отказать»: подтверждать запросы эта версия ещё не умеет. Такую команду дашборда сервер "
-            "не выполнит и ответит почему.")
+DECISIONS = {"accepted": "принята", "refused": "отказ", "needs_approval": "ждёт вашего ответа", "invalid": "ошибка в команде",
+             "approved": "вы разрешили", "denied": "вы отклонили", "approval_used": "разрешение использовано"}
+ANSWERS = {"allow": "Можно дашборду", "ask": "Спросить вас", "deny": "Нельзя дашборду"}
+ASK_NOTE = ("«Спросить вас» — сервер не выполнит команду, пока вы не ответите здесь: sudo airlokctl approvals. Разрешение действует "
+            "один раз и час: после него повторите действие в дашборде.")
 
 
 class CtlError(Exception):
@@ -97,6 +111,16 @@ def clean(text):
     """Имена, журнал и логи пришли от дашборда и приложений: управляющий символ или разворот текста подделал бы экран."""
     text = ANSI.sub("", str(text))
     return "".join(" " if c in "\t\r\n" else "\ufffd" if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp") else c for c in text)
+
+
+def visible(text):
+    """Чужой текст, на который человек соглашается: ничего не вырезано, а всё, чего не видно на экране, показано кодом."""
+    return "".join(" " if c == "\t" else c if c.isprintable() and (c == " " or unicodedata.category(c)[0] not in "ZM") and c not in BLANK
+                   else f"\\u{{{ord(c):x}}}" for c in text)
+
+
+def columns(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
 def say(text="", indent="", file=None):
@@ -418,7 +442,7 @@ def cmd_policy(args, as_json):
             explain(note)
         say(f"Готово: {mode_title()}.")
         if profile == "confirm":
-            say(ASK_NOTE)
+            explain(ASK_NOTE)
         if not strict.read_policy().repos:
             say("Дашборд пока ничего не опубликует, разрешите репозитории приложений:")
             hint("repo allow владелец/имя")
@@ -433,7 +457,7 @@ def cmd_policy(args, as_json):
         warning = strict.set_action(name, answer)
         say(f"Готово: {strict.ACTIONS[name].title} — {ANSWERS[answer].lower()}.")
         if answer == "ask":
-            say(ASK_NOTE)
+            explain(ASK_NOTE)
         if warning:
             say(warning)
         return 0
@@ -444,7 +468,7 @@ def show_policy(as_json):
     name, policy = mode()
     if as_json:
         emit({"mode": name, "profile": policy.profile if name == "strict" else None,
-              "actions": strict.answers(policy) if policy else {}, "approvals": False})
+              "actions": strict.answers(policy) if policy else {}, "approvals": True})
         return 0 if policy else 1
     if name == "unclear":
         say(f"Файл {strict.POLICY} не понять: похоже, его правили вручную. Пока он такой, агент не выполняет ни одной команды дашборда. "
@@ -460,7 +484,6 @@ def show_policy(as_json):
         hint("policy enable closed")
         say("С подтверждением — то же, но дашборд сам ставит обновления системы, а об остальном спросит:")
         hint("policy enable confirm")
-        say(ASK_NOTE)
         return 0
     say(f"Строгий режим, профиль «{strict.PROFILES[policy.profile]}».")
     for answer, title in ANSWERS.items():
@@ -470,8 +493,248 @@ def show_policy(as_json):
         for i, a in found:
             say(f"{i:>2}  {a:<18}  {strict.ACTIONS[a].title}", " " * 24)
     print()
-    say(ASK_NOTE)
+    explain(ASK_NOTE)
     return 0
+
+
+def request_title(item):
+    """Заголовок для списков: короткий, что бы ни прислал дашборд."""
+    title = visible(kind_title(item))
+    return title if len(title) <= 100 else f"{title[:100]}…"
+
+
+def kind_title(item):
+    data = item["fields"]
+    app = data.get("app", "")
+    return {"deploy": f"публикация {app}", "restart": f"перезапуск {app}", "db_query": f"запрос к базе {app}",
+            "remove": f"удаление {app} " + ("вместе с данными" if data.get("with_data") == "1" else "без данных"),
+            "update": f"обновление агента до {data.get('sha', '')[:12]}", "ssh_keys": f"SSH-ключи для {data.get('user')}",
+            "os_upgrade": "перезагрузка сервера" if data.get("action") == "reboot" else "обновления системы",
+            "ssh_password": "открыть вход по паролю" if data.get("login") == "open" else "закрыть вход по паролю"}.get(item["kind"], item["kind"])
+
+
+def cmd_approvals(args, as_json):
+    plain(args, 0)
+    found = approvals.items()
+    if as_json:
+        emit([{"number": i["number"], "state": i["state"], "kind": i["kind"], "actions": i["actions"], "fields": i["fields"],
+               "expires_at": approvals.expires(i)} for i in found])
+        return 0
+    if not found:
+        say("Запросов нет.")
+        if strict.is_strict():
+            explain(ASK_NOTE)
+        return 0
+    waiting = [i for i in found if i["state"] == "pending"]
+    if waiting:
+        print("Ждут вашего ответа:")
+    for i in waiting:
+        say(f"{i['number']:>4}  {request_title(i)}, пришёл {moment(i['created'])}", " " * 6)
+    if waiting:
+        say("Посмотреть и разрешить или отклонить:")
+        hint("approve НОМЕР")
+        hint("deny НОМЕР")
+    if len(waiting) >= approvals.MAX_PENDING:
+        say("Больше запросов сервер не примет, пока вы не ответите на эти. Отклонить сразу все:")
+        hint("deny --all")
+    allowed = [i for i in found if i["state"] == "approved"]
+    if allowed:
+        print("Разрешены, повторите их в дашборде:")
+    for i in allowed:
+        say(f"{i['number']:>4}  {request_title(i)}, до {moment(approvals.expires(i))}", " " * 6)
+    return 0
+
+
+def request_number(value):
+    if not (value.isascii() and value.isdigit() and len(value) < 10):
+        raise CtlError("нужен номер запроса из airlokctl approvals")
+    return int(value)
+
+
+def cmd_approve(args, as_json):
+    number = request_number(plain(args, 1)[0])
+    if not interactive():
+        raise CtlError("разрешает человек, запустите команду в терминале")
+    item = approvals.find(number)
+    page([f"Запрос {number}: {request_title(item)}", "", *request_details(item)])
+    print()
+    app = item["fields"].get("app")
+    if app and {"deploy_new", "domain", "remove", "remove_data"} & set(item["actions"]):
+        confirm_name(app, "Проверьте всё, что показано выше: дашборд мог прислать это и без вас.")
+    elif not yes("Это вы попросили в дашборде? Разрешить один раз?"):
+        say("Ничего не изменилось, запрос по-прежнему ждёт. Отклонить его:")
+        hint(f"deny {number}")
+        return 1
+    item = approvals.answer(item, "approved")
+    say(f"Разрешили. Теперь повторите то же действие в дашборде до {moment(approvals.expires(item))}: оно пройдёт один раз.")
+    if "deploy_new" in item["actions"] and strict.new_source(strict.read_policy(), item["fields"]["repo"], item["fields"]["ref"]):
+        ref = item["fields"]["ref"]
+        say("В следующий раз сервер спросит снова. Чтобы не спрашивал, внесите в список:")
+        hint(f"repo allow {item['fields']['repo']}{f'#{ref}' if strict.valid_branch(ref) else ''}")
+    return 0
+
+
+def cmd_deny(args, as_json):
+    if args == ["--all"]:
+        say(f"Отклонили запросов: {approvals.deny_all()}.")
+        return 0
+    number = request_number(plain(args, 1)[0])
+    item = next((i for i in approvals.items() if i["number"] == number), None)
+    if not item:
+        raise CtlError(f"запроса {number} нет: на него уже ответили или его срок вышел")
+    approvals.answer(item, "denied")
+    say(f"Отклонили: {request_title(item)}.")
+    return 0
+
+
+def page(lines):
+    """Длинное — по экрану за раз, но целиком: обрезанное человек разрешил бы, не увидев."""
+    out = []
+    for line in lines:
+        # Строки с чертой уже разбиты, остальные переносим по словам.
+        out += [line] if line.startswith(QUOTE) else textwrap.wrap(visible(line), page_width(), break_on_hyphens=False) or [""]
+    height = max((shutil.get_terminal_size().lines or 24) - QUESTION_LINES, 5)
+    for i in range(0, len(out), height):
+        if i:
+            ask(f"— строка {i} из {len(out)}, Enter — дальше: ")
+        print("\n".join(out[i:i + height]))
+
+
+def page_width():
+    # Запас в одну колонку: в последней часть терминалов переносит строку сама.
+    # Терминал без размера Python до 3.11 так и отдаёт — нулём.
+    return max(min(WIDTH, (shutil.get_terminal_size().columns or 80) - 1), 20)
+
+
+def quoted(text):
+    """Чужой текст под чертой: ни одна его строка не притворится сообщением сервера. Ширину считаем в колонках: перенеси
+    строку сам терминал, её продолжение встало бы без черты."""
+    width = page_width() - len(QUOTE)
+    for line in re.split(r"\r\n|\r|\n", text):
+        part, used = "", 0
+        for c in visible(line):
+            if used + columns(c) > width:
+                yield QUOTE + part
+                part, used = "", 0
+            part, used = part + c, used + columns(c)
+        yield QUOTE + part
+
+
+def request_details(item):
+    data, kind = item["fields"], item["kind"]
+    if kind == "deploy":
+        return deploy_details(data)
+    if kind == "db_query":
+        return db_details(data)
+    if kind == "ssh_keys":
+        return key_details(data)
+    if kind == "update":
+        return update_details(data["sha"])
+    if kind == "remove":
+        return [f"Приложение {data['app']} исчезнет с сервера " + (
+            "ВМЕСТЕ С ДАННЫМИ: база, файлы, копии и переменные удалятся без возврата." if data["with_data"] == "1"
+            else "и перестанет работать. База, файлы, копии и переменные останутся.")]
+    if kind == "restart":
+        return [f"Приложение {data['app']} перезапустится, код и данные не изменятся."]
+    if kind == "os_upgrade":
+        return ["Сервер перезагрузится, приложения ненадолго станут недоступны." if data["action"] == "reboot"
+                else "Поставятся обновления пакетов Ubuntu."]
+    if data["login"] == "open":
+        return ["На сервер снова можно будет войти по паролю, и пароль начнут подбирать боты. Без этого входят только по ключу."]
+    return [f"Войти можно будет только по ключу. Останется вход пользователя {data['user']} по ключам устройств: сервер закроет пароль, "
+            "только если проверит, что по ключу войти получается."]
+
+
+def serves(app, domain):
+    """Отдаёт ли nginx приложение на этом домене сейчас: запись о домене остаётся за приложением и после его удаления."""
+    try:
+        with open(f"{SITES}/airlok-{app}.conf", encoding="utf-8", errors="replace") as f:
+            return any(domain in line.rstrip().rstrip(";").split()[1:] for line in f if line.split()[:1] == ["server_name"])
+    except OSError:
+        return False
+
+
+def deploy_details(data):
+    app, repo, domain = data["app"], data["repo"], data["domain"]
+    policy = strict.read_policy()
+    lines = [f"Код: {repo}", f"Ветка: {data['ref'] or 'не названа'}", f"Коммит: {data['sha']}", f"Папка в репозитории: {data['root_dir'] or 'корень'}"]
+    bound = strict.bound_repo(app)
+    if bound == "":
+        lines += ["", f"Приложения {app} на сервере ещё нет, появится новое."]
+    elif not strict.is_own_repo(app, repo):
+        lines += ["", f"ВНИМАНИЕ. Код из {repo} получит базу, файлы и переменные приложения {app}. Сейчас его репозиторий: {bound or 'не записан'}."]
+        if bound:
+            lines += [f"Эти данные создал код из {bound}. Если вы его здесь не публиковали, не разрешайте: он мог оставить в базе закладку."]
+        lines += [f"Если публикация удастся, {app} закрепится за {repo}" + (
+            "." if strict.new_source(policy, repo, data["ref"]) else ", и следующие версии оттуда дашборд опубликует уже без вопроса.")]
+    elif strict.new_source(policy, repo, data["ref"]):
+        lines += ["", "Этого репозитория или ветки нет в списке разрешённых."]
+    now, holder = strict.current_domain(app), strict.read_domains().get(domain, "")
+    if domain != now:
+        lines += ["", f"Домен: {domain or 'не назван'}. Сейчас: {now or 'своего нет'}."]
+    if not domain:
+        lines += ["Адрес возьмётся из airlok.yml в этом коммите, если он там записан."]
+    if domain and holder not in ("", app):
+        lines += [f"ВНИМАНИЕ. {domain} закреплён за приложением {holder}: его посетители попадут в {app}."]
+        if serves(holder, domain):
+            lines += [f"Сейчас там работает сайт {holder}: пока его не уберут с этого домена, публикация не пройдёт."]
+    return lines
+
+
+def db_details(data):
+    lines = [f"База приложения {data['app']}. Запрос только читает, изменить он ничего не может. Ответ увидит дашборд: до {data['max_rows']} строк, "
+             f"до {data['max_cell']} знаков в ячейке."]
+    for i, (sql, params) in enumerate(data["statements"], 1):
+        lines += ["", f"Запрос {i} из {len(data['statements'])}:", *quoted(sql)]
+        for j, value in enumerate(params, 1):
+            lines += [f"Значение ${j}:", *quoted(value)]
+    return lines
+
+
+def fingerprint(key):
+    try:
+        return sshkeys.fingerprint(key.split()[1])
+    except ValueError:
+        return ""
+
+
+def key_details(data):
+    """Какой доступ к серверу появится и какой пропадёт."""
+    user = data["user"]
+    on_server = []
+    for account in sshkeys.accounts():
+        with contextlib.suppress(sshkeys.Failed):
+            on_server += sshkeys.inventory(sshkeys.read_keys(sshkeys.keys_path(sshkeys.sshd_conf(), account)), account.name)
+    # Чужой authorized_keys пишет его хозяин: запись, которая ключом только притворяется, разбор не роняет.
+    on_server = [k for k in on_server if fingerprint(k["key"])]
+    here = {k["key"] for k in on_server if k["user"] == user}
+    lines = [f"По этим ключам можно будет войти на сервер под именем {user}" + (", то есть с полными правами:" if user == "root" else ":")]
+    lines += [f"  {sshkeys.fingerprint(blob)} · {'уже есть' if f'{type_} {blob}' in here else 'НОВЫЙ'}" for _, type_, blob in data["keys"]] or ["  нет ни одного"]
+    wanted = {f"{type_} {blob}" for _, type_, blob in data["keys"]}
+    gone = [(k["user"], fingerprint(k["key"])) for k in on_server if k["device"] and (k["user"] != user or k["key"] not in wanted)]
+    gone += [tuple(pair) for pair in data["remove"] if tuple(pair) not in gone]
+    if gone:
+        lines += ["", "Эти ключи сервер уберёт:", *(f"  {name}: {mark}" for name, mark in gone)]
+    return [*lines, "", "Отпечаток ключа на своём компьютере покажет ssh-keygen -lf ~/.ssh/id_ed25519.pub: сверьте с новым."]
+
+
+def update_details(sha):
+    """Подпись и список изменений той версии, которую назвал дашборд."""
+    clone = os.path.dirname(RECIPES)
+    git = ("git", "-C", clone)
+    if quiet(*git, "fetch", "-q", "origin", "main", timeout=60)[0]:
+        raise CtlError("не удалось получить список изменений из GitHub, повторите позже")
+    if quiet(*git, "merge-base", "--is-ancestor", sha, "FETCH_HEAD")[0]:
+        raise CtlError(f"версии {sha[:12]} нет в ветке main агента, сервер её не поставит. Отклоните запрос")
+    if quiet(*git, "merge-base", "--is-ancestor", sha, "HEAD")[0] == 0:
+        return [f"Версия {sha[:12]} уже стоит или старше нынешней: ничего не изменится."]
+    if lib(f'has_signers "{SIGNERS_CONF}"')[0]:
+        signature = "ключи Airlok на сервере не заданы, подпись не проверяется"
+    else:
+        signed = lib(f'signed_commit "{clone}" {sha}')[0] == 0
+        signature = "подписана ключом Airlok" if signed else "НЕ подписана ключом Airlok, сервер её не поставит"
+    return [f"Версия: {sha}", f"Подпись: {signature}", "", "Что изменится:", *quoted(quiet(*git, "log", "--format=%h %s", f"HEAD..{sha}")[1]),
+            "", *quoted(quiet(*git, "diff", "--stat=56", "HEAD", sha)[1]), "", "Посмотреть сам код:", f"{QUOTE}git -C {clone} diff HEAD {sha[:12]}"]
 
 
 def cmd_repo(args, as_json):
@@ -742,6 +1005,8 @@ def pop_lines(args, default):
 
 
 def cmd_logs(args, as_json):
+    if "--share" in args or "--hide" in args:
+        return share_logs(args, as_json)
     lines, args = pop_lines(args, 100)
     follow = "--follow" in args
     app = need_app(plain([a for a in args if a != "--follow"], 1)[0])
@@ -755,6 +1020,22 @@ def cmd_logs(args, as_json):
     code, text = quiet(*command, timeout=60)
     emit({"app": app, "lines": [clean(line) for line in text.split("\n")]})
     return code
+
+
+def share_logs(args, as_json):
+    flag = "--share" if "--share" in args else "--hide"
+    app = need_app(plain([a for a in args if a != flag], 1)[0])
+    if as_json:
+        raise CtlError("с --json работают только команды, которые показывают")
+    if flag == "--hide":
+        approvals.close_logs(app)
+        say(f"Готово: вывод {app} в дашборд не уходит.")
+        return 0
+    until = approvals.open_logs(app)
+    say(f"Готово: последние строки и новый вывод {app} видны в дашборде до {moment(until)}, дальше сервер закроет его сам, даже если его перезагрузят. "
+        "Значения переменных приложения в выводе скрыты, но другие данные из него дашборд увидит. Закрыть раньше:")
+    hint(f"logs {app} --hide")
+    return 0
 
 
 def cmd_restart(args, as_json):
@@ -939,11 +1220,12 @@ def cmd_doctor(args, as_json):
     return 1 if failed else 0
 
 
-COMMANDS = {"status": cmd_status, "policy": cmd_policy, "repo": cmd_repo, "domain": cmd_domain, "env": cmd_env, "logs": cmd_logs,
+COMMANDS = {"status": cmd_status, "policy": cmd_policy, "approvals": cmd_approvals, "approve": cmd_approve, "deny": cmd_deny,
+            "repo": cmd_repo, "domain": cmd_domain, "env": cmd_env, "logs": cmd_logs,
             "restart": cmd_restart, "remove": cmd_remove, "backup": cmd_backup, "update": cmd_update, "log": cmd_log, "doctor": cmd_doctor}
 # Команды, которые меняют сервер: ответа в JSON у них нет.
 CHANGES = {"policy": ("enable", "disable", "set"), "repo": ("allow", "deny", "bind"), "domain": ("bind",), "env": ("set", "unset"), "backup": ("now",),
-           "update": ("agent", "system"), "restart": (), "remove": ()}
+           "update": ("agent", "system"), "restart": (), "remove": (), "approve": (), "deny": ()}
 
 
 def call(argv):
@@ -966,7 +1248,7 @@ def attempt(argv):
     """Команда с ошибкой, понятной человеку, вместо трассировки."""
     try:
         return call(argv)
-    except (CtlError, strict.PolicyError, envkey.EnvError) as e:
+    except (CtlError, approvals.Refused, strict.PolicyError, envkey.EnvError) as e:
         explain(f"Ошибка: {e}", file=sys.stderr)
     except OSError as e:
         if isinstance(e, BrokenPipeError):
@@ -1016,6 +1298,10 @@ def apps_screen():
         return
     title = ["Показать логи", "Перезапустить", "Сделать копию", "Сменить репозиторий", "Закрепить домен", "Убрать, данные оставить",
              "Убрать вместе с данными"]
+    window = approvals.logs_window()
+    shared = window is not None and app in window
+    if window is not None:
+        title.append("Закрыть логи от дашборда" if shared else "Показать логи дашборду на час")
     print(f"\n{app}")
     choice = choose(title)
     if choice == 4:
@@ -1024,7 +1310,33 @@ def apps_screen():
         do("domain")
         do("domain", "bind", app, ask("Домен: "))
     elif choice:
-        do(*(("logs", app), ("restart", app), ("backup", "now", app), (), (), ("remove", app), ("remove", app, "--with-data"))[choice - 1])
+        do(*(("logs", app), ("restart", app), ("backup", "now", app), (), (), ("remove", app), ("remove", app, "--with-data"),
+             ("logs", app, "--hide" if shared else "--share"))[choice - 1])
+
+
+def approvals_screen():
+    if do("approvals"):
+        return
+    found = [i for i in approvals.items() if i["state"] == "pending"]
+    if not found:
+        return
+    choice = choose([f"Запрос {i['number']}: {request_title(i)}" for i in found] + ["Отклонить все"])
+    if choice == len(found) + 1:
+        do("deny", "--all")
+    elif choice:
+        number = str(found[choice - 1]["number"])
+        print()
+        what = choose(["Посмотреть и разрешить", "Отклонить"])
+        if what:
+            do("approve" if what == 1 else "deny", number)
+
+
+def waiting_requests():
+    """Сколько запросов ждут ответа; None — файл не прочитать, об этом скажет сам пункт меню."""
+    try:
+        return sum(i["state"] == "pending" for i in approvals.items())
+    except strict.PolicyError:
+        return None
 
 
 def policy_screen():
@@ -1107,13 +1419,14 @@ def menu():
     link = dashboard_link()
     version = lib("agent_version")[1]
     while True:
-        found, updates = apps(), system_updates()
+        found, updates, waiting = apps(), system_updates(), waiting_requests()
         last = max((a.backup for a in found if a.backup), default=None)
         down = [a.name for a in found if a.state == "down"]
         print()
         say(header(link))
         say(resources(link))
-        items = (("Приложения", f"не отвечает: {len(down)}" if down else f"всего {len(found)}" if found else "", apps_screen),
+        items = (*(() if waiting == 0 else ((f"Ждут ответа ({'?' if waiting is None else waiting})", "", approvals_screen),)),
+                 ("Приложения", f"не отвечает: {len(down)}" if down else f"всего {len(found)}" if found else "", apps_screen),
                  ("Что можно дашборду", "", policy_screen),
                  ("Репозитории", "", repo_screen),
                  ("Переменные приложения", "", env_screen),

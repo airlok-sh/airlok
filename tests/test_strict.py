@@ -90,6 +90,18 @@ class RefusalTest(unittest.TestCase):
             self.assertIsNone(self.refuse(kind, "shop", "owner/shop", is_strict=False), repr(kind))
 
 
+def copy_approvals(folder):
+    """approvals.py рядом с поддельным strict.py; его файлы — в той же папке."""
+    for name in ("approvals.py", "dbquery.py", "sshkeys.py"):
+        with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
+            text = f.read()
+        for path in ("/var/lib/airlok/approvals", "/var/log", "/etc/systemd/system"):
+            text = text.replace(f'"{path}', f'"{folder}{path}')
+            os.makedirs(folder + path, exist_ok=True)
+        with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+
 def parsed_kinds(source):
     """Виды команд в разборе агента: какие он узнаёт у дашборда и какие отдаёт дальше, в проверку политики."""
     known, passed = set(), set()
@@ -233,14 +245,21 @@ class ProfilesTest(unittest.TestCase):
             f.write(b"\xff\xfe")
         self.assertEqual(self.answer("confirm", "deploy", ("shop", "owner/shop", "main", "")), "ask")
 
+    def test_taking_back_a_domain_given_to_another_app_is_a_change(self):
+        with mock.patch.object(strict, "read_domains", lambda: {DOMAIN: "site"}):
+            self.assertEqual(self.answer("confirm", "deploy", ("shop", "owner/shop", "main", DOMAIN)), "ask")
+            self.assertEqual(self.answer("confirm", "deploy", ("site", "owner/site", "main", DOMAIN)), "allow")
+
     def test_question_is_a_clear_refusal(self):
         policy = strict.Policy(True, self.REPOS, "confirm")
         answer, why = strict.decide(policy, "deploy", "site", "owner/site", "dev", "evil.ru")
         self.assertEqual(answer, "ask")
-        for text in ("команда не выполнена", "нового репозитория или ветки", "смена домена", "airlokctl repo allow owner/site#dev"):
+        for text in ("нужно согласие человека", "нового репозитория или ветки", "смена домена"):
             self.assertIn(text, why)
-        self.assertNotIn("repo bind", why)
-        self.assertTrue(strict.decide(policy, "deploy", "site", "owner/site", "main;reboot")[1].endswith("allow owner/site#ветка"))
+        self.assertNotIn("sudo", why, "команду с номером запроса называет approvals.py")
+        for ref, rule in (("dev", "dev"), ("main;reboot", "ветка")):
+            closed = strict.decide(policy._replace(profile="closed"), "deploy", "site", "owner/site", ref)[1]
+            self.assertTrue(closed.endswith(f"airlokctl repo allow owner/site#{rule}"), closed)
 
     def test_other_repo_is_explained(self):
         policy = strict.Policy(True, self.REPOS)
@@ -424,6 +443,7 @@ class ClaimSourceTest(unittest.TestCase):
             source = f.read().replace('"/etc/airlok/policy.env"', repr(self.policy)).replace('"/srv/apps"', repr(os.path.join(tmp.name, "apps"))).replace("os.geteuid() != 0", "False")
         with open(os.path.join(tmp.name, "strict.py"), "w", encoding="utf-8") as f:
             f.write(source)
+        copy_approvals(tmp.name)
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             self.body = f.read()
         self.funcs = "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}", self.body, re.S | re.M).group(0) for name in ("claim_source", "save_source", "save_git_slug"))
@@ -583,6 +603,7 @@ class DomainTest(unittest.TestCase):
             source = source.replace(f'"{old}"', repr(new))
         with open(os.path.join(self.dir, "strict.py"), "w", encoding="utf-8") as f:
             f.write(source)
+        copy_approvals(self.dir)
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             body = f.read()
         sites = os.path.join(self.dir, "sites")
@@ -1110,11 +1131,12 @@ class LogsServiceTest(unittest.TestCase):
         self.assertIn("\nstrict_logs_off\n", source)
         func = re.search(r"^strict_logs_off\(\) \{.*?^\}", source, re.S | re.M).group(0)
         script = func + '''
-            strict_mode() { [[ $MODE == strict ]]; }
+            strict_mode() { [[ $MODE == strict ]]; }; python3() { [[ $* == */approvals.py" "logs-open && -n $OPEN ]]; }; RECIPES_DIR=/r
             systemctl() { case $1 in is-active) [[ $STATE == active ]] ;; is-enabled) [[ $STATE == enabled ]] ;; *) echo "$*" >&3 ;; esac; }
             strict_logs_off 3>&1'''
-        for mode, state, off in (("strict", "active", True), ("strict", "enabled", True), ("strict", "нет", False), ("normal", "active", False)):
-            out = subprocess.run(["bash", "-c", script], env={**os.environ, "MODE": mode, "STATE": state}, capture_output=True, text=True).stdout
+        for mode, state, opened, off in (("strict", "active", "", True), ("strict", "enabled", "", True), ("strict", "нет", "", False),
+                                         ("normal", "active", "", False), ("strict", "active", "1", False)):
+            out = subprocess.run(["bash", "-c", script], env={**os.environ, "MODE": mode, "STATE": state, "OPEN": opened}, capture_output=True, text=True).stdout
             self.assertEqual("disable --now airlok-logs.service" in out, off, (mode, state))
 
 
@@ -1144,6 +1166,7 @@ class BranchDeployTest(unittest.TestCase):
             with open(os.path.join(tmp.name, name), "w", encoding="utf-8") as f:
                 f.write(text)
         os.chmod(os.path.join(tmp.name, "app-deploy.sh"), 0o755)
+        copy_approvals(tmp.name)
         with open(os.path.join(RECIPES, "github-deploy.sh"), encoding="utf-8") as f:
             body = f.read()
         self.script = "\n".join([
@@ -1171,6 +1194,13 @@ class BranchDeployTest(unittest.TestCase):
         self.assertNotIn("DEPLOYED", self.deploy(self.fork), "ветка с именем-хешем")
         self.allow("owner/shop#main", "owner/shop#dev")
         self.assertIn("DEPLOYED", self.deploy(self.dev))
+
+    def test_branch_named_like_a_commit_does_not_replace_it(self):
+        """Человек разрешил коммит main, а хозяин репозитория завёл ветку с таким именем и другим кодом."""
+        self.git("update-ref", f"refs/heads/{self.main}", self.dev)
+        self.allow("owner/shop")
+        self.assertIn(f"DEPLOYED {self.main[:12]} ", self.deploy(self.main))
+        self.assertIn(f"DEPLOYED {self.main[:12]} ", self.deploy(self.main, job=""))
 
     def test_every_profile_checks_the_branch(self):
         rules = {name: "deny" for name in strict.ACTIONS}
@@ -1228,6 +1258,7 @@ class HandleTest(unittest.TestCase):
             source = f.read().replace('POLICY = "/etc/airlok/policy.env"', f'POLICY = {self.policy!r}').replace('APPS_ROOT = "/srv/apps"', f'APPS_ROOT = {self.tmp.name!r}')
         with open(os.path.join(self.tmp.name, "strict.py"), "w", encoding="utf-8") as f:
             f.write(source)
+        copy_approvals(self.tmp.name)
         with open(os.path.join(RECIPES, "agent.sh"), encoding="utf-8") as f:
             agent = f.read()
         parse = re.search(r"^PARSE_PY='\n.*?\n'\n", agent, re.S | re.M).group(0)
@@ -1350,19 +1381,21 @@ class HandleTest(unittest.TestCase):
 
     def test_question_is_not_run(self):
         self.enable("owner/shop", profile="confirm")
-        cases = ({"kind": "update"}, self.deploy("attacker/repo"), self.deploy(domain="evil.example.ru"), {"kind": "remove", "remove": {"app": "shop"}},
+        cases = ({"kind": "update", "update": {"sha": "b" * 40}}, self.deploy("attacker/repo"), self.deploy(domain="evil.example.ru"), {"kind": "remove", "remove": {"app": "shop"}},
                  {"kind": "os_upgrade", "os_upgrade": {"action": "reboot"}}, {"kind": "ssh_password", "ssh_password": {"login": "closed"}},
                  {"kind": "ssh_keys_remove", "ssh_keys": {"user": "root", "keys": []}})
         for cmd in cases:
             out = self.handle(cmd)
             self.assertNotIn("RUN ", out, cmd)
             self.assertIn(f"result {CID} failed", out, cmd)
-            self.assertIn("без подтверждения человека", out, cmd)
+            self.assertRegex(out, r"согласие человека на самом сервере .*approve \d+\. Когда разрешите", cmd)
         with open(self.audit, encoding="utf-8") as f:
             self.assertEqual([line.split()[1] for line in f], ["needs_approval"] * len(cases))
-        out = self.handle({"kind": "db_query", "db_query": {"app": "shop", "statements": []}})
+        out = self.handle({"kind": "db_query", "db_query": {"app": "shop", "statements": [{"sql": "SELECT 1"}], "max_rows": 10, "max_cell": 10}})
         self.assertNotIn("RUN ", out)
-        self.assertIn("без подтверждения человека", json.loads(out.splitlines()[-1])["error"]["message"])
+        error = json.loads(out.splitlines()[-1])["error"]
+        self.assertIn("согласие человека", error["message"])
+        self.assertEqual((error["approval"], "code" in error), (len(cases) + 1, False), "код длиннее пяти знаков прежний дашборд не примет")
 
     def test_confirm_profile_runs_what_is_allowed(self):
         self.enable("owner/shop#main", profile="confirm")
@@ -1438,12 +1471,15 @@ class HandleTest(unittest.TestCase):
     def test_mode_enabled_while_the_command_waits(self):
         """Команду приняли в обычном режиме, а пока она ждала долгую, человек включил строгий."""
         ready = self.script
-        wait = f"(until grep -qs accepted {self.audit}; do sleep 0.05; done; mv {self.policy}.new {self.policy}) & LONG_PID=$! LONG_ID=long LONG_APP=other LONG_KIND=deploy\n"
+        waiting = os.path.join(self.tmp.name, "waiting")
+        wait = f"results_pending() {{ : >{waiting}; return 1; }}; (until [[ -e {waiting} ]]; do sleep 0.05; done; mv {self.policy}.new {self.policy}) & LONG_PID=$! LONG_ID=long LONG_APP=other LONG_KIND=deploy\n"
         env = [{"name": "DATABASE_URL", "value": "v1:QUJD"}]
         for cmd, runs in (({"kind": "update"}, None), (self.deploy("attacker/repo"), None), (self.deploy(env=env), r"RUN deploy .* 0\s*$")):
             strict.write_policy(strict.Policy(), self.policy)
             strict.write_policy(strict.Policy(True, ("owner/shop",)), self.policy + ".new")
             open(self.audit, "w").close()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(waiting)
             self.script = ready.replace('handle "$2"; wait_long', wait + 'handle "$2"; wait_long')
             out = self.handle(cmd)
             self.assertIn("ждёт конца команды long", out)

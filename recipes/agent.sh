@@ -542,6 +542,8 @@ if title:
 parts = copy_parts(extra_path)
 if parts:
     body["parts"] = parts
+if os.environ.get("APPROVAL"):
+    body.update(code="approval_required", approval=int(os.environ["APPROVAL"]))
 print(json.dumps(body, ensure_ascii=False))
 '
 
@@ -581,7 +583,7 @@ send_result() {
 result_file() {
 	local tmp=$RESULTS_DIR/.$1.tmp
 	install -d -m 700 "$RESULTS_DIR" && MASK_APP=${MASK_APP:-} RECIPES_DIR=${RECIPES_DIR:-} PANEL_ENV=${PANEL_ENV:-} \
-		python3 -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
+		APPROVAL=${APPROVAL:-} python3 -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
 	rm -f "$tmp"
 	return 1
 }
@@ -802,6 +804,7 @@ run_deploy() {
 	if ((rc == 0)); then
 		send_result "$id" success "$message" "$log" "$stages" "$subject"
 	else
+		strict_mode && AIRLOK_JOB_ID=$id python3 "$RECIPES_DIR/approvals.py" release
 		send_result "$id" failed "$message" "$log" "$stages" "$subject"
 	fi
 	# После итога: публикация могла упасть раньше, чем сохранила новые значения, а прятать в логе надо и их.
@@ -1202,13 +1205,15 @@ audit() {
 	printf '%s %s\n' "$(date -u +%FT%TZ)" "${line:0:1000}" >>"$AUDIT_LOG"
 }
 
-# refuse ID ВИД ПРИЧИНА — ответить дашборду, что команду сервер не выполнит. Запрос к базе ждёт
-# ответа на своей ручке: человек смотрит на открытую страницу.
+# refuse ID ВИД ПРИЧИНА [ЗАПРОС] — ответить дашборду, что команду сервер не выполнит; ЗАПРОС — номер запроса, на
+# который ответит человек. Запрос к базе ждёт ответа на своей ручке: человек смотрит на открытую страницу.
 refuse() {
-	local id=$1 kind=$2 why=$3 out=$RUN_DIR/dbquery.out
+	local id=$1 kind=$2 why=$3 APPROVAL=${4:-} out=$RUN_DIR/dbquery.out
 	echo "команда ${id} (${kind}) не выполнена: ${why}"
 	if [[ $kind == db_query ]]; then
-		python3 -c 'import json, sys; json.dump({"error": {"kind": "failed", "message": sys.argv[1]}}, sys.stdout)' "$why" >"$out"
+		# code у запросов к базе — код Postgres, длиннее пяти знаков дашборд не примет: здесь только номер.
+		python3 -c 'import json, sys; json.dump({"error": {"kind": "failed", "message": sys.argv[1], **({"approval": int(sys.argv[2])} if sys.argv[2] else {})}}, sys.stdout)' \
+			"$why" "$APPROVAL" >"$out"
 		dashboard_fetch POST "/agent/v1/db-queries/${id}/result" /dev/null "@${out}" >/dev/null
 		rm -f "$out"
 		return
@@ -1222,21 +1227,23 @@ refuse() {
 	send_result "$id" failed "$why"
 }
 
-# policy_allows ID ПОДРОБНОСТИ ВИД [ЗНАЧЕНИЕ]… — можно ли выполнить команду (strict.py); если нет, отвечает
-# дашборду сам. Сбой проверки — тоже отказ: лучше не выполнить команду, чем выполнить лишнюю. Код 10 — нужно
-# подтверждение человека; спросить его агент пока не умеет, поэтому команда не выполняется.
+# policy_allows check|take ID ПОДРОБНОСТИ ВИД [ЗНАЧЕНИЕ]… — можно ли выполнить команду (approvals.py); если нет, отвечает
+# дашборду сам. Сбой проверки — тоже отказ: лучше не выполнить команду, чем выполнить лишнюю. Код 10 — нужен ответ
+# человека на запрос, номер которого в первой строке. take — команда начнётся сейчас же: согласие на неё израсходовано.
 policy_allows() {
-	local id=$1 details=$2 why rc
-	shift 2
-	why=$(python3 "$RECIPES_DIR/strict.py" check "$@" 2>&1)
+	local step=$1 id=$2 details=$3 why rc number=""
+	shift 3
+	why=$(AIRLOK_JOB_ID=$id python3 "$RECIPES_DIR/approvals.py" "$step" "$@" 2>&1)
 	rc=$?
 	((rc == 0)) && return 0
 	if ((rc == 10)); then
-		audit needs_approval "$id" "$1" "$details"
+		number=${why%%$'\n'*}
+		why=${why#*$'\n'}
+		audit needs_approval "$id" "$1" "approval=${number} ${details}"
 	else
 		audit refused "$id" "$1" "$details"
 	fi
-	refuse "$id" "$1" "${why:-не удалось проверить настройки строгого режима}"
+	refuse "$id" "$1" "${why:-не удалось проверить настройки строгого режима}" "$number"
 	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
 	return 1
 }
@@ -1416,19 +1423,21 @@ handle() {
 	local policy=("${f[2]}" "${f[3]:-}" "${f[4]:-}")
 	case ${f[2]} in
 	ai_login) policy=(ai_login) ;;
-	deploy) policy=(deploy "${f[3]}" "${f[4]}" "${f[6]}" "${f[10]}") ;;
+	db_query) policy=(db_query "$DBQ_JSON") ;;
+	ssh_keys) policy=(ssh_keys "$KEYS_JSON") ;;
+	deploy) policy=(deploy "${f[3]}" "${f[4]}" "${f[6]}" "${f[10]}" "${f[5]}" "${f[7]}") ;;
 	esac
-	policy_allows "${f[1]}" "$details" "${policy[@]}" || return 0
-	audit accepted "${f[1]}" "${f[2]}" "$details"
 	case ${f[2]} in
 	data_move) app=${f[4]} ;;
 	deploy | restart | remove) app=${f[3]} ;;
 	esac
 	if must_wait_long "${f[2]}" "$app"; then
+		# Отказ не должен ждать чужую публикацию. Но решает проверка после ожидания: за это время режим могли сменить.
+		policy_allows check "${f[1]}" "$details" "${policy[@]}" || return 0
 		wait_long "${f[1]}"
-		# Ожидание бывает долгим: строгий режим могли включить уже после первой проверки.
-		policy_allows "${f[1]}" "$details" "${policy[@]}" || return 0
 	fi
+	policy_allows take "${f[1]}" "$details" "${policy[@]}" || return 0
+	audit accepted "${f[1]}" "${f[2]}" "$details"
 	# Переменные из дашборда могут увести данные приложения на чужой сервер, а ключ для них публичный:
 	# в строгом режиме значения задаются только на сервере, в shared/user.env.
 	if strict_mode; then

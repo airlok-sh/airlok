@@ -31,6 +31,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from approvals import logs_window  # noqa: E402
 from metrics import conf_value, load_json, save_json  # noqa: E402
 from secretmask import Mask  # noqa: E402
 
@@ -150,6 +151,15 @@ class Buffer:
     def __len__(self):
         with self.lock:
             return len(self.items)
+
+    def keep(self, apps):
+        """Человек закрыл логи: прочитанное, но не отправленное, тоже не уходит."""
+        with self.lock:
+            self.items = collections.deque(e for e in self.items if e["app"] in apps)
+            self.size = sum(self.weight(e) for e in self.items)
+            for counter in (self.skipped, self.lost):
+                for app in counter.keys() - apps:
+                    del counter[app]
 
     def take_batch(self):
         with self.lock:
@@ -285,9 +295,10 @@ def spool(app, entries, spool_dir=SPOOL_DIR):
         pass
 
 
-def drain_spool(apps, buf, spool_dir=SPOOL_DIR):
+def drain_spool(apps, buf, spool_dir=SPOOL_DIR, window=None):
     """Строки из очереди — в буфер, если у приложения включены логи; иначе выбрасываются, как
-    вывод контейнера за время выключенного сбора."""
+    вывод контейнера за время выключенного сбора. window — окна строгого режима: что записано до
+    открытия, туда не входит."""
     try:
         names = sorted(n for n in os.listdir(spool_dir) if n.endswith(".json"))
     except OSError:
@@ -298,7 +309,8 @@ def drain_spool(apps, buf, spool_dir=SPOOL_DIR):
         if isinstance(data, dict) and data.get("app") in apps and isinstance(data.get("entries"), list):
             for e in data["entries"]:
                 if (isinstance(e, dict) and e.get("stream") in STREAMS and isinstance(e.get("ts"), str)
-                        and parse_ts(e["ts"]) is not None and isinstance(e.get("line"), str)):
+                        and parse_ts(e["ts"]) is not None and isinstance(e.get("line"), str)
+                        and (window is None or parse_ts(e["ts"]) >= window[data["app"]] * 10**9)):
                     buf.add(data["app"], e["ts"], e["stream"], e["line"])
         try:
             os.remove(path)
@@ -332,6 +344,11 @@ def jittered(pause):
     """Пауза со случайной добавкой до половины: после перезапуска дашборда службы всех серверов
     не должны приходить в одни и те же секунды."""
     return pause + random.uniform(0, pause / 2)
+
+
+def allowed(apps, window):
+    """В строгом режиме — только приложения, чьи логи человек открыл на час."""
+    return apps if window is None else apps & window.keys()
 
 
 def send_every(apps, live):
@@ -398,7 +415,8 @@ def main():
     positions = load_json(STATE_FILE, {})
     buf = Buffer()
     followers = {}
-    apps, live = set(), set()
+    wanted, apps, live = set(), set(), set()
+    window = logs_window()
     # Дашборд ещё не ответил, какие приложения собирать: пустой apps значит «не знаем».
     apps_known = False
     dash = None
@@ -407,10 +425,17 @@ def main():
 
     def start(app, cid, service, after):
         buf.mask(app).add_container(cid, container_env(cid))
+        # Окно открывают посмотреть, что происходит: последние строки нужны, а вывод за всё закрытое время — нет.
+        if window is not None and after < window.get(app, 0) * 10**9:
+            after = 0
         return Follower(app, cid, service, after, buf)
 
     while not stop.is_set():
         now = time.monotonic()
+        window = logs_window()
+        if window is not None and apps - window.keys():
+            apps = allowed(wanted, window)
+            next_scan = 0.0
         if dash is None:
             url, token = conf_value(DASHBOARD_CONF, "AIRLOK_API_URL"), conf_value(DASHBOARD_CONF, "AIRLOK_AGENT_TOKEN")
             if not url or not token:
@@ -422,7 +447,7 @@ def main():
             if running is not None:
                 reconcile(apps, running, followers, positions, start, time.time_ns() if apps_known else None)
             if apps_known:
-                drain_spool(apps, buf)
+                drain_spool(apps, buf, window=window)
             next_scan = now + scan_every(apps, apps_known)
         if now >= next_save:
             for cid, f in followers.items():
@@ -431,19 +456,22 @@ def main():
             save_json(STATE_FILE, positions)
             next_save = now + SAVE_EVERY
         if now >= next_send:
+            if window is not None:
+                buf.keep(apps)
             batch = buf.take_batch()
             code, data = dash.post(batch)
             parsed = parse_response(data) if 200 <= code < 300 else None
             if parsed is not None:
-                if parsed[0] != apps:
+                wanted, live = parsed
+                if allowed(wanted, window) != apps:
                     next_scan = 0.0
-                apps, live = parsed
+                apps = allowed(wanted, window)
                 apps_known = True
                 backoff = 0.0
                 # Накопилось больше пачки — досылаем сразу, не ждём следующего тика.
                 next_send = now + (0 if len(buf) >= MAX_BATCH else send_every(apps, live))
             elif code == 404:
-                apps, live = set(), set()
+                wanted, apps, live = set(), set(), set()
                 apps_known = True
                 next_scan = 0.0
                 next_send = now + jittered(OLD_DASHBOARD_WAIT)
@@ -464,6 +492,7 @@ def main():
         positions[cid] = f.position() or positions.get(cid, 0)
     save_json(STATE_FILE, positions)
     # Перезапуск службы при обновлении не должен терять то, что уже прочитано.
+    buf.keep(allowed(wanted, logs_window()))
     if dash is not None and len(buf):
         dash.post(buf.take_batch())
 

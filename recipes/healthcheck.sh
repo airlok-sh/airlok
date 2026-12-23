@@ -253,6 +253,8 @@ heartbeat() {
 strict_logs_off() {
 	strict_mode || return 0
 	systemctl is-active --quiet airlok-logs.service || systemctl is-enabled --quiet airlok-logs.service 2>/dev/null || return 0
+	# Человек открыл логи на час: закроет их таймер, а здесь — запасной путь, если его остановили.
+	python3 "$RECIPES_DIR/approvals.py" logs-open && return 0
 	systemctl disable --now airlok-logs.service >/dev/null 2>&1
 }
 

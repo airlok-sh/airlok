@@ -1322,7 +1322,7 @@ class HandleLongTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.t = self.tmp.name
-        with open(os.path.join(self.t, "strict.py"), "w") as f:
+        with open(os.path.join(self.t, "approvals.py"), "w") as f:
             f.write("import sys\nsys.exit(0)\n")
 
     def script(self, body, stubs):

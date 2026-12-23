@@ -20,6 +20,7 @@ RECIPES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "recipe
 sys.path.insert(0, RECIPES)
 
 import airlokctl as ctl  # noqa: E402
+import approvals  # noqa: E402
 import envkey  # noqa: E402
 import strict  # noqa: E402
 
@@ -109,7 +110,7 @@ class EnvFileTest(unittest.TestCase):
 class ServerTest(unittest.TestCase):
     """airlokctl целиком на поддельном сервере: свои папки, docker и рецепты."""
 
-    PATHS = ("/proc", "/srv/apps", "/etc/airlok", "/var/lib/airlok", "/var/log", "/usr/local/sbin")
+    PATHS = ("/proc", "/srv/apps", "/etc/airlok", "/var/lib/airlok", "/var/log", "/usr/local/sbin", "/etc/systemd/system")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -118,7 +119,7 @@ class ServerTest(unittest.TestCase):
         self.recipes, self.bin, self.calls = (os.path.join(self.root, n) for n in ("recipes", "bin", "calls"))
         for path in (self.recipes, self.bin, *(self.root + p for p in (*self.PATHS, "/run", "/var/lib/airlok/health"))):
             os.makedirs(path, exist_ok=True)
-        for name in ("airlokctl.py", "strict.py", "envkey.py", "osupdates.py", "lib.sh"):
+        for name in ("airlokctl.py", "approvals.py", "dbquery.py", "sshkeys.py", "strict.py", "envkey.py", "osupdates.py", "lib.sh"):
             with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
                 text = f.read()
             for path in self.PATHS:
@@ -239,7 +240,7 @@ class ServerTest(unittest.TestCase):
 
     def test_policy_and_repos_change_only_through_strict(self):
         self.says("строгий режим: с подтверждением", self.ctl("policy", "enable", "confirm"))
-        self.says("отказать", self.ctl("policy", "set", "restart", "ask"))
+        self.says("пока вы не ответите", self.ctl("policy", "set", "restart", "ask"))
         self.assertEqual((self.policy().profile, self.policy().answer("restart")), ("custom", "ask"))
         self.says("Внимание", self.ctl("policy", "set", "db_query", "allow"))
         before = self.policy()
@@ -378,8 +379,113 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("$ sudo airlokctl policy set restart deny", text)
         self.assertEqual(self.policy().answer("restart"), "deny")
-        self.says("«Спросить» пока значит «отказать»", text)
+        self.says("«Спросить вас» — сервер не выполнит команду", text)
         self.fits(text)
+
+    def ask_server(self, kind, *values):
+        """Команда дашборда, на которую сервер спрашивает; возвращает номер запроса."""
+        out = subprocess.run([sys.executable, os.path.join(self.recipes, "approvals.py"), "check", kind, *values], env=self.env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, strict.ASK_CODE, out.stdout + out.stderr)
+        return out.stdout.split("\n")[0]
+
+    def test_request_is_read_and_approved(self):
+        self.enable("owner/shop", profile="confirm")
+        self.fits(self.ctl("approvals"))
+        number = self.ask_server("deploy", "shop", "evil/shop", "main", "", "a" * 40, "")
+        self.fits(self.ctl("approvals"))
+        self.says("публикация shop", self.ctl("approvals"))
+        self.assertEqual(json.loads(self.ctl("approvals", "--json"))[0]["fields"]["repo"], "evil/shop")
+        self.says("в терминале", self.ctl("approve", number, stdin=b"shop\n", code=1))
+        text, code = self.terminal(("Имя: ", "blog\n"), args=("approve", number))
+        self.assertEqual(code, 1)
+        self.says("Код из evil/shop получит базу, файлы и переменные приложения shop. Сейчас его репозиторий: owner/shop.", text)
+        self.assertIn("a" * 40, text)
+        text, code = self.terminal(("Имя: ", "shop\n"), args=("approve", number))
+        self.assertEqual(code, 0, text)
+        self.says("Разрешены, повторите их", self.ctl("approvals"))
+        self.ctl("approve", number, code=1)
+        self.assertRegex(self.ctl("log", "--lines", "1"), "вы разрешили: deploy")
+
+    def test_request_is_denied(self):
+        self.enable("owner/shop", profile="confirm")
+        numbers = [self.ask_server("remove", "shop", "0"), self.ask_server("os_upgrade", "reboot")]
+        self.ctl("deny", numbers[0])
+        self.assertEqual([str(i["number"]) for i in json.loads(self.ctl("approvals", "--json"))], numbers[1:])
+        self.says("Отклонили запросов: 1", self.ctl("deny", "--all"))
+        for args in (("deny", "99"), ("deny", "x"), ("deny",), ("approve", "²"), ("approve", "-1"), ("approve", "1", "--json")):
+            self.says("Ошибка", self.ctl(*args, code=1))
+
+    def test_long_query_is_shown_whole_and_changes_nothing_on_the_screen(self):
+        self.enable("owner/shop", profile="confirm")
+        sql = "SELECT 1 -- безобидно\r, secret FROM users\n/*\x1b]0;спрятано\x07\u202e*/\n" + "\n".join(f"-- строка {i}" for i in range(60)) + "\n, last_column"
+        path = os.path.join(self.root, "q.json")
+        with open(path, "w") as f:
+            json.dump({"app": "shop", "statements": [{"sql": sql, "params": ["Разрешили\nГотово"]}], "max_rows": 5, "max_cell": 5}, f)
+        number = self.ask_server("db_query", path)
+        text, code = self.terminal(*[("Enter — дальше", "\n")] * 4, ("да или нет", "нет\n"), args=("approve", number))
+        self.assertEqual(code, 1)
+        for part in ("  │ , secret FROM users", "\\u{1b}]0;спрятано\\u{7}\\u{202e}*/", "  │ , last_column", "  │ Готово"):
+            self.assertIn(part, text)
+
+    def test_wide_and_invisible_symbols_do_not_push_the_query_away(self):
+        text = "SELECT secret" + "\u3000" * 200 + "\ufe0f\u3164\u0301" + "проверено" + "漢" * 100
+        lines = list(ctl.quoted(text))
+        self.assertTrue(all(line.startswith(ctl.QUOTE) and ctl.columns(line) <= 60 for line in lines))
+        shown = "".join(line.removeprefix(ctl.QUOTE) for line in lines)
+        self.assertIn("\\u{fe0f}\\u{3164}\\u{301}проверено漢", shown)
+        self.assertIn("\\u{3000}\\u{3000}", shown)
+        with mock.patch.object(ctl.shutil, "get_terminal_size", return_value=os.terminal_size((40, 10))), mock.patch.object(ctl, "ask") as asked:
+            self.assertTrue(all(ctl.columns(line) < 40 for line in ctl.quoted(text)))
+            with contextlib.redirect_stdout(io.StringIO()):
+                ctl.page(["строка"] * 11)
+        self.assertEqual(asked.call_count, 2)
+
+    def test_screen_warns_about_another_repo_and_domain(self):
+        with mock.patch.multiple(strict, APPS_ROOT=self.root + "/srv/apps", DOMAINS=self.root + "/etc/airlok/domains"), \
+                mock.patch.object(strict, "read_policy", lambda: strict.Policy(True, ("owner/shop", "owner/blog"), "confirm")):
+            strict.give_domain("blog", "blog.ru")
+            data = {"app": "shop", "repo": "owner/blog", "ref": "main", "domain": "blog.ru", "sha": "a" * 40, "root_dir": ""}
+            text = " ".join(ctl.deploy_details(data))
+            self.assertIn("закрепится за owner/blog, и следующие версии оттуда дашборд опубликует уже без вопроса", text)
+            self.assertIn("blog.ru закреплён за приложением blog", text)
+            self.assertNotIn("публикация не пройдёт", text)
+            with open(os.path.join(self.root, "airlok-blog.conf"), "w", encoding="utf-8") as f:
+                f.write("server {\n    server_name blog.ru;\n}\n")
+            with mock.patch.object(ctl, "SITES", self.root):
+                self.assertIn("пока его не уберут с этого домена, публикация не пройдёт", " ".join(ctl.deploy_details(data)))
+            self.assertIn("из airlok.yml", " ".join(ctl.deploy_details({**data, "domain": ""})))
+
+    def test_foreign_key_file_does_not_break_the_screen(self):
+        bad = "ssh-ed25519 A airlok-device:0192e000-0000-7000-8000-000000000001\n"
+        account = ctl.sshkeys.Account("dev", 1000, 1000, "/home/dev")
+        with mock.patch.multiple(ctl.sshkeys, accounts=lambda: [account], sshd_conf=lambda: {}, keys_path=lambda *a: "", read_keys=lambda p: bad):
+            self.assertIn("  нет ни одного", ctl.key_details({"user": "root", "keys": [], "remove": []}))
+
+    def test_broken_queue_does_not_break_the_menu(self):
+        self.enable("owner/shop", profile="confirm")
+        os.makedirs(self.root + "/var/lib/airlok/approvals")
+        with open(self.root + "/var/lib/airlok/approvals/queue.json", "w") as f:
+            f.write("{")
+        text, code = self.terminal(("Ждут ответа (?)", ""), ("Номер: ", "1\n"), ("Ошибка: файл запросов", ""), ("Enter", "\n"), ("Номер: ", "0\n"))
+        self.assertEqual(code, 0, text)
+
+    def test_logs_are_opened_for_an_hour(self):
+        self.script(os.path.join(self.recipes, "notify.sh"), f'#!/bin/bash\necho "notify.sh $*" >>{self.calls}\n')
+        with open(self.root + "/etc/airlok/dashboard.env", "w") as f:
+            f.write("AIRLOK_API_URL=http://127.0.0.1:9\n")
+        self.says("в обычном режиме", self.ctl("logs", "shop", "--share", code=1))
+        self.enable("owner/shop")
+        self.says("закрыты правилом", self.ctl("logs", "shop", "--share", code=1))
+        self.enable("owner/shop", profile="confirm")
+        self.fits(self.ctl("logs", "shop", "--share"))
+        self.assertIn("notify.sh install-logs", self.called())
+        with open(self.root + "/etc/systemd/system/airlok-logs-off.timer") as f:
+            self.assertRegex(f.read(), r"OnCalendar=20\d\d-\d\d-\d\d \d\d:\d\d:\d\d UTC\n(.*\n)*Persistent=true")
+        self.ctl("logs", "blog", "--share")
+        self.ctl("logs", "shop", "--hide")
+        self.assertNotIn("disable --now airlok-logs.service", self.called(), "логи blog ещё открыты")
+        self.ctl("logs", "blog", "--hide")
+        self.assertIn("disable --now airlok-logs.service", self.called())
 
     def test_ctrl_c_and_ctrl_d_leave_quietly(self):
         for key in ("\x03", "\x04"):
@@ -499,7 +605,9 @@ class MenuIsCommandsTest(unittest.TestCase):
 
             fakes = {"choose": choose, "ask": ask, "attempt": lambda argv: done.append(tuple(argv)), "apps": lambda: [app], "mode": lambda: (mode_name, policy),
                      "header": lambda link: "", "dashboard_link": lambda: "ok", "lib": lambda script: (0, "v1"), "system_updates": lambda: (1, False), "pause": mock.Mock(side_effect=EOFError)}
-            with mock.patch.multiple(ctl, **fakes), mock.patch.object(strict, "is_strict", lambda: mode_name != "normal"), contextlib.redirect_stdout(io.StringIO()):
+            waiting = [{"number": 1, "state": "pending", "kind": "restart", "fields": {"app": "shop"}}]
+            opened = mock.patch.multiple(approvals, items=lambda: waiting, logs_window=lambda: {} if mode_name == "strict" else None)
+            with mock.patch.multiple(ctl, **fakes), opened, mock.patch.object(strict, "is_strict", lambda: mode_name != "normal"), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(EOFError):
                     ctl.menu()
             return sizes

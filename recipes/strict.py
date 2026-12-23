@@ -75,7 +75,7 @@ ACTIONS = {
     "restart": Action("перезапуск приложения", "allow", "allow"),
     "remove": Action("удаление приложения, данные остаются", "allow", "ask"),
     "remove_data": Action("удаление приложения вместе с данными", "deny", "deny", "ask"),
-    # Вывод приложений шлёт отдельная служба, команды для него нет: окно на час откроет подтверждение.
+    # Вывод приложений шлёт отдельная служба, согласие открывает её на час (approvals.py).
     "logs": Action("логи приложений", "deny", "ask", "ask"),
     "db_query": Action("запросы к базе", "deny", "ask"),
     "os_upgrade": Action("обновления системы", "deny", "allow"),
@@ -562,7 +562,9 @@ def requested(policy, kind, values):
         # Ветку называет дашборд, и верить ему нельзя: что коммит из неё, проверит github-deploy.sh.
         known = branches is not None and (not branches or not ref or ref in branches) and is_own_repo(first or "", second)
         found = ["deploy"] if known else ["deploy", "deploy_new"]
-        return found if domain is not None and domain == current_domain(first) else [*found, "domain"]
+        # Человек мог отдать домен другому приложению, а за прежним он ещё записан: вернуть его — тоже смена.
+        same = domain is not None and domain == current_domain(first) and read_domains().get(domain, first) == first
+        return found if same else [*found, "domain"]
     if kind == "remove":
         return ["remove", "remove_data"] if second == "1" else ["remove"]
     if kind == "os_upgrade":
@@ -610,8 +612,7 @@ def decide(policy, kind, *values):
         hint = ". ".join(f"{text[0].upper()}{text[1:]}" if i else text for i, text in enumerate(filter(None, found)))
     titles = "; ".join(ACTIONS[a].title for a in asked)
     if answer == "ask":
-        return answer, (f"строгий режим: без подтверждения человека сервер этого не делает ({titles}). Подтверждать запросы эта "
-                        f"версия агента ещё не умеет, поэтому команда не выполнена. {hint[0].upper()}{hint[1:]}")
+        return answer, f"строгий режим: сначала нужно согласие человека на самом сервере ({titles})"
     if "deploy_new" in asked:
         return answer, f"строгий режим: {hint}"
     if "remove_data" in asked:
@@ -684,12 +685,12 @@ def show(path=POLICY):
     print(f"Профиль: {PROFILES[policy.profile]}")
     repos = [r if "#" in r else f"{r} (любая ветка)" for r in policy.repos]
     print("Разрешённые репозитории: " + (", ".join(repos) or "нет"))
-    for answer, title in (("allow", "Можно дашборду"), ("ask", "Только с вашего подтверждения"), ("deny", "Нельзя дашборду")):
+    for answer, title in (("allow", "Можно дашборду"), ("ask", "Только с вашего согласия"), ("deny", "Нельзя дашборду")):
         found = [f"  {name:<19} {a.title}" for name, a in ACTIONS.items() if policy.answer(name) == answer]
         if found:
             print("\n".join([f"{title}:", *found]))
     if any(policy.answer(name) == "ask" for name in ACTIONS):
-        print("Подтверждать запросы эта версия агента ещё не умеет: пока такие команды сервер не выполняет")
+        print("Запросы, которые ждут вашего ответа: sudo airlokctl approvals")
     if all(policy.answer(name) == "deny" for name in ACTIONS):
         print("Сейчас дашборду закрыто всё. Выбрать профиль: sudo /opt/airlok/recipes/strict.py enable --profile closed или confirm")
     print("Журнал всех команд дашборда: /var/log/airlok-commands.log")
@@ -714,6 +715,11 @@ def enable(args, path=POLICY):
         print(note)
 
 
+def forget_answers():
+    import approvals  # здесь, а не наверху: approvals.py сам строится на этом файле
+    approvals.forget()
+
+
 def turn_on(profile=None, rules=(), path=POLICY):
     """Включает строгий режим и возвращает, что ещё сказать человеку."""
     def change(policy):
@@ -724,6 +730,7 @@ def turn_on(profile=None, rules=(), path=POLICY):
         return policy._replace(profile=profile, actions={}) if profile else policy
 
     update_policy(change, path, repair=True)
+    forget_answers()
     windows = close_dashboard_windows()
     # Логи приложений бывают с секретами, а опись ключей дашборду больше незачем.
     service("disable", "--now", "airlok-logs.service")
@@ -735,6 +742,7 @@ def turn_on(profile=None, rules=(), path=POLICY):
 
 def turn_off(path=POLICY):
     update_policy(lambda policy: policy._replace(strict=False), path, repair=True)
+    forget_answers()
     if os.path.exists("/etc/systemd/system/airlok-logs.service"):
         service("enable", "--now", "airlok-logs.service")
     service("start", "--no-block", "airlok-healthcheck.service")
@@ -748,6 +756,7 @@ def set_action(name, answer, path=POLICY):
         return policy._replace(profile="custom", actions={**{a: policy.answer(a) for a in ACTIONS}, name: answer})
 
     update_policy(change, path)
+    forget_answers()
     if answer == "allow" and ACTIONS[name].confirm != "allow":
         return f"Внимание: если Airlok взломают, это сделают без вашего ведома: {ACTIONS[name].title}"
     return ""

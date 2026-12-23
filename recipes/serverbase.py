@@ -12,6 +12,8 @@
       читает ли nginx сейчас все эти файлы
   serverbase.py nginx-includes ФАЙЛ…
       прочёл бы nginx хоть один из файлов, появись он: по include уровня http в чужих файлах
+  serverbase.py nginx-domain ДОМЕН ФАЙЛ…
+      напечатать файлы, сайты которых отвечают по домену на порту 80 или 443
   serverbase.py nginx-uploads
       дописать запрет ссылок на чужие файлы в /uploads/ сайтов, опубликованных раньше
   serverbase.py uploads-group КАТАЛОГ ГРУППА
@@ -125,6 +127,40 @@ def takes_file(words, path):
 def nginx_reads(dump, paths):
     read = {os.path.realpath(path) for path, _ in dump_files(dump)}
     return all(os.path.realpath(path) in read for path in paths)
+
+
+def web_port(address):
+    """Отвечает ли listen на 80 или 443. Без порта это 80, порты бывают и диапазоном."""
+    if address.startswith("unix:"):
+        return False
+    m = re.search(r"(?:^|:)(\d+)(?:-(\d+))?$", address)
+    first, last = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (80, 80)
+    return first <= 80 <= last or first <= 443 <= last
+
+
+def serves_domain(text, domain):
+    """Есть ли в файле сайт с точно таким именем на 80 или 443. Маски и регулярные выражения не мешают: точное имя
+    для nginx главнее."""
+    servers = []
+    for words, blocks, opens in nginx_directives(text):
+        if opens:
+            if words == ["server"]:
+                servers.append({"listen": [], "server_name": []})
+        elif blocks[-1:] == ["server"] and servers and words[0] in servers[-1]:
+            values = [unquote(w) for w in words[1:]]
+            servers[-1][words[0]] += values[:1] if words[0] == "listen" else values
+    names = {domain.lower(), "." + domain.lower()}
+    return any(names & {n.lower() for n in s["server_name"]} and any(map(web_port, s["listen"] or ["80"])) for s in servers)
+
+
+def domain_files(domain, paths):
+    found = []
+    for path in paths:
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                if serves_domain(f.read(), domain):
+                    found.append(path)
+    return found
 
 
 def added_keys(before, after):
@@ -323,6 +359,9 @@ def main(argv):
     has.add_argument("directive")
     for name in ("nginx-reads", "nginx-includes"):
         sub.add_parser(name).add_argument("files", nargs="+")
+    domain = sub.add_parser("nginx-domain")
+    domain.add_argument("domain")
+    domain.add_argument("files", nargs="+")
     sub.add_parser("nginx-uploads")
     group = sub.add_parser("uploads-group")
     group.add_argument("path")
@@ -337,6 +376,9 @@ def main(argv):
     if args.cmd == "nginx-includes":
         includes = [words for words in http_directives(sys.stdin.read()) if words[0] == "include"]
         return 0 if any(takes_file(words, path) for words in includes for path in args.files) else EXIT_UNCHANGED
+    if args.cmd == "nginx-domain":
+        print("\n".join(domain_files(args.domain, args.files)))
+        return 0
     if args.cmd == "nginx-uploads":
         return nginx_uploads()
     if args.cmd == "uploads-group":

@@ -1430,20 +1430,23 @@ issue_certificate() {
 # Два сайта с одним server_name nginx принимает лишь с предупреждением и отдаёт домен первому
 # по алфавиту: выкатка прошла бы успешно, а по адресу открывалось бы другое приложение.
 ensure_domain_free() {
-	local own=/etc/nginx/sites-enabled/airlok-${APP_NAME}.conf conf owner files=(/etc/nginx/sites-enabled/*)
-	# У nginx с nginx.org сайты человека лежат в conf.d. Уже опубликованному сайту они не мешали, его не останавливаем.
-	[[ -e $own ]] || files+=(/etc/nginx/conf.d/*.conf)
-	for conf in "${files[@]}"; do
-		[[ -f $conf && $conf != "$own" ]] || continue
-		awk -v d="$APP_DOMAIN" '$1 == "server_name" {
-			for (i = 2; i <= NF; i++) { n = tolower($i); sub(/;$/, "", n); if (n == d) found = 1 }
-		} END { exit !found }' "$conf" || continue
+	local own=/etc/nginx/sites-enabled/airlok-${APP_NAME}.conf taken conf owner
+	# Сайты человека бывают и в conf.d: у nginx с nginx.org они лежат там.
+	taken=$(python3 "$RECIPES_DIR/serverbase.py" nginx-domain "$APP_DOMAIN" "$own" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf) ||
+		die "не удалось проверить, свободен ли домен ${APP_DOMAIN}: причина выше"
+	while read -r conf; do
+		[[ -n $conf && $conf != "$own" ]] || continue
+		# Сайт уже опубликован на этом домене: новую версию из-за соседа не задерживаем.
+		if [[ $taken == "$own"$'\n'* ]]; then
+			note "внимание: домен ${APP_DOMAIN} указан и в сайте nginx ${conf}. Если по адресу открывается он, а не приложение, отключите его или смените домен приложения"
+			continue
+		fi
 		owner=$(basename "$conf" .conf)
 		if [[ $owner == airlok-* ]]; then
 			die "домен ${APP_DOMAIN} уже занят приложением ${owner#airlok-} на этом сервере. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите сайт старого приложения: rm /etc/nginx/sites-enabled/${owner}.conf && systemctl reload nginx"
 		fi
 		die "домен ${APP_DOMAIN} уже обслуживает сайт nginx ${conf}. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите этот сайт"
-	done
+	done <<<"$taken"
 }
 
 # Проект compose, который человек поднял сам под тем же именем: compose пересоздал бы его службы db

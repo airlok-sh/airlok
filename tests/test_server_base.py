@@ -1057,27 +1057,62 @@ class DomainFreeTest(unittest.TestCase):
         for folder in ("sites-enabled", "conf.d"):
             os.mkdir(os.path.join(self.etc, folder))
 
-    def put(self, name, domain):
-        with open(os.path.join(self.etc, name), "w") as f:
-            f.write("server {\n    server_name %s;\n}\n" % domain)
+    def put(self, name, text):
+        with open(os.path.join(self.etc, name), "w", newline="") as f:
+            f.write(text)
 
-    def taken(self):
+    def check(self):
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             text = func("ensure_domain_free", src=f.read()).replace("/etc/nginx", self.etc)
-        out = subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; APP_NAME=shop APP_DOMAIN=shop.example.ru; ensure_domain_free', "bash", LIB, text], capture_output=True, text=True)
+        return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; APP_NAME=shop APP_DOMAIN=shop.example.ru; ensure_domain_free', "bash", LIB, text],
+                              capture_output=True, text=True)
+
+    def taken(self):
+        out = self.check()
         self.assertEqual(out.returncode != 0, "домен shop.example.ru уже" in out.stderr, out.stderr)
+        self.assertNotIn("внимание", out.stdout)
         return out.returncode != 0
 
-    def test_other_sites(self):
+    def test_domain_of_another_site(self):
         self.assertFalse(self.taken())
-        self.put("sites-enabled/my", "www.my.example.ru Shop.example.ru")
-        self.assertTrue(self.taken())
+        for text, want in (
+            ("server {\n    server_name www.my.example.ru Shop.example.ru;\n}\n", True),
+            ("server { listen 80; server_name shop.example.ru; }", True),
+            ("server {\n    server_name my.example.ru\n        shop.example.ru;\n}\n", True),
+            ("server {\r\n    listen 443 ssl;\r\n    server_name shop.example.ru;\r\n}\r\n", True),
+            ("server { server_name .shop.example.ru; }", True),
+            ("server { server_name 'shop.example.ru'; }", True),
+            ("server { listen [::]:80; location / { return 200; } server_name shop.example.ru; }", True),
+            ("server { listen 203.0.113.5; server_name shop.example.ru; }", True),
+            ("server { listen 8081; listen 443 ssl; server_name shop.example.ru; }", True),
+            ("server {\n    listen 8081;\n    server_name shop.example.ru;\n}\n", False),
+            ("server { listen 203.0.113.5:8080; listen [::]:8080; listen unix:/run/my.sock; server_name shop.example.ru; }", False),
+            ("server { listen 8081; server_name shop.example.ru; }\nserver { listen 80; server_name my.example.ru; }", False),
+            ("server {\n    server_name my.example.ru; # раньше shop.example.ru\n}\n", False),
+            ("server {\n    # server_name shop.example.ru;\n    server_name my.example.ru;\n}\n", False),
+            ("server { server_name .example.ru *.example.ru ~^shop; }", False),
+            ("upstream shop { server shop.example.ru; }", False),
+        ):
+            for name in ("sites-enabled/my", "conf.d/my.conf"):
+                with self.subTest(name=name, text=text):
+                    self.put(name, text)
+                    self.assertEqual(self.taken(), want)
+                    os.unlink(os.path.join(self.etc, name))
 
-    def test_site_in_conf_d(self):
-        self.put("conf.d/my.conf", "shop.example.ru")
-        self.assertTrue(self.taken(), "nginx с nginx.org: сайты человека лежат здесь")
-        self.put("sites-enabled/airlok-shop.conf", "shop.example.ru")
-        self.assertFalse(self.taken(), "сайт уже опубликован: выкатку не останавливаем")
+    def test_domain_changed_after_publication(self):
+        self.put("conf.d/my.conf", "server { server_name shop.example.ru; }")
+        self.put("sites-enabled/airlok-shop.conf", "server {\n    server_name old.example.ru;\n}\n")
+        self.assertTrue(self.taken(), "на новом домене ответил бы сайт человека")
+
+    def test_published_site_is_not_stopped(self):
+        self.put("sites-enabled/airlok-shop.conf", "server {\n    server_name shop.example.ru;\n}\n")
+        self.assertFalse(self.taken())
+        for name in ("sites-enabled/my", "conf.d/my.conf"):
+            with self.subTest(name=name):
+                self.put(name, "server { server_name shop.example.ru; }")
+                out = self.check()
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("указан и в сайте nginx %s" % os.path.join(self.etc, name), out.stdout)
 
 
 def site_with_uploads(app_dir):

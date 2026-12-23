@@ -60,6 +60,17 @@ check_firewall() {
 	die "ваши правила файрвола хранит ${kept}, а Airlok ставит ufw: вместе они не работают, и после перезагрузки ваши правила пропали бы. Оставить свои правила: выполните sudo mkdir -p /etc/airlok && echo FIREWALL=off | sudo tee -a /etc/airlok/server.env, проверьте, что порты 80 и 443 открыты, и запустите команду ещё раз. Перейти на ufw: сохраните копию /etc/iptables, выполните sudo apt-get remove iptables-persistent netfilter-persistent, перезагрузите сервер и запустите команду ещё раз"
 }
 
+# port_busy СТРОКИ_SS — чем занят порт. Контейнер с автозапуском Docker поднял бы снова, поэтому одного docker stop мало.
+port_busy() {
+	local port
+	port=$(awk '/"docker-proxy"/{n=split($4, a, ":"); print a[n]; exit}' <<<"$1")
+	if [[ -z $port ]]; then
+		echo "порты 80/443 заняты не nginx: $1"
+		return
+	fi
+	echo "порт ${port} нужен сайтам Airlok, но его занимает контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, выключите, чтобы сам не поднялся: sudo docker update --restart no ИМЯ, затем sudo docker stop ИМЯ. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+}
+
 preflight() {
 	step "Предварительная проверка"
 	local os mem disk
@@ -79,7 +90,7 @@ preflight() {
 	((disk >= 5000)) || die "нужно хотя бы 5 ГБ свободного места, здесь ${disk} МБ"
 	local busy
 	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' | grep -v nginx || true)
-	[[ -z $busy ]] || die "порты 80/443 заняты не nginx: ${busy}"
+	[[ -z $busy ]] || die "$(port_busy "$busy")"
 	check_firewall
 	ok "Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
 }

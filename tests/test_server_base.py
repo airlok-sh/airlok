@@ -218,12 +218,25 @@ class PreflightTest(AptCase):
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
 
     def preflight(self, first_run="yes", **env):
-        return self.run_funcs(("iptables_package", "check_firewall", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
+        return self.run_funcs(("iptables_package", "check_firewall", "port_busy", "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
 
     def test_good_server(self):
         out = self.preflight()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("Ubuntu 24.04, 2000 МБ памяти, 20000 МБ на диске", out.stdout)
+
+    def test_busy_port(self):
+        line = 'LISTEN 0 4096 0.0.0.0:%d 0.0.0.0:* users:(("%s",pid=812,fd=4))'
+        self.fake("ss", "echo '%s'; echo '%s'" % (line % (80, "nginx"), line % (443, "docker-proxy")))
+        out = self.preflight()
+        self.assertEqual(out.returncode, 1)
+        for part in ("порт 443 ", "publish=443", "docker update --restart no ИМЯ, затем sudo docker stop ИМЯ"):
+            self.assertIn(part, out.stderr)
+        self.assertEqual(self.preflight("no").returncode, 0, "обновлению занятый порт не мешает")
+        self.fake("ss", "echo '%s'" % (line % (80, "caddy")))
+        self.assertIn("заняты не nginx", self.preflight().stderr)
+        self.fake("ss", "echo '%s'" % (line % (80, "nginx")))
+        self.assertEqual(self.preflight().returncode, 0)
 
     def test_rules_of_the_person_are_not_lost(self):
         for package in ("iptables-persistent", "netfilter-persistent"):

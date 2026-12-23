@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -361,6 +362,165 @@ class FirewallTest(AptCase):
     def test_active_ufw_keeps_recorded_state(self):
         self.run_firewall(first_run=False, active=True, state="off")
         self.assertIn("FIREWALL=off\n", self.state())
+
+
+class NginxTest(AptCase):
+    """web с подставным nginx: он, как настоящий, не принимает вторую server_tokens на уровне http и печатает настройки по -T."""
+    NGINX = """refuse() { echo "nginx: [emerg] 51#51: $1" >&2; echo 'nginx: configuration file test failed' >&2; exit 1; }
+files() { echo "$ETC/nginx.conf"; ! grep -q 'conf.d/' "$ETC/nginx.conf" || ls "$ETC"/conf.d/*.conf 2>/dev/null; }
+[ ! -e "$ETC/broken" ] || refuse "$(cat "$ETC/broken")"
+[ "$(files | xargs grep -h '^ *server_tokens' | wc -l)" -lt 2 ] || refuse '"server_tokens" directive is duplicate in '"$ETC/conf.d/hard.conf:1"
+[ "$1" != -T ] || for f in $(files); do echo "# configuration file $f:"; cat "$f"; echo; done"""
+    CONF = "user %s;\nhttp {\n    include %s/conf.d/*.conf;\n%s}\n"
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.dirname(self.bin)
+        self.etc = os.path.join(self.root, "nginx")
+        for d in ("conf.d", "snippets", "sites-enabled"):
+            os.makedirs(os.path.join(self.etc, d))
+        self.ubuntu()
+        self.fake("nginx", "ETC=%s\n%s" % (self.etc, self.NGINX))
+        self.fake("systemctl", "exit 0")
+        self.fake("python3", '[[ $2 != nginx-uploads ]] || exit 10; exec %s "$@"' % sys.executable)
+
+    def ubuntu(self, extra=""):
+        self.put("nginx.conf", self.CONF % ("www-data", self.etc, "    include %s/sites-enabled/*;\n%s" % (self.etc, extra)))
+
+    def put(self, name, text):
+        with open(os.path.join(self.etc, name), "w") as f:
+            f.write(text)
+
+    def files(self):
+        found = {}
+        for folder, _, names in os.walk(self.etc):
+            for name in names:
+                with open(os.path.join(folder, name)) as f:
+                    found[os.path.relpath(os.path.join(folder, name), self.etc)] = f.read()
+        return found
+
+    def web(self, log_format='write_if_changed /etc/nginx/conf.d/airlok-log.conf 0644 <<<"log_format airlok x;"'):
+        script = ('source "$1"; %s; nginx_lock() { :; }; nginx_unlock() { :; }; default_site_pristine() { :; }; '
+                  'eval "$2"; NGINX_DOWN="nginx не запускается"; web' % PORTABLE_WRITE)
+        funcs = "ensure_log_format() { %s; }\n" % log_format + func("nginx_files", "nginx_save", "nginx_restore", "nginx_heal", "web", "nginx_test")
+        funcs = funcs.replace("/etc/nginx", self.etc)
+        open(self.calls, "w").close()
+        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "TMPDIR": self.root})
+
+    def works(self, **kwargs):
+        out = self.web(**kwargs)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([name for name in os.listdir(self.root) if name.startswith("tmp")], [], "копии настроек убраны")
+        return out
+
+    def refused(self, *parts, **kwargs):
+        before = self.files()
+        out = self.web(**kwargs)
+        self.assertEqual(out.returncode, 1, out.stdout)
+        for part in parts:
+            self.assertIn(part, out.stderr)
+        self.assertEqual(self.files(), before, "остановились — вернули как было")
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called())
+
+    def test_clean_server(self):
+        self.works()
+        self.assertEqual(sorted(self.files()), ["conf.d/00-airlok.conf", "conf.d/airlok-log.conf", "nginx.conf", "snippets/airlok-security-headers.conf"])
+        self.assertIn("systemctl reload-or-restart nginx", self.called())
+        before = self.files()
+        self.works()
+        self.assertEqual(self.files(), before)
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called(), "ничего не изменилось — nginx не трогаем")
+
+    def test_rejected_config_is_explained_and_checked_again(self):
+        self.put("broken", 'unknown directive "foo" in /etc/nginx/sites-enabled/my:3')
+        for _ in range(2):
+            self.refused('не принимает настройки (unknown directive "foo" in /etc/nginx/sites-enabled/my:3)')
+        os.unlink(os.path.join(self.etc, "broken"))
+        self.works()
+
+    def test_someone_elses_server_tokens(self):
+        for where in ("conf.d/hard.conf", "nginx.conf"):
+            with self.subTest(where=where):
+                self.setUp()
+                if where == "nginx.conf":
+                    self.ubuntu("server_tokens build;\n")
+                else:
+                    self.put(where, "server_tokens off;\n")
+                theirs = self.files()[where]
+                self.works()
+                self.assertNotIn("conf.d/00-airlok.conf", self.files())
+                self.assertEqual(self.files()[where], theirs)
+
+    def test_previous_version_left_nginx_broken(self):
+        self.put("conf.d/hard.conf", "server_tokens off;\n")
+        self.put("conf.d/00-airlok.conf", "server_tokens off;\n")
+        self.works()
+        self.assertNotIn("conf.d/00-airlok.conf", self.files())
+        self.assertIn("conf.d/hard.conf", self.files())
+        self.assertIn("systemctl reload-or-restart nginx", self.called())
+
+    def test_our_files_are_not_to_blame(self):
+        self.put("conf.d/hard.conf", "server_tokens off;\nserver_tokens off;\n")
+        self.put("conf.d/00-airlok.conf", "server_tokens off;\n")
+        self.refused("server_tokens")
+
+    def test_line_nginx_does_not_want(self):
+        """Разбор настроек мог ошибиться: из-за одной строки не останавливаемся."""
+        self.fake("python3", "exit 10")
+        self.put("conf.d/hard.conf", "server_tokens off;\n")
+        self.works()
+        self.assertNotIn("conf.d/00-airlok.conf", self.files())
+
+    def test_line_that_works_stays(self):
+        self.put("conf.d/00-airlok.conf", "server_tokens off;\n")
+        self.put("conf.d/hard.conf", "server { include %s/snippets/mine.conf; }\n" % self.etc)
+        self.put("snippets/mine.conf", "server_tokens off;\n")
+        self.works()
+        self.assertIn("conf.d/00-airlok.conf", self.files())
+
+    def test_update_survives_broken_settings(self):
+        self.works()
+        self.put("broken", "мешает my")
+        before = self.files()
+        out = self.works()
+        self.assertIn("в настройках nginx ошибка", out.stdout)
+        self.assertEqual(self.files(), before)
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called())
+
+    def test_our_edits_are_taken_back(self):
+        self.put("snippets/airlok-security-headers.conf", "# прежний\n")
+        os.symlink("../sites-available/default", os.path.join(self.etc, "sites-enabled", "default"))
+        os.makedirs(os.path.join(self.etc, "sites-available"))
+        self.put("sites-available/default", "server {}\n")
+        self.refused("не сочетаются с вашими настройками nginx (мешает log_format)", "вернули всё как было",
+                     log_format='echo "мешает log_format" >/etc/nginx/broken; trap "rm -f /etc/nginx/broken" EXIT')
+        self.assertEqual(os.readlink(os.path.join(self.etc, "sites-enabled", "default")), "../sites-available/default")
+
+    def test_dead_nginx_is_explained(self):
+        self.fake("systemctl", "exit 1")
+        out = self.web()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("nginx не запускается", out.stderr)
+
+
+class HttpDirectivesTest(unittest.TestCase):
+    def has(self, text, directive, path="/etc/nginx/conf.d/my.conf"):
+        out = subprocess.run([sys.executable, os.path.join(RECIPES, "serverbase.py"), "nginx-has", directive], capture_output=True, text=True,
+                             input="# configuration file %s:\n%s\n" % (path, text))
+        self.assertIn(out.returncode, (0, 10), out.stderr)
+        return out.returncode == 0
+
+    def test_only_http_level_counts(self):
+        for text, want in (
+            ("server_tokens off;", True), ("http { gzip on; server_tokens build; }", True), ("  server_tokens\n off ;", True),
+            ("map $a ${b} { default 1; } server_tokens off;", True), ('log_format x \'{"a": "$b"}\' "}"; server_tokens off;', True),
+            ("server { location ~ ^/a\\{ { return 200; } }\nserver_tokens off;", True),
+            ("# server_tokens off;", False), ("http { server { server_tokens off; } }", False), ("server { location / { } server_tokens off; }", False),
+            ("add_header X server_tokens; more on;", False), ("", False),
+        ):
+            self.assertEqual(self.has(text, "server_tokens"), want, text)
+        self.assertFalse(self.has("server_tokens off;", "server_tokens", path="/etc/nginx/conf.d/00-airlok.conf"), "своя строка")
 
 
 class BruteforceTest(AptCase):

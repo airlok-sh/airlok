@@ -5,6 +5,8 @@
       дописать в настройки Docker ротацию логов и live-restore, не трогая заданное человеком
   serverbase.py firewall-ports [--listening]
       порты SSH, 80 и 443, а с --listening ещё все, что слушают не только на localhost
+  serverbase.py nginx-has ДИРЕКТИВА
+      есть ли директива на уровне http в чужих файлах: вывод nginx -T — в stdin, код 0 — есть, 10 — нет
   serverbase.py nginx-uploads
       дописать запрет ссылок на чужие файлы в /uploads/ сайтов, опубликованных раньше
   serverbase.py uploads-group КАТАЛОГ ГРУППА
@@ -54,6 +56,33 @@ def merge_daemon(conf, flags="", swarm=False, no_new_privileges=False):
     if no_new_privileges and free("no-new-privileges", "--no-new-privileges"):
         out["no-new-privileges"] = True
     return out
+
+
+# Комментарий, строка в кавычках, знак или слово: в слове бывает ${переменная}.
+NGINX_TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|(?:\$\{[^}\n]*\}|\\.|[^\s{};\\])+""", re.S)
+
+
+def http_directives(dump):
+    """Директивы уровня http из вывода nginx -T, кроме файлов Airlok. Подключённый файл начинается с того уровня,
+    на котором его подключили, а nginx -T его не называет: сниппеты для server тоже считаем уровнем http."""
+    parts = re.split(r"^# configuration file (.*):\n", dump, flags=re.M)
+    for path, text in zip(parts[1::2], parts[2::2]):
+        if re.match(r"(00-)?airlok", os.path.basename(path)):
+            continue
+        blocks, words = [], []
+        for token in NGINX_TOKEN.findall(text):
+            if token[0] == "#":
+                continue
+            if token not in "{};":
+                words.append(token)
+                continue
+            if token == "{":
+                blocks.append(words[0] if words else "")
+            elif token == ";" and words and blocks in ([], ["http"]):
+                yield words
+            elif token == "}":
+                del blocks[-1:]
+            words = []
 
 
 def added_keys(before, after):
@@ -248,6 +277,8 @@ def main(argv):
     daemon.add_argument("--no-new-privileges", action="store_true")
     fw = sub.add_parser("firewall-ports")
     fw.add_argument("--listening", action="store_true")
+    has = sub.add_parser("nginx-has")
+    has.add_argument("directive")
     sub.add_parser("nginx-uploads")
     group = sub.add_parser("uploads-group")
     group.add_argument("path")
@@ -255,6 +286,9 @@ def main(argv):
     args = parser.parse_args(argv[1:])
     if args.cmd == "daemon-json":
         return daemon_json(args.path, args.dockerd_flags, args.swarm, args.no_new_privileges)
+    if args.cmd == "nginx-has":
+        found = (words for words in http_directives(sys.stdin.read()) if words[0] == args.directive)
+        return 0 if any(found) else EXIT_UNCHANGED
     if args.cmd == "nginx-uploads":
         return nginx_uploads()
     if args.cmd == "uploads-group":

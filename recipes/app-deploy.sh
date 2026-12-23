@@ -1370,12 +1370,12 @@ ${uploads_block}
     }
 }
 EOF
-	# Файл мог остаться от публикации, которая не дошла до ссылки: без неё nginx сайт не читает. А если ссылки нет и домен
-	# ведёт сайт человека, он наш отключил сам.
+	# Файл мог остаться от публикации, которая не дошла до ссылки: тогда nginx сайт ни разу не читал, и журнала нет. А если
+	# журнал есть, сайт отключил человек, и без новых настроек обратно его не подключаем, как и на домен его сайта.
 	SITE_OFF=no
 	if [[ ! -e $enabled && -n ${DOMAIN_HELD:-} ]]; then
 		SITE_OFF=yes
-	elif [[ $changed == yes || ! -e $enabled ]]; then
+	elif [[ $changed == yes || (! -e $enabled && ! -e /var/log/nginx/airlok-${APP_NAME}.access.log) ]]; then
 		mkdir -p "${enabled%/*}"
 		ln -sfn "$site" "$enabled"
 		if ! nginx -t -q; then
@@ -1399,6 +1399,11 @@ EOF
 	fi
 	local dump
 	if dump=$(nginx -T 2>/dev/null) && ! python3 "$RECIPES_DIR/serverbase.py" nginx-reads "$site" <<<"$dump"; then
+		SITE_OFF=yes
+		if [[ ! -e $enabled ]]; then
+			note "сайт приложения отключён: ссылки ${enabled} нет. Включить: sudo ln -s ${site} ${enabled} && sudo systemctl reload nginx"
+			return
+		fi
 		note "nginx не читает сайты Airlok, поэтому https://${APP_DOMAIN} не откроется. Обновите агента: sudo ${RECIPES_DIR}/update.sh — он подключит сайты или скажет, что мешает"
 		return
 	fi
@@ -1423,7 +1428,7 @@ le_hint() {
 # с самоподписанным сертификатом, а следующая выкатка попробует снова.
 issue_certificate() {
 	le_enabled || return 0
-	# Проверка домена пришла бы на сайт человека.
+	# Проверка домена пришла бы не на наш сайт.
 	[[ $SITE_OFF == no ]] || return 0
 	[[ -s /etc/letsencrypt/live/${APP_DOMAIN}/fullchain.pem ]] && return 0
 	step "Let's Encrypt"

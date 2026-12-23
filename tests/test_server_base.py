@@ -1289,6 +1289,7 @@ class SiteTest(AptCase):
         self.fake("nginx", '[[ $1 != -t ]] || exit %d\n[[ $1 != -T ]] || echo "# configuration file %s:"' % (not accepts, self.link if reads else "/etc/nginx/nginx.conf"))
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             text = re.search(r"^nginx_site\(\) \{\n.*?^EOF\n.*?^\}\n", f.read(), re.M | re.S).group(0).replace("/etc/", self.etc + "/")
+        text = text.replace("/var/log/nginx", self.etc)
         open(self.calls, "w").close()
         setup = ("DOMAIN_HELD='%s'; stage() { :; };" % held +
                  "  chmod() { :; }; le_enabled() { return 1; }; ensure_log_format() { return 1; }; UPLOADS_ENABLED=0 UPLOADS_PUBLIC=0 "
@@ -1306,6 +1307,16 @@ class SiteTest(AptCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(os.readlink(self.link), self.site, "файл сайта остался от публикации, которая не дошла до ссылки")
         self.assertIn("systemctl reload nginx", self.called())
+
+    def test_site_turned_off_by_the_person(self):
+        self.publish()
+        os.unlink(self.link)
+        open(os.path.join(self.etc, "airlok-shop.access.log"), "w").close()
+        out = self.publish(reads=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(os.path.lexists(self.link), "nginx этот сайт уже отдавал — значит, его отключили")
+        self.assertIn("сайт приложения отключён: ссылки %s нет" % self.link, out.stdout)
+        self.assertNotIn("✓ https://", out.stdout)
 
     def test_site_the_person_serves_himself(self):
         self.publish()

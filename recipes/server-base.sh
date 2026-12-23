@@ -527,12 +527,13 @@ EOF
 		if nginx -t -q 2>/dev/null; then changed=yes; else rm -f "$tokens"; fi
 	fi
 	# Сайты, опубликованные раньше, получают запрет ссылок в загрузках без новой публикации.
-	local sites="" rc=0
-	sites=$(python3 "$RECIPES_DIR/serverbase.py" nginx-uploads) || rc=$?
+	# Вывод — в файл: команды внутри $(…) bash при сигнале не ждёт, и она правила бы сайты уже после возврата файлов.
+	local rc=0
+	python3 "$RECIPES_DIR/serverbase.py" nginx-uploads >"$NGINX_SAVED/uploads" || rc=$?
 	case $rc in
 	0)
 		changed=yes
-		ok "загрузки сайтов ${sites} больше не отдаются по ссылкам на чужие файлы"
+		ok "загрузки сайтов $(<"$NGINX_SAVED/uploads") больше не отдаются по ссылкам на чужие файлы"
 		;;
 	10) ;;
 	*) note "запрет ссылок в загрузках заработает после следующей публикации сайтов" ;;
@@ -569,6 +570,8 @@ nginx_sites() {
 	# Ubuntu 26.04 создал бы по umask.
 	local dir
 	for dir in /var/www /var/www/html; do [[ -d $dir ]] || install -d -m 755 "$dir"; done
+	# Нужны публикации, даже если папку в nginx.conf подключил сам человек.
+	mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
 	# Загрузки приложений открыты группе www-data, а nginx с nginx.org работает под своим пользователем.
 	user=$(awk '$1 == "user" { sub(/;.*/, "", $2); print $2; exit }' <<<"$dump")
 	if [[ $user == nginx && " $(id -nG nginx 2>/dev/null) " != *" www-data "* ]]; then
@@ -587,16 +590,12 @@ nginx_sites() {
 		rm -f "$conf"
 		return 0
 	fi
-	mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
-	# Старые сайты Airlok слушают 80 и 443. Занятый порт nginx -t ошибкой не считает, а при следующем запуске nginx не
-	# поднялся бы вовсе, вместе с сайтами человека.
-	local busy=""
-	if [[ ! -e $conf ]] && compgen -G '/etc/nginx/sites-enabled/airlok-*.conf' >/dev/null; then
-		busy=$(web_ports_busy)
-	fi
-	if [[ -n $busy ]]; then
-		note "сайты Airlok не подключены к nginx: порт 80 или 443 занимает другая программа (${busy%%$'\n'*}). Освободите его и обновите агента ещё раз"
-		return "$changed"
+	if [[ ! -e $conf ]]; then
+		nginx_old_sites || return "$changed"
+		local late
+		late=$(python3 "$helper" nginx-late "$conf" <<<"$dump")
+		[[ -z $late ]] ||
+			note "запросы по IP сервера и по доменам без своего сайта будет получать сайт Airlok: ваши сайты в ${late} nginx читает позже. Чтобы их получал ваш сайт, добавьте в его строку listen слово default_server"
 	fi
 	write_if_changed "$conf" 0644 <<<"include /etc/nginx/sites-enabled/airlok-*.conf;" || return "$changed"
 	# В папке могли остаться сайты, которые nginx до сих пор не читал, в том числе негодные.
@@ -606,6 +605,24 @@ nginx_sites() {
 		return "$changed"
 	fi
 	ok "сайты Airlok подключены отдельным файлом ${conf}, nginx.conf не тронут"
+}
+
+# nginx_old_sites — можно ли подключить сайты Airlok, которые nginx до сих пор не читал: человек мог за это время
+# устроиться без них. Берёт dump и helper из nginx_sites.
+nginx_old_sites() {
+	compgen -G '/etc/nginx/sites-enabled/airlok-*.conf' >/dev/null || return 0
+	# Занятый порт nginx -t ошибкой не считает, а при следующем запуске nginx не поднялся бы вовсе, вместе с сайтами
+	# человека.
+	local busy site domain other
+	busy=$(web_ports_busy)
+	if [[ -n $busy ]]; then
+		note "сайты Airlok не подключены к nginx: порт 80 или 443 занимает другая программа (${busy%%$'\n'*}). Освободите его и обновите агента ещё раз"
+		return 1
+	fi
+	while IFS=$'\t' read -r site domain other; do
+		rm -f "$site"
+		note "домен ${domain} обслуживает ваш сайт nginx ${other}, поэтому сайт Airlok на нём не подключён. Чтобы открывалось приложение, отключите свой сайт и опубликуйте приложение ещё раз"
+	done < <(python3 "$helper" nginx-taken /etc/nginx/sites-enabled/airlok-*.conf <<<"$dump")
 }
 
 # nginx_test ГОДНЫЕ — принимает ли nginx настройки. Нет — остановиться, файлы вернёт nginx_restore. ГОДНЫЕ=yes — до

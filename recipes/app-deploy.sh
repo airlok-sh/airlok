@@ -1370,8 +1370,13 @@ ${uploads_block}
     }
 }
 EOF
-	# Файл мог остаться от публикации, которая не дошла до ссылки: без неё nginx сайт не читает.
-	if [[ $changed == yes || ! -e $enabled ]]; then
+	# Файл мог остаться от публикации, которая не дошла до ссылки: без неё nginx сайт не читает. А если ссылки нет и домен
+	# ведёт сайт человека, он наш отключил сам.
+	SITE_OFF=no
+	if [[ ! -e $enabled && -n ${DOMAIN_HELD:-} ]]; then
+		SITE_OFF=yes
+	elif [[ $changed == yes || ! -e $enabled ]]; then
+		mkdir -p "${enabled%/*}"
 		ln -sfn "$site" "$enabled"
 		if ! nginx -t -q; then
 			# Битый конфиг в sites-enabled сломал бы любой следующий reload nginx, в том числе чужих сайтов.
@@ -1388,6 +1393,15 @@ EOF
 	rm -f "${site}.prev"
 	# Формат лога мог смениться и без правки сайта, а nginx перечитывает его только по reload.
 	[[ $reload == no ]] || systemctl reload nginx
+	if [[ $SITE_OFF == yes ]]; then
+		ok "домен ${APP_DOMAIN} обслуживает ваш сайт nginx ${DOMAIN_HELD}, приложение — на 127.0.0.1:${APP_PORT}"
+		return
+	fi
+	local dump
+	if dump=$(nginx -T 2>/dev/null) && ! python3 "$RECIPES_DIR/serverbase.py" nginx-reads "$site" <<<"$dump"; then
+		note "nginx не читает сайты Airlok, поэтому https://${APP_DOMAIN} не откроется. Обновите агента: sudo ${RECIPES_DIR}/update.sh — он подключит сайты или скажет, что мешает"
+		return
+	fi
 	ok "https://${APP_DOMAIN} → 127.0.0.1:${APP_PORT}, сертификат ${TLS_KIND}, HTTP перенаправляется на HTTPS"
 }
 
@@ -1409,6 +1423,8 @@ le_hint() {
 # с самоподписанным сертификатом, а следующая выкатка попробует снова.
 issue_certificate() {
 	le_enabled || return 0
+	# Проверка домена пришла бы на сайт человека.
+	[[ $SITE_OFF == no ]] || return 0
 	[[ -s /etc/letsencrypt/live/${APP_DOMAIN}/fullchain.pem ]] && return 0
 	step "Let's Encrypt"
 	stage site "сертификат Let's Encrypt"
@@ -1431,10 +1447,11 @@ issue_certificate() {
 }
 
 # Два сайта с одним server_name nginx принимает лишь с предупреждением и отдаёт домен первому
-# по алфавиту: выкатка прошла бы успешно, а по адресу открывалось бы другое приложение.
+# по алфавиту: выкатка прошла бы успешно, а по адресу открывалось бы другое приложение. DOMAIN_HELD — чужой сайт на
+# домене, где приложение уже публиковали.
 ensure_domain_free() {
-	local site=airlok-${APP_NAME}.conf dump taken conf owner published=no others=()
-	local files=("/etc/nginx/sites-enabled/${site}")
+	local site=airlok-${APP_NAME}.conf dump taken conf owner published=no before=no others=()
+	local files=("/etc/nginx/sites-enabled/${site}" "/etc/nginx/sites-available/${site}")
 	# Сайты человека бывают где угодно, поэтому берём всё, что nginx читает. Не показал из-за ошибки в настройках —
 	# смотрим в обычных папках.
 	dump=$(nginx -T 2>/dev/null) || { dump=""; files+=(/etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf); }
@@ -1443,7 +1460,9 @@ ensure_domain_free() {
 	while read -r conf; do
 		[[ -n $conf ]] || continue
 		# Свой сайт человек мог подключить и сам, ссылкой из другой папки.
-		if [[ ${conf##*/} == "$site" || $(readlink -f "$conf") == "/etc/nginx/sites-available/${site}" ]]; then
+		if [[ $conf == "/etc/nginx/sites-available/${site}" ]]; then
+			before=yes
+		elif [[ ${conf##*/} == "$site" || $(readlink -f "$conf") == "/etc/nginx/sites-available/${site}" ]]; then
 			published=yes
 		else
 			others+=("$conf")
@@ -1451,11 +1470,12 @@ ensure_domain_free() {
 	done <<<"$taken"
 	for conf in "${others[@]}"; do
 		# Сайт уже опубликован на этом домене: новую версию из-за соседа не задерживаем.
-		if [[ $published == yes ]]; then
+		owner=$(basename "$conf" .conf)
+		if [[ $published == yes || ($before == yes && $owner != airlok-*) ]]; then
+			DOMAIN_HELD=$conf
 			note "внимание: домен ${APP_DOMAIN} указан и в сайте nginx ${conf}. Если по адресу открывается он, а не приложение, отключите его или смените домен приложения"
 			continue
 		fi
-		owner=$(basename "$conf" .conf)
 		if [[ $owner == airlok-* ]]; then
 			die "домен ${APP_DOMAIN} уже занят приложением ${owner#airlok-} на этом сервере. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите сайт старого приложения: rm ${conf} && systemctl reload nginx"
 		fi

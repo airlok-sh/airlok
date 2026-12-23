@@ -14,6 +14,10 @@
       прочёл бы nginx хоть один из файлов, появись он: по include уровня http в чужих файлах
   serverbase.py nginx-domain ДОМЕН ФАЙЛ…
       напечатать файлы, сайты которых отвечают по домену на порту 80 или 443: из вывода nginx -T в stdin и названные
+  serverbase.py nginx-taken ФАЙЛ…
+      какие из этих сайтов Airlok стоят на домене, который по выводу nginx -T в stdin уже обслуживает сайт человека
+  serverbase.py nginx-late ФАЙЛ
+      сайт человека, который nginx прочтёт позже этого файла: запросы по IP достались бы уже не ему
   serverbase.py nginx-uploads
       дописать запрет ссылок на чужие файлы в /uploads/ сайтов, опубликованных раньше
   serverbase.py uploads-group КАТАЛОГ ГРУППА
@@ -138,19 +142,64 @@ def web_port(address):
     return first <= 80 <= last or first <= 443 <= last
 
 
-def serves_domain(text, domain):
-    """Есть ли в файле сайт с точно таким именем на 80 или 443. Маски и регулярные выражения не мешают: точное имя
-    для nginx главнее."""
+def sites(text):
+    """Блоки server по порядку: имена, отвечает ли сайт на 80 или 443 и назначен ли отвечать, когда своего у запроса нет."""
     servers = []
     for words, blocks, opens in nginx_directives(text):
         if opens:
             if words == ["server"]:
                 servers.append({"listen": [], "server_name": []})
         elif blocks[-1:] == ["server"] and servers and words[0] in servers[-1]:
-            values = [unquote(w) for w in words[1:]]
-            servers[-1][words[0]] += values[:1] if words[0] == "listen" else values
-    names = {domain.lower(), "." + domain.lower()}
-    return any(names & {n.lower() for n in s["server_name"]} and any(map(web_port, s["listen"] or ["80"])) for s in servers)
+            servers[-1][words[0]].append([unquote(w) for w in words[1:]])
+    found = []
+    for s in servers:
+        listens = [words for words in s["listen"] or [["80"]] if words and web_port(words[0])]
+        found.append({"names": {n.lower() for names in s["server_name"] for n in names}, "web": bool(listens),
+                      "default": any("default_server" in words[1:] for words in listens)})
+    return found
+
+
+def serves_domain(text, domain):
+    """Есть ли в файле сайт с точно таким именем на 80 или 443. Маски и регулярные выражения не мешают: точное имя
+    для nginx главнее."""
+    return any(s["web"] and s["names"] & {domain.lower(), "." + domain.lower()} for s in sites(text))
+
+
+def is_own(path):
+    return re.match(r"(00-|zz-)?airlok", os.path.basename(os.path.realpath(path))) is not None
+
+
+def taken_sites(dump, paths):
+    """Сайты Airlok из paths, домен которых уже обслуживает сайт человека: путь, домен и чей файл."""
+    foreign = [(path, text) for path, text in dump_files(dump) if not is_own(path)]
+    for path in filter(os.path.isfile, paths):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            domains = sorted(set().union(*(s["names"] for s in sites(f.read()))))
+        held = next(((domain, other) for domain in domains for other, text in foreign if serves_domain(text, domain)), None)
+        if held:
+            yield path, *held
+
+
+def sites_after(dump, path):
+    """Файл с сайтом человека, который nginx прочтёт позже файла path. Запросы без своего сайта nginx отдаёт первому
+    прочитанному, если человек не назначил для них default_server."""
+    files = dump_files(dump)
+    theirs = {name: sites(text) for name, text in files if not is_own(name)}
+    if not files or any(s["default"] for found in theirs.values() for s in found):
+        return ""
+    after, passed = False, 0
+    for words, blocks, opens in nginx_directives(files[0][1]):
+        if words == ["server"] and opens and not after:
+            passed += 1
+        if blocks != ["http"] or words[0] != "include":
+            continue
+        if not after:
+            after = takes_file(words, path)
+            continue
+        for name, found in theirs.items():
+            if takes_file(words, name) and any(s["web"] for s in found):
+                return name
+    return files[0][0] if after and any(s["web"] for s in theirs[files[0][0]][passed:]) else ""
 
 
 def domain_files(domain, dump, paths):
@@ -361,6 +410,8 @@ def main(argv):
     domain = sub.add_parser("nginx-domain")
     domain.add_argument("domain")
     domain.add_argument("files", nargs="+")
+    sub.add_parser("nginx-taken").add_argument("files", nargs="+")
+    sub.add_parser("nginx-late").add_argument("file")
     sub.add_parser("nginx-uploads")
     group = sub.add_parser("uploads-group")
     group.add_argument("path")
@@ -379,6 +430,12 @@ def main(argv):
         return 0 if any(takes_file(words, path) for words in includes for path in args.files) else EXIT_UNCHANGED
     if args.cmd == "nginx-domain":
         print("\n".join(domain_files(args.domain, sys.stdin.read(), args.files)))
+        return 0
+    if args.cmd == "nginx-taken":
+        print("".join("\t".join(row) + "\n" for row in taken_sites(sys.stdin.read(), args.files)), end="")
+        return 0
+    if args.cmd == "nginx-late":
+        print(sites_after(sys.stdin.read(), args.file))
         return 0
     if args.cmd == "nginx-uploads":
         return nginx_uploads()

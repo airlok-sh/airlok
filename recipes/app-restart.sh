@@ -80,7 +80,7 @@ main() {
 	path=$(release_health "$release")
 	if ! wait_started "$port" "$path"; then
 		where=$(app_tail "$APP_DIR/shared/deploy.log")
-		die "приложение не запустилось после перезапуска — причина ${where}. Если ему не хватает переменных окружения, задайте их $(env_where "$name")"
+		die "приложение не запустилось после перезапуска — причина ${where}. Если ему не хватает переменных окружения, задайте их $(env_where "$name") и перезапустите снова"
 	fi
 	printf '\n%sГотово:%s приложение %s перезапущено\n' "$C_B" "$C_0" "$name"
 }

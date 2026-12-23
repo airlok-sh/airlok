@@ -5,6 +5,19 @@
       дописать в настройки Docker ротацию логов и live-restore, не трогая заданное человеком
   serverbase.py firewall-ports [--listening]
       порты SSH, 80 и 443, а с --listening ещё все, что слушают не только на localhost
+  serverbase.py nginx-has ДИРЕКТИВА
+      есть ли директива на уровне http в чужих файлах; nginx-has, nginx-reads и nginx-includes читают вывод nginx -T из
+      stdin и выходят с кодом 0, если да, 10 — если нет
+  serverbase.py nginx-reads ФАЙЛ…
+      читает ли nginx сейчас все эти файлы
+  serverbase.py nginx-includes ФАЙЛ…
+      прочёл бы nginx хоть один из файлов, появись он: по include уровня http в чужих файлах
+  serverbase.py nginx-domain ДОМЕН ФАЙЛ…
+      напечатать файлы, сайты которых отвечают по домену на порту 80 или 443: из вывода nginx -T в stdin и названные
+  serverbase.py nginx-taken ФАЙЛ…
+      какие из этих сайтов Airlok стоят на домене, который по выводу nginx -T в stdin уже обслуживает сайт человека
+  serverbase.py nginx-late ФАЙЛ
+      сайт человека, который nginx прочтёт позже этого файла: запросы по IP достались бы уже не ему
   serverbase.py nginx-uploads
       дописать запрет ссылок на чужие файлы в /uploads/ сайтов, опубликованных раньше
   serverbase.py uploads-group КАТАЛОГ ГРУППА
@@ -16,6 +29,7 @@ daemon-json печатает, что дописал, и выходит с код
 конфиг: тогда файлы возвращены как были.
 """
 import argparse
+import fnmatch
 import glob
 import grp
 import ipaddress
@@ -54,6 +68,147 @@ def merge_daemon(conf, flags="", swarm=False, no_new_privileges=False):
     if no_new_privileges and free("no-new-privileges", "--no-new-privileges"):
         out["no-new-privileges"] = True
     return out
+
+
+# Комментарий, строка в кавычках, знак или слово: в слове бывает ${переменная}.
+NGINX_TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|(?:\$\{[^}\n]*\}|\\.|[^\s{};\\])+""", re.S)
+
+
+def nginx_directives(text):
+    """Директивы и открытия блоков: слова, внешние блоки и открывает ли строка блок."""
+    blocks, words = [], []
+    for token in NGINX_TOKEN.findall(text):
+        if token[0] == "#":
+            continue
+        if token not in "{};":
+            words.append(token)
+            continue
+        if token != "}" and words:
+            yield words, list(blocks), token == "{"
+        if token == "{":
+            blocks.append(words[0] if words else "")
+        elif token == "}":
+            del blocks[-1:]
+        words = []
+
+
+def dump_files(dump):
+    """Файлы из вывода nginx -T: путь и текст."""
+    parts = re.split(r"^# configuration file (.*):\n", dump, flags=re.M)
+    return list(zip(parts[1::2], parts[2::2]))
+
+
+def http_directives(dump):
+    """Директивы уровня http из вывода nginx -T, кроме файлов Airlok. Подключённый файл начинается с того уровня,
+    на котором его подключили, а nginx -T его не называет: сниппеты для server тоже считаем уровнем http."""
+    for path, text in dump_files(dump):
+        if re.match(r"(00-|zz-)?airlok", os.path.basename(path)):
+            continue
+        for words, blocks, opens in nginx_directives(text):
+            if not opens and blocks in ([], ["http"]):
+                yield words
+
+
+def unquote(word):
+    return word[1:-1] if word[0] in "\"'" and word[-1] == word[0] else word
+
+
+def real_folder(path):
+    """Путь без ссылок, «//» и «..» в папке; имя файла — как есть, в нём бывает маска."""
+    folder, name = os.path.split(os.path.join("/etc/nginx", path))
+    return os.path.join(os.path.realpath(folder), name)
+
+
+def takes_file(words, path):
+    if len(words) < 2:
+        return False
+    # Звёздочка в include, как и у nginx, не заменяет косую черту, а [^…] в fnmatch пишется как [!…].
+    masks = real_folder(unquote(words[1])).replace("[^", "[!").split("/")
+    parts = real_folder(path).split("/")
+    return len(masks) == len(parts) and all(map(fnmatch.fnmatchcase, parts, masks))
+
+
+def nginx_reads(dump, paths):
+    read = {os.path.realpath(path) for path, _ in dump_files(dump)}
+    return all(os.path.realpath(path) in read for path in paths)
+
+
+def web_port(address):
+    """Отвечает ли listen на 80 или 443. Без порта это 80, порты бывают и диапазоном."""
+    if address.startswith("unix:"):
+        return False
+    m = re.search(r"(?:^|:)(\d+)(?:-(\d+))?$", address)
+    first, last = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (80, 80)
+    return first <= 80 <= last or first <= 443 <= last
+
+
+def sites(text):
+    """Блоки server по порядку: имена, отвечает ли сайт на 80 или 443 и назначен ли отвечать, когда своего у запроса нет."""
+    servers = []
+    for words, blocks, opens in nginx_directives(text):
+        if opens:
+            if words == ["server"]:
+                servers.append({"listen": [], "server_name": []})
+        elif blocks[-1:] == ["server"] and servers and words[0] in servers[-1]:
+            servers[-1][words[0]].append([unquote(w) for w in words[1:]])
+    found = []
+    for s in servers:
+        listens = [words for words in s["listen"] or [["80"]] if words and web_port(words[0])]
+        found.append({"names": {n.lower() for names in s["server_name"] for n in names}, "web": bool(listens),
+                      "default": any("default_server" in words[1:] for words in listens)})
+    return found
+
+
+def serves_domain(text, domain):
+    """Есть ли в файле сайт с точно таким именем на 80 или 443. Маски и регулярные выражения не мешают: точное имя
+    для nginx главнее."""
+    return any(s["web"] and s["names"] & {domain.lower(), "." + domain.lower()} for s in sites(text))
+
+
+def is_own(path):
+    return re.match(r"(00-|zz-)?airlok", os.path.basename(os.path.realpath(path))) is not None
+
+
+def taken_sites(dump, paths):
+    """Сайты Airlok из paths, домен которых уже обслуживает сайт человека: путь, домен и чей файл."""
+    foreign = [(path, text) for path, text in dump_files(dump) if not is_own(path)]
+    for path in filter(os.path.isfile, paths):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            domains = sorted(set().union(*(s["names"] for s in sites(f.read()))))
+        held = next(((domain, other) for domain in domains for other, text in foreign if serves_domain(text, domain)), None)
+        if held:
+            yield path, *held
+
+
+def sites_after(dump, path):
+    """Файл с сайтом человека, который nginx прочтёт позже файла path. Запросы без своего сайта nginx отдаёт первому
+    прочитанному, если человек не назначил для них default_server."""
+    files = dump_files(dump)
+    theirs = {name: sites(text) for name, text in files if not is_own(name)}
+    if not files or any(s["default"] for found in theirs.values() for s in found):
+        return ""
+    after, passed = False, 0
+    for words, blocks, opens in nginx_directives(files[0][1]):
+        if words == ["server"] and opens and not after:
+            passed += 1
+        if blocks != ["http"] or words[0] != "include":
+            continue
+        if not after:
+            after = takes_file(words, path)
+            continue
+        for name, found in theirs.items():
+            if takes_file(words, name) and any(s["web"] for s in found):
+                return name
+    return files[0][0] if after and any(s["web"] for s in theirs[files[0][0]][passed:]) else ""
+
+
+def domain_files(domain, dump, paths):
+    texts = dict(dump_files(dump))
+    for path in paths:
+        if path not in texts and os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                texts[path] = f.read()
+    return [path for path, text in texts.items() if serves_domain(text, domain)]
 
 
 def added_keys(before, after):
@@ -248,13 +403,40 @@ def main(argv):
     daemon.add_argument("--no-new-privileges", action="store_true")
     fw = sub.add_parser("firewall-ports")
     fw.add_argument("--listening", action="store_true")
+    has = sub.add_parser("nginx-has")
+    has.add_argument("directive")
+    for name in ("nginx-reads", "nginx-includes"):
+        sub.add_parser(name).add_argument("files", nargs="+")
+    domain = sub.add_parser("nginx-domain")
+    domain.add_argument("domain")
+    domain.add_argument("files", nargs="+")
+    sub.add_parser("nginx-taken").add_argument("files", nargs="+")
+    sub.add_parser("nginx-late").add_argument("file")
     sub.add_parser("nginx-uploads")
     group = sub.add_parser("uploads-group")
     group.add_argument("path")
     group.add_argument("group")
     args = parser.parse_args(argv[1:])
+    # Комментарии в чужих настройках бывают не в UTF-8.
+    sys.stdin.reconfigure(errors="replace")
     if args.cmd == "daemon-json":
         return daemon_json(args.path, args.dockerd_flags, args.swarm, args.no_new_privileges)
+    if args.cmd == "nginx-has":
+        return 0 if any(words[0] == args.directive for words in http_directives(sys.stdin.read())) else EXIT_UNCHANGED
+    if args.cmd == "nginx-reads":
+        return 0 if nginx_reads(sys.stdin.read(), args.files) else EXIT_UNCHANGED
+    if args.cmd == "nginx-includes":
+        includes = [words for words in http_directives(sys.stdin.read()) if words[0] == "include"]
+        return 0 if any(takes_file(words, path) for words in includes for path in args.files) else EXIT_UNCHANGED
+    if args.cmd == "nginx-domain":
+        print("\n".join(domain_files(args.domain, sys.stdin.read(), args.files)))
+        return 0
+    if args.cmd == "nginx-taken":
+        print("".join("\t".join(row) + "\n" for row in taken_sites(sys.stdin.read(), args.files)), end="")
+        return 0
+    if args.cmd == "nginx-late":
+        print(sites_after(sys.stdin.read(), args.file))
+        return 0
     if args.cmd == "nginx-uploads":
         return nginx_uploads()
     if args.cmd == "uploads-group":

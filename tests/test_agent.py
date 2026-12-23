@@ -1323,6 +1323,34 @@ class NginxLockTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertFalse(os.path.exists(site))
 
+    def test_certificate_of_another_site_stays(self):
+        with open(os.path.join(os.path.dirname(AGENT), "app-remove.sh"), encoding="utf-8") as f:
+            src = f.read()
+        domain_re = re.search(r"^DOMAIN_RE=.*$", src, re.M).group(0)
+        for case, dump, kept in (
+            ("домен перешёл другому сайту", "ssl_certificate ROOT/etc/letsencrypt/live/shop.example.ru/fullchain.pem;", True),
+            ("похожий домен", "ssl_certificate ROOT/etc/letsencrypt/live/www.shop.example.ru/fullchain.pem;", False),
+            ("больше никому не нужен", "", False),
+            ("nginx не ответил", None, True),
+        ):
+            with self.subTest(case), tempfile.TemporaryDirectory() as root:
+                func = re.search(r"^remove_site\(\) \{\n.*?\n\}\n", src, re.M | re.S).group(0).replace("/etc/", root + "/etc/").replace("/var/log/", root + "/var/log/")
+                for d in ("etc/nginx/sites-available", "etc/nginx/sites-enabled", "etc/letsencrypt/renewal", "bin"):
+                    os.makedirs(os.path.join(root, d))
+                with open(os.path.join(root, "etc/nginx/sites-available/airlok-shop.conf"), "w") as f:
+                    f.write("server {\n    server_name shop.example.ru;\n}\n")
+                open(os.path.join(root, "etc/letsencrypt/renewal/shop.example.ru.conf"), "w").close()
+                nginx = "exit 1" if dump is None else "echo '%s'" % dump.replace("ROOT", root)
+                for tool, body in (("nginx", "[ \"$1\" = -T ] || exit 0\n" + nginx), ("systemctl", "exit 0"), ("certbot", "echo \"$*\" >%s/deleted" % root)):
+                    with open(os.path.join(root, "bin", tool), "w") as f:
+                        f.write("#!/bin/sh\n%s\n" % body)
+                    os.chmod(os.path.join(root, "bin", tool), 0o755)
+                out = subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; eval "$3"; NGINX_LOCK=$4 NAME=shop; remove_site', "bash", LIB, func, domain_re, self.lock],
+                                     capture_output=True, text=True, timeout=30, env={**os.environ, "PATH": os.path.join(root, "bin") + os.pathsep + os.environ["PATH"]})
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(os.path.exists(os.path.join(root, "deleted")), not kept, out.stdout)
+                self.assertIn("оставлен" if kept else "удалён", out.stdout)
+
 
 @unittest.skipUnless(server_shell() and shutil.which("flock"), "нужны bash 4+, GNU coreutils и flock, как на сервере")
 class HandleLongTest(unittest.TestCase):

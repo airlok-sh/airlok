@@ -89,11 +89,15 @@ test('sshFailure', () => {
   for (const why of ['Connection timed out', 'Connection refused', 'No route to host', 'Network is unreachable', 'Host is unreachable', 'Permission denied']) {
     assert.equal(sshFailure(`ssh: connect to host 1.2.3.4 port 22: ${why}`), 'network', why)
   }
-  for (const line of ['ssh: Could not resolve hostname x.ru: Name does not resolve', 'Connection timed out during banner exchange', 'Connection closed by 1.2.3.4 port 22']) {
+  for (const line of ['ssh: Could not resolve hostname x.ru: Name does not resolve', 'Connection timed out during banner exchange']) {
     assert.equal(sshFailure(line), 'network', line)
   }
   assert.equal(sshFailure('WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!'), 'hostkey')
-  assert.equal(sshFailure('kex_exchange_identification: banner exchange'), 'other')
+  assert.equal(sshFailure('kex_exchange_identification: read: Connection reset by peer'), 'closed')
+  assert.equal(sshFailure('Connection closed by 1.2.3.4 port 22'), 'closed')
+  assert.equal(sshFailure('ssh: connect to host 1.2.3.4 port 22: Connection refused'), 'network')
+  assert.equal(sshFailure('Received disconnect: Too many authentication failures\nConnection closed by 1.2.3.4'), 'auth')
+  assert.equal(sshFailure('Bad owner or permissions on ~/.ssh/config'), 'other')
 })
 
 function captureIO({ tty = false } = {}) {
@@ -241,7 +245,7 @@ test('server connect without a key refuses to ask for the password outside a ter
   const io = captureIO()
   const code = await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys)
   assert.equal(code, 1)
-  assert.match(io.errLines.join('\n'), /пароль здесь ввести негде.*в своём терминале/s)
+  assert.match(io.errLines.join('\n'), /пароль или фразу ключа здесь негде.*в своём терминале/s)
   assert.equal(sys.calls.length, 1)
   assert.deepEqual(dash.state.created, [], 'сервер в дашборде не заводится раньше времени')
 })
@@ -266,12 +270,40 @@ test('server connect in a terminal makes a key, puts it on the server and confir
   assert.equal(sys.calls[1].args.at(-1), key)
   assert.equal(sys.calls[2].input, 'ssh-ed25519 AAAA airlok@test\n')
   assert.ok(!sys.calls[2].args.includes('BatchMode=yes'), 'здесь ssh спрашивает пароль')
+  assert.ok(!sys.calls[2].args.some((a) => a.startsWith('PreferredAuthentications')), 'у кого ключ с фразой, у того пароль не спрашиваем')
+  assert.ok(['IdentitiesOnly=yes', 'IdentityAgent=none'].every((o) => sys.calls[3].args.includes(o)), 'проверяем именно ключ Airlok')
+  assert.ok(sys.calls.filter((c) => c.cmd === 'ssh').every((c) => c.args.includes('ControlPath=none')), 'и новым соединением')
   assert.ok(sys.calls[4].args.includes(key))
   assert.match(sys.calls[4].args.at(-1), /; env AIRLOK_SSH_CONFIRM=cli bash .* --ssh-keys-only$/)
   assert.match(sys.calls[5].args.at(-1), /confirm-ssh/)
   assert.deepEqual(dash.state.created, ['prod'])
   assert.match(io.errLines.join('\n'), /Вход по паролю закрыт/)
+  assert.ok(io.errLines.includes(`Зайти на сервер: ssh -i ${key} -o IdentitiesOnly=yes root@1.2.3.4`), 'команда работает и с полным ssh-agent')
   assert.match(io.errLines.join('\n'), /устройство «.+»/)
+})
+
+test('server connect says why ssh did not let in', async (t) => {
+  const cases = [
+    [['Permission denied (publickey,password).', 'Permission denied, please try again.\nPermission denied (publickey,password).'], /Пароль не подошёл.*сервер не пускает root по паролю.*airlok_ed25519\.pub.*Host 1\.2\.3\.4\n {2}IdentityFile ПУТЬ_К_КЛЮЧУ\n {2}IdentitiesOnly yes/s],
+    [['Too many authentication failures', 'Permission denied, please try again.\nToo many authentication failures'], /Пароль не подошёл/],
+    [['Too many authentication failures', 'Too many authentication failures'], /ни один ключ этого компьютера не подошёл.*Если только по ключу, добавьте серверу в панели хостера ключ.*IdentityFile/s],
+    [['Permission denied (publickey).', 'Permission denied (publickey).'], /пускает только по ключу.*airlok_ed25519\.pub.*IdentityFile/s],
+    [['connect to host 1.2.3.4 port 22: Connection refused'], /проверьте адрес и что сервер включён\. Если перед этим не подошёл пароль.*подождите 10 минут/],
+    [['Permission denied (publickey,password).', 'kex_exchange_identification: Connection closed by remote host'], /подождите минуту/],
+    [['Connection closed by 1.2.3.4 port 22'], /подождите минуту/],
+  ]
+  for (const [[probe, copy], want] of cases) {
+    const dash = await fakeDashboard()
+    t.after(dash.close)
+    const sys = fakeSystem(dash, [{ code: 255, output: probe }, { code: 0 }, { code: 255, output: copy }])
+    const io = captureIO({ tty: true })
+    assert.equal(await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys), 1)
+    assert.match(io.errLines.join('\n'), want)
+    assert.deepEqual(dash.state.created, [])
+    const agentFull = probe.startsWith('Too many')
+    assert.equal(Boolean(sys.calls[2]?.args.includes('PreferredAuthentications=keyboard-interactive,password,publickey')), agentFull,
+      'пароль раньше ключей — только когда ключи из ssh-agent исчерпали попытки входа')
+  }
 })
 
 test('server connect works with a dashboard that has no devices yet', async (t) => {
@@ -282,6 +314,23 @@ test('server connect works with a dashboard that has no devices yet', async (t) 
   assert.equal(await main(['server', 'connect', '1.2.3.4', '--json'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys), 0)
   assert.equal(JSON.parse(io.outLines[0]).device, '')
   assert.doesNotMatch(io.errLines.join('\n'), /не добавился/)
+})
+
+test('server connect falls back to the user keys when the Airlok key is from another server', async (t) => {
+  const dash = await fakeDashboard()
+  t.after(dash.close)
+  const dir = await home()
+  await mkdir(join(dir, '.ssh'))
+  await writeFile(join(dir, '.ssh', 'airlok_ed25519'), 'key')
+  const sys = fakeSystem(dash, [
+    { code: 255, output: 'Permission denied (publickey).' },
+    { code: 0 },
+    { code: 0, online: true },
+  ])
+  const io = captureIO()
+  assert.equal(await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: dir }, sys), 0, io.errLines.join('\n'))
+  const key = join(dir, '.ssh', 'airlok_ed25519')
+  assert.deepEqual(sys.calls.slice(0, 3).map((c) => c.args.includes(key)), [true, false, false])
 })
 
 test('server connect retries reuse a server that never came online', async (t) => {
@@ -353,6 +402,10 @@ test('server connect explains a failed install and a changed host key', async (t
     assert.equal(await main(['server', 'connect', '5.6.7.8', ...port], changed, env, fakeSystem(dash, [{ code: 255, output: 'Host key verification failed.' }])), 1)
     assert.ok(changed.errLines.join('\n').includes(`ssh-keygen -R ${known}. `), port.join(' '))
   }
+  const alias = captureIO()
+  const said = 'Host key for [5.6.7.8]:2222 has changed and you have requested strict checking.\nHost key verification failed.'
+  assert.equal(await main(['server', 'connect', 'myvps'], alias, env, fakeSystem(dash, [{ code: 255, output: said }])), 1)
+  assert.match(alias.errLines.join('\n'), /ssh-keygen -R "\[5\.6\.7\.8\]:2222"\./, 'адрес и порт из ~/.ssh/config')
 })
 
 test('server connect stops at once when the server cannot fetch the installer', async (t) => {
@@ -606,11 +659,12 @@ test('server connect says why the dashboard did not take the server', async (t) 
 })
 
 test('server connect does not blame the password when the server never asked for it', async (t) => {
-  const copied = async (output) => (await connect(t, { tty: true, replies: [DENIED, { code: 0 }, { code: 255, output }] })).err
-  assert.match(await copied('root@1.2.3.4: Permission denied (publickey).'), /пускает только по ключу/)
+  const copied = async (output, probe = DENIED) => (await connect(t, { tty: true, replies: [probe, { code: 0 }, { code: 255, output }] })).err
+  const onlyKeys = 'root@1.2.3.4: Permission denied (publickey).'
+  assert.match(await copied(onlyKeys, { code: 255, output: onlyKeys }), /пускает только по ключу/)
   assert.match(await copied('Permission denied, please try again.\nroot@1.2.3.4: Permission denied (publickey,password).'), /Пароль не подошёл/)
   assert.match(await copied('Connection closed by 1.2.3.4 port 22'), /не дождался пароля/)
-  assert.match(await copied(HUNG_UP), /только что отвечал, а теперь не пускает.*подождите минут десять/)
+  assert.match(await copied(HUNG_UP), /закрыл соединение, не дойдя до входа.*подождите минуту/)
 })
 
 test('server connect works silently with a dashboard that has no attempts', async (t) => {
@@ -630,7 +684,7 @@ test('server connect survives a dashboard that refuses events or does not answer
   }
   const began = Date.now()
   const { err } = await connect(t, { state: { onEvent: () => new Promise(() => {}) }, replies: [DENIED] })
-  assert.match(err, /пароль здесь ввести негде/)
+  assert.match(err, /ввести пароль или фразу ключа здесь негде/)
   assert.ok(Date.now() - began < 5_500, 'на все неотвеченные события — одни три секунды')
 })
 

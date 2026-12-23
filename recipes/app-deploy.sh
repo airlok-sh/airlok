@@ -184,7 +184,7 @@ secrets() {
 		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || missing+=("$name")
 	done
 	if ((${#missing[@]})); then
-		die "не заданы обязательные переменные: ${missing[*]}. Задайте их $(env_where "$APP_NAME" "${missing[0]}") и опубликуйте снова — что в них, описано в airlok.yml или compose.yml проекта"
+		die "не заданы обязательные переменные: ${missing[*]}. Посмотрите в airlok.yml или compose.yml проекта, что в них должно быть, задайте их $(env_where "$APP_NAME" "${missing[0]}") и опубликуйте снова"
 	fi
 	for name in ${ENV_HINTS:-}; do
 		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || waiting+=("$name")
@@ -1265,7 +1265,8 @@ nginx_site() {
 	rm -f "${site}.prev"
 	[[ -L $enabled || -e $enabled ]] && linked=1
 	[[ -f $site ]] && cp -p "$site" "${site}.prev"
-	if write_if_changed "/etc/nginx/sites-available/airlok-${APP_NAME}.conf" 0644 <<EOF; then
+	local changed=no
+	write_if_changed "/etc/nginx/sites-available/airlok-${APP_NAME}.conf" 0644 <<EOF && changed=yes
 server {
     listen 80;
     listen [::]:80;
@@ -1322,6 +1323,13 @@ ${uploads_block}
     }
 }
 EOF
+	# Файл мог остаться от публикации, которая не дошла до ссылки: тогда nginx сайт ни разу не читал, и журнала нет. А если
+	# журнал есть, сайт отключил человек, и без новых настроек обратно его не подключаем, как и на домен его сайта.
+	SITE_OFF=no
+	if [[ ! -e $enabled && -n ${DOMAIN_HELD:-} ]]; then
+		SITE_OFF=yes
+	elif [[ $changed == yes || (! -e $enabled && ! -e /var/log/nginx/airlok-${APP_NAME}.access.log) ]]; then
+		mkdir -p "${enabled%/*}"
 		ln -sfn "$site" "$enabled"
 		if ! nginx -t -q; then
 			# Битый конфиг в sites-enabled сломал бы любой следующий reload nginx, в том числе чужих сайтов.
@@ -1340,6 +1348,20 @@ EOF
 	no_site && reload=yes
 	# Формат лога мог смениться и без правки сайта, а nginx перечитывает его только по reload.
 	[[ $reload == no ]] || systemctl reload nginx
+	if [[ $SITE_OFF == yes ]]; then
+		ok "домен ${APP_DOMAIN} обслуживает ваш сайт nginx ${DOMAIN_HELD}, приложение — на 127.0.0.1:${APP_PORT}"
+		return
+	fi
+	local dump
+	if dump=$(nginx -T 2>/dev/null) && ! python3 "$RECIPES_DIR/serverbase.py" nginx-reads "$site" <<<"$dump"; then
+		SITE_OFF=yes
+		if [[ ! -e $enabled ]]; then
+			note "сайт приложения отключён: ссылки ${enabled} нет. Включить: sudo ln -s ${site} ${enabled} && sudo systemctl reload nginx"
+			return
+		fi
+		note "nginx не читает сайты Airlok, поэтому https://${APP_DOMAIN} не откроется. Обновите агента: sudo ${RECIPES_DIR}/update.sh — он подключит сайты или скажет, что мешает"
+		return
+	fi
 	ok "https://${APP_DOMAIN} → 127.0.0.1:${APP_PORT}, сертификат ${TLS_KIND}, HTTP перенаправляется на HTTPS"
 }
 
@@ -1361,6 +1383,8 @@ le_hint() {
 # с самоподписанным сертификатом, а следующая выкатка попробует снова.
 issue_certificate() {
 	le_enabled || return 0
+	# Проверка домена пришла бы не на наш сайт.
+	[[ $SITE_OFF == no ]] || return 0
 	[[ -s /etc/letsencrypt/live/${APP_DOMAIN}/fullchain.pem ]] && return 0
 	step "Let's Encrypt"
 	stage site "сертификат Let's Encrypt"
@@ -1383,17 +1407,37 @@ issue_certificate() {
 }
 
 # Два сайта с одним server_name nginx принимает лишь с предупреждением и отдаёт домен первому
-# по алфавиту: выкатка прошла бы успешно, а по адресу открывалось бы другое приложение.
+# по алфавиту: выкатка прошла бы успешно, а по адресу открывалось бы другое приложение. DOMAIN_HELD — чужой сайт на
+# домене, где приложение уже публиковали.
 ensure_domain_free() {
-	local own=/etc/nginx/sites-enabled/airlok-${APP_NAME}.conf conf owner
-	for conf in /etc/nginx/sites-enabled/*; do
-		[[ -f $conf && $conf != "$own" ]] || continue
-		awk -v d="$APP_DOMAIN" '$1 == "server_name" {
-			for (i = 2; i <= NF; i++) { n = tolower($i); sub(/;$/, "", n); if (n == d) found = 1 }
-		} END { exit !found }' "$conf" || continue
+	local site=airlok-${APP_NAME}.conf dump taken conf owner published=no before=no others=()
+	local files=("/etc/nginx/sites-enabled/${site}" "/etc/nginx/sites-available/${site}")
+	# Сайты человека бывают где угодно, поэтому берём всё, что nginx читает. Не показал из-за ошибки в настройках —
+	# смотрим в обычных папках.
+	dump=$(nginx -T 2>/dev/null) || { dump=""; files+=(/etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf); }
+	taken=$(python3 "$RECIPES_DIR/serverbase.py" nginx-domain "$APP_DOMAIN" "${files[@]}" <<<"$dump") ||
+		die "не удалось проверить, свободен ли домен ${APP_DOMAIN}: причина выше"
+	while read -r conf; do
+		[[ -n $conf ]] || continue
+		# Свой сайт человек мог подключить и сам, ссылкой из другой папки.
+		if [[ $conf == "/etc/nginx/sites-available/${site}" ]]; then
+			before=yes
+		elif [[ ${conf##*/} == "$site" || $(readlink -f "$conf") == "/etc/nginx/sites-available/${site}" ]]; then
+			published=yes
+		else
+			others+=("$conf")
+		fi
+	done <<<"$taken"
+	for conf in "${others[@]}"; do
+		# Сайт уже опубликован на этом домене: новую версию из-за соседа не задерживаем.
 		owner=$(basename "$conf" .conf)
+		if [[ $published == yes || ($before == yes && $owner != airlok-*) ]]; then
+			DOMAIN_HELD=$conf
+			note "внимание: домен ${APP_DOMAIN} указан и в сайте nginx ${conf}. Если по адресу открывается он, а не приложение, отключите его или смените домен приложения"
+			continue
+		fi
 		if [[ $owner == airlok-* ]]; then
-			die "домен ${APP_DOMAIN} уже занят приложением ${owner#airlok-} на этом сервере. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите сайт старого приложения: rm /etc/nginx/sites-enabled/${owner}.conf && systemctl reload nginx"
+			die "домен ${APP_DOMAIN} уже занят приложением ${owner#airlok-} на этом сервере. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите сайт старого приложения: rm ${conf} && systemctl reload nginx"
 		fi
 		die "домен ${APP_DOMAIN} уже обслуживает сайт nginx ${conf}. Укажите другой домен (в дашборде или app.domain в airlok.yml) или отключите этот сайт"
 	done
@@ -1626,6 +1670,10 @@ main() {
 	nginx_lock
 	issue_certificate
 	nginx_unlock
+	if [[ $SITE_OFF == yes ]]; then
+		printf '\n%sГотово:%s приложение работает на 127.0.0.1:%s, его сайт к nginx не подключён\n' "$C_B" "$C_0" "$APP_PORT"
+		return
+	fi
 	printf '\n%sГотово:%s https://%s\n' "$C_B" "$C_0" "$APP_DOMAIN"
 }
 

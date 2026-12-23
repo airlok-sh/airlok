@@ -8,7 +8,7 @@
 # Опции:
 #   --letsencrypt [EMAIL]  выпускать для сайтов сертификаты Let's Encrypt; email — для писем о продлении
 #   --ssh-keys-only        в конце закрыть вход по паролю (только если на сервере уже есть SSH-ключ)
-#   --no-firewall          не включать ufw. Без опции он включается только при первой установке, и в нём
+#   --no-firewall          не ставить и не включать ufw. Без опции он включается только при первой установке, и в нём
 #                          открыты SSH, 80, 443 и все порты, которые уже слушают снаружи
 #   --strict               строгий режим: дашборд не получит доступа к серверу (recipes/strict.py)
 #   --allow-repo РЕПОЗИТОРИЙ  что можно публиковать в строгом режиме: владелец/имя или https://хост/путь.git
@@ -195,8 +195,8 @@ report_finish() {
 	kill -KILL "$REPORT_PID" 2>/dev/null || true
 }
 
-# check_os — та ли система. Эта функция и шесть следующих слово в слово повторены в recipes/server-base.sh: рецептов
-# ещё нет, а отказать надо сразу, до вопроса о токене. Совпадение проверяет тест.
+# check_os — та ли система. Проверки сервера слово в слово повторены в recipes/server-base.sh: рецептов ещё нет, а отказать
+# надо сразу, до вопроса о токене. Совпадение проверяет тест.
 check_os() {
 	local id name code=start/os_unsupported
 	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}-${VERSION_ID:-}") || id=""
@@ -233,7 +233,7 @@ port_owner() {
 	apache2) echo apache2 ;;
 	caddy) echo caddy ;;
 	traefik) echo traefik ;;
-	docker-proxy) echo docker-proxy ;;
+	docker-proxy | dockerd) echo docker-proxy ;;
 	x-ui | 3x-ui) echo x-ui ;;
 	xray*) echo xray ;;
 	*) echo other ;;
@@ -248,12 +248,41 @@ port_busy() {
 	case $prog in
 	apache2) who="веб-сервер Apache. Если он не нужен, выключите его: sudo systemctl disable --now apache2" ;;
 	caddy) who="веб-сервер Caddy. Если он не нужен, выключите его: sudo systemctl disable --now caddy" ;;
-	docker-proxy) who="контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=${port}, и, если он не нужен, остановите: sudo docker stop ИМЯ" ;;
+	docker-proxy | dockerd) who=$(docker_holder "$port") ;;
 	x-ui | 3x-ui | xray* | v2ray* | sing-box) who="VPN (${prog}). Переведите его на другой порт, например 8443, в настройках VPN" ;;
 	"") who="другая программа. Узнайте какая: sudo ss -tlnp 'sport = :${port}', и остановите её, если она не нужна" ;;
 	*) who="программа ${prog}. Остановите её, если она не нужна, или переведите на другой порт" ;;
 	esac
 	echo "порт ${port} нужен сайтам Airlok, но его занимает ${who}. Потом запустите команду ещё раз. Если там работает нужный сайт, возьмите для Airlok отдельный сервер"
+}
+
+# docker_holder ПОРТ — кто держит порт через Docker. Контейнер с автозапуском Docker поднял бы снова, поэтому одного
+# docker stop мало, а остановленную задачу Swarm через несколько секунд запускает заново.
+docker_holder() {
+	local service stop
+	service=$(swarm_service "$1")
+	stop="sudo docker service scale ${service:-ИМЯ}=0, а если команда ответит ошибкой, удалите службу: sudo docker service rm ${service:-ИМЯ}. Порт освободится через полминуты"
+	if swarm_worker && [[ -n $service || -z $(docker ps -q --filter "publish=$1" 2>/dev/null) ]]; then
+		echo "служба Docker Swarm${service:+ ${service}}. Остановить её можно только на управляющем сервере Swarm: найдите её там командой sudo docker service ls и, если она не нужна, остановите: ${stop}"
+	elif [[ -n $service ]]; then
+		echo "служба Docker Swarm ${service}. Если она не нужна, остановите её: ${stop}"
+	else
+		echo "контейнер Docker. Посмотрите какой: sudo docker ps --filter publish=$1, и, если он не нужен, выключите, чтобы сам не поднялся: sudo docker update --restart no ИМЯ, затем sudo docker stop ИМЯ"
+	fi
+}
+
+# swarm_worker — сервер в Swarm, но не управляющий: командовать службами с него нельзя, а о порте, который Swarm открыл
+# на всех серверах сразу, Docker здесь молчит.
+swarm_worker() { [[ $(docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null) == "active false" ]]; }
+
+# swarm_service ПОРТ — служба Swarm, которая его публикует. Метка контейнера выручает на рабочем узле, если служба
+# открывает порт только там, где запущена.
+swarm_service() {
+	{
+		docker service ls -q | xargs -r docker service inspect \
+			--format "{{\$name := .Spec.Name}}{{range .Endpoint.Ports}}{{if and (eq .PublishedPort $1) (eq .Protocol \"tcp\")}}{{println \$name}}{{end}}{{end}}"
+		docker ps --filter "publish=$1" --format '{{.Label "com.docker.swarm.service.name"}}'
+	} 2>/dev/null | awk 'NF && !found {print; found = 1}' || true
 }
 
 # apt_reason ВЫВОД_APT — причина сбоя простыми словами и что делать.
@@ -279,10 +308,33 @@ apt_repair() {
 	dpkg --force-confdef --force-confold --configure -a || apt-get install -y -qq --no-remove --fix-broken
 }
 
+pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) == [hi]i* ]]; }
+
+# iptables_package — пакет, который возвращает правила человека после перезагрузки. С Ubuntu 24.04 apt удаляет его,
+# когда ставит ufw.
+iptables_package() {
+	local p
+	[[ $OS_VERSION != 22.04 ]] || return 1
+	for p in iptables-persistent netfilter-persistent; do
+		pkg_installed "$p" || continue
+		echo "$p"
+		return 0
+	done
+	return 1
+}
+
+# check_firewall — не пропадут ли правила человека. Что делать с ними, решает он сам.
+check_firewall() {
+	local kept
+	[[ ${AIRLOK_FIREWALL:-} != off ]] && ! grep -qsx 'FIREWALL=off' /etc/airlok/server.env && kept=$(iptables_package) || return 0
+	die_as preflight/iptables_rules "ваши правила файрвола хранит ${kept}, а Airlok ставит ufw: вместе они не работают, и после перезагрузки ваши правила пропали бы. Оставить свои правила: выполните sudo mkdir -p /etc/airlok && echo FIREWALL=off | sudo tee -a /etc/airlok/server.env, проверьте, что порты 80 и 443 открыты, и запустите команду ещё раз. Перейти на ufw: сохраните копию /etc/iptables, выполните sudo apt-get remove iptables-persistent netfilter-persistent, перезагрузите сервер и запустите команду ещё раз. Установщик откроет в ufw все порты, которые слушают не только на localhost, поэтому базы и панели заранее привяжите к 127.0.0.1"
+}
+
 # Сервер уже готовили раньше — тот же признак, что в server-base.sh: занятые порты и нехватка места
 # обновлению не мешают.
 installed_before() {
-	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e /etc/airlok/dashboard.env || -e /etc/airlok/server.env ]]
+	# Одна строка FIREWALL=off — ещё не установка: её человек пишет сам, когда отказывается от ufw.
+	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e /etc/airlok/dashboard.env ]] || grep -qsvx 'FIREWALL=off' /etc/airlok/server.env
 }
 
 # token_ok — годится ли токен из $token; нет — причина в $token_problem и её код в $token_code. Проверяем до установки, чтобы
@@ -459,6 +511,7 @@ install_mark step preflight
 if ! installed_before; then
 	echo "→ Проверяем сервер"
 	check_resources
+	check_firewall
 	echo "  ✓ ${SERVER_FACTS}"
 fi
 

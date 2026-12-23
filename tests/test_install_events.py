@@ -22,10 +22,10 @@ TOKEN = "airlok_srv_" + "a" * 43
 
 # Таблица из docs/agent-api.md бэкенда (stepReasons в internal/install/event.go): незнакомый шаг или код он отвергнет.
 SETUP = {"docker_snap", "docker_no_compose", "apt_busy", "apt_failed", "docker_start"}
-SYSTEM = {"ufw_failed", "nginx_config", "apt_failed"}
+SYSTEM = {"ufw_failed", "nginx_config", "nginx_conflict", "apt_failed"}
 CONTRACT = {
     "start": {"not_root", "os_unsupported", "bad_option"},
-    "preflight": {"os_version", "low_memory", "low_disk", "ports_busy"},
+    "preflight": {"os_version", "low_memory", "low_disk", "ports_busy", "iptables_rules"},
     "token": {"token_empty", "token_format", "token_rejected", "dashboard_unreachable"},
     "fetch": {"apt_busy", "apt_failed", "github_unreachable", "bad_signature", "dir_not_git"},
     "packages": SETUP, "docker": SETUP,

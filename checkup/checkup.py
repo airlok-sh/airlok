@@ -2016,7 +2016,7 @@ LUA_PART = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|--[^\n]*|[{}]", r
 
 
 def parse_nginx(text):
-    """Дерево настроек nginx. include остаётся как есть: его раскрывает nginx_config."""
+    """Дерево настроек nginx. Файлы из include подставляет nginx_config, сразу после самой строки include."""
     top, words, at = [], [], 0
     stack = [top]
     while at < len(text):
@@ -2089,6 +2089,7 @@ def nginx_config(server, path="/etc/nginx/nginx.conf"):
                 if d.name != "include" or not d.args:
                     result.append(d if d.block is None else d._replace(block=expand(d.block, parents)))
                     continue
+                result.append(d)
                 try:
                     files = expand_path(server, os.path.join(folder, d.args[0]))
                 except Skip as why:
@@ -6010,19 +6011,34 @@ def wrong_docker(server):
                    "Добавить к нему docker compose или взять отдельный сервер. Второй Docker рядом Airlok ставить не станет.")
 
 
+def lost_rules(server, version):
+    """С Ubuntu 24.04 ufw вытесняет пакеты, которые возвращают правила файрвола после перезагрузки."""
+    if version == "22.04" or exists(server, "/etc/airlok/server.env") and "FIREWALL=off" in server.read("/etc/airlok/server.env").split("\n"):
+        return None
+    kept = next((name for name in ("iptables-persistent", "netfilter-persistent") if has_package(server, name)), None)
+    if not kept:
+        return None
+    return blocker("iptables_rules", f"ваши правила файрвола хранит {kept}, а Airlok ставит ufw: вместе они не работают",
+                   "Оставить свои правила: запустить установку с ключом `--no-firewall` и проверить, что порты 80 и 443 открыты. "
+                   "Перейти на ufw: сохранить копию /etc/iptables и удалить пакеты: `apt-get remove iptables-persistent netfilter-persistent` — и перезагрузить сервер.")
+
+
 def nginx_conflict(server):
-    """Airlok сам пишет server_tokens на уровне http, а второй такой строки там nginx не примет. Свою строку установка пропускает, только если нашла чужую в самом nginx.conf."""
-    if not exists(server, "/etc/nginx/nginx.conf") or re.search(r"^\s*server_tokens\s", server.read("/etc/nginx/nginx.conf"), re.M):
+    """Общие настройки сайтов Airlok лежат в conf.d. Папку sites-enabled установка подключит сама, а эту должен читать сам nginx."""
+    if not exists(server, "/etc/nginx/nginx.conf"):
         return None
-    # Оборванная установка оставляет свою строку рядом с чужой.
-    ours = exists(server, "/etc/nginx/conf.d/00-airlok.conf")
-    if sum(d.name == "server_tokens" for http in nginx_config(server).tree if http.name == "http" for d in http.block or ()) <= ours:
+    config = nginx_config(server)
+    ours = "/etc/nginx/conf.d/airlok-log.conf".split("/")
+    masks = [os.path.join("/etc/nginx", d.args[0]).split("/") for http in config.tree if http.name == "http" for d in http.block or () if d.name == "include" and d.args]
+    if any(len(mask) == len(ours) and all(map(fnmatch.fnmatchcase, ours, mask)) for mask in masks):
         return None
-    return blocker("nginx_tokens", "в настройках nginx уже есть строка server_tokens, и вместе со строкой Airlok nginx их не примет",
-                   "Найти её: `grep -rn server_tokens /etc/nginx`. Удалить ту, что стоит вне блоков `server`, и проверить `nginx -t`. Версию nginx Airlok скроет сам.")
+    if config.missed:
+        raise config.missed[0]
+    return blocker("nginx_conflict", "nginx не читает папку /etc/nginx/conf.d, а в ней общие настройки сайтов Airlok",
+                   "Добавить в /etc/nginx/nginx.conf внутри блока `http` строку `include /etc/nginx/conf.d/*.conf;` и проверить `nginx -t`.")
 
 
-def install_warnings(server, version):
+def install_warnings(server):
     def package(name):
         return seems_installed(server, name)
 
@@ -6036,17 +6052,10 @@ def install_warnings(server, version):
         note("unfinished", "Airlok здесь уже ставили, но сервер к дашборду не подключён. Запустить команду установки ещё раз: она доделает остальное.")
     if in_container(server):
         note("container", "Этот сервер сам — контейнер (LXC или OpenVZ). Файрвол и Docker в нём могут не заработать, и тогда установка остановится. Надёжнее сервер с KVM.")
-    # С версии из Ubuntu 24.04 ufw не уживается с этим пакетом, и apt его удаляет.
-    if version != "22.04" and package("iptables-persistent") and not package("ufw"):
-        note("iptables_persistent", "Правила файрвола хранит iptables-persistent, а установка заменит его на ufw. После перезагрузки ваших правил не будет: до установки "
-             "сохранить копию /etc/iptables и решить, какие из них перенести в ufw.")
     if any("firewalld" in " ".join(p.args[:3]) for p in processes(server)):
         note("firewalld", "Работает firewalld, а установка включит рядом ufw. Два файрвола мешают друг другу: оставить один или запретить установке включать ufw ключом `--no-firewall`.")
     if exists(server, "/etc/nginx/nginx.conf"):
         note("nginx_config", "На сервере есть nginx. Если в его настройках ошибка, установка остановится. Проверить заранее: `sudo nginx -t`.")
-        if not exists(server, "/etc/nginx/sites-enabled"):
-            note("nginx_sites", "nginx поставлен не из пакета Ubuntu, и в нём нет папок, куда Airlok кладёт сайты: первая публикация не удастся. До установки создать их: "
-                 "`mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled`, в /etc/nginx/nginx.conf внутри `http` добавить `include /etc/nginx/sites-enabled/*;` и проверить `nginx -t`.")
     if fragile and package("docker.io") and not all(map(package, AIRLOK_PACKAGES + AIRLOK_DOCKER)):
         note("docker_restart", "Вместе с недостающими пакетами может обновиться Docker, и контейнеры остановятся. Чтобы они поднялись сами, заранее включить автозапуск: "
              "`docker update --restart unless-stopped ИМЯ`.")
@@ -6074,6 +6083,8 @@ def install_changes(server):
                "разрешите сами. Отказаться: ключ `--no-firewall` в команде установки.")
     if exists(server, "/etc/nginx/nginx.conf"):
         yield "Добавит в nginx свои настройки рядом с вашими сайтами и скроет его версию. Стандартную страницу nginx уберёт, если вы её не меняли."
+        if not exists(server, "/etc/nginx/sites-enabled"):
+            yield "Заведёт для своих сайтов папку /etc/nginx/sites-enabled и добавит пользователя nginx в группу www-data, чтобы он отдавал загруженные файлы."
     if docker:
         yield "Допишет в настройки Docker предел для журналов и `live-restore`, если вы не задали их сами."
     yield "Включит fail2ban и автоматические обновления безопасности."
@@ -6104,6 +6115,8 @@ def readiness(server):
         # Остальное исчезнет вместе с этой системой, а память останется.
         yield Readiness(blockers=[system] + [b for b in blockers if b["id"] == "low_memory"])
         return
+    release = re.search(r'^VERSION_ID="?([\d.]+)', server.read("/etc/os-release"), re.M)
+    version = release.group(1) if release else ""
     if not exists(server, "/run/systemd/system"):
         blockers.append(blocker("no_systemd", "на сервере не работает systemd, а через него Airlok запускает службы", "Взять обычный сервер с KVM и Ubuntu 24.04."))
     with doubt("порты 80 и 443"):
@@ -6116,13 +6129,14 @@ def readiness(server):
     if has_kubernetes(server):
         blockers.append(blocker("kubernetes", "на сервере работает Kubernetes: порты 80 и 443 обычно держит он, а файрвол и Docker, которые ставит Airlok, оборвут его работу",
                                 "Взять для Airlok отдельный сервер."))
+    with doubt("не пропадут ли правила файрвола"):
+        blockers += filter(None, [lost_rules(server, version)])
     with doubt("настройки nginx"):
         blockers += filter(None, [nginx_conflict(server)])
     with doubt("свободна ли папка /opt/airlok"):
         if exists(server, "/opt/airlok") and ".git" not in (server.names("/opt/airlok") or [".git"]):
             blockers.append(blocker("dir_not_git", "папка /opt/airlok уже занята", "Посмотреть, что в ней, и переименовать: `mv /opt/airlok /opt/airlok.old`."))
-    release = re.search(r'^VERSION_ID="?([\d.]+)', server.read("/etc/os-release"), re.M)
-    yield Readiness(blockers=blockers, warnings=install_warnings(server, release.group(1) if release else ""), changes=list(install_changes(server)), unchecked=unchecked)
+    yield Readiness(blockers=blockers, warnings=install_warnings(server), changes=list(install_changes(server)), unchecked=unchecked)
 
 
 # Опись: что на сервере работает и что с чем связано.

@@ -12,6 +12,7 @@ speed.js (копия internal/edge/speed.js), сам его отдаёт и са
 сниппеты nginx, а если nginx не принял конфиг — возвращает файлы как были.
 """
 import bisect
+import fcntl
 import glob
 import hashlib
 import json
@@ -23,6 +24,8 @@ import sys
 import urllib.parse
 
 NGINX_DIR = "/etc/nginx"
+# Тот же замок, что nginx_lock в lib.sh.
+NGINX_LOCK = "/run/airlok-nginx.lock"
 SHARE_DIR = "/usr/share/airlok"
 LOG_DIR = "/var/log/nginx"
 SCRIPT_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "speed.js")
@@ -253,7 +256,17 @@ class Changes:
 
 def apply(apps, run=subprocess.run):
     """Включает замер у приложений apps и выключает у остальных. True — nginx перечитал
-    конфиг, False — изменений нет или nginx их не принял (тогда всё возвращено)."""
+    конфиг, False — изменений нет, nginx их не принял (тогда всё возвращено) или его сайты сейчас
+    правит другой рецепт: тогда замер подождёт следующей минуты."""
+    with open(NGINX_LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return apply_locked(apps, run)
+
+
+def apply_locked(apps, run):
     sites = {}
     for path in glob.glob(os.path.join(NGINX_DIR, "sites-available", "airlok-*.conf")):
         m = SITE_NAME.match(os.path.basename(path))

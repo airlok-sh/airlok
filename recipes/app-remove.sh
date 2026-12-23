@@ -81,9 +81,13 @@ remove_site() {
 		ok "сайт ${domain:-$NAME} снят"
 	fi
 	rm -f "/etc/ssl/airlok/${NAME}.crt" "/etc/ssl/airlok/${NAME}.key"
-	# Сертификат одного домена: домен двух сайтов сразу app-deploy.sh не допускает.
 	if [[ $domain =~ $DOMAIN_RE && -e /etc/letsencrypt/renewal/${domain}.conf ]] && command -v certbot >/dev/null; then
-		if certbot delete --cert-name "$domain" --non-interactive >/dev/null 2>&1; then
+		# Домен мог перейти другому приложению или сайту человека вместе с сертификатом: без него nginx при следующем
+		# запуске не поднял бы ни одного сайта.
+		local dump
+		if ! dump=$(nginx -T 2>/dev/null) || [[ $dump == *"/etc/letsencrypt/live/${domain}/"* ]]; then
+			note "сертификат Let's Encrypt для ${domain} оставлен: им пользуется другой сайт nginx"
+		elif certbot delete --cert-name "$domain" --non-interactive >/dev/null 2>&1; then
 			ok "сертификат Let's Encrypt для ${domain} удалён"
 		else
 			note "сертификат Let's Encrypt для ${domain} не удалился: certbot будет пытаться его продлить"

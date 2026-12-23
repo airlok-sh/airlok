@@ -1868,7 +1868,7 @@ LUA_PART = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|--[^\n]*|[{}]", r
 
 
 def parse_nginx(text):
-    """Дерево настроек nginx. include остаётся как есть: его раскрывает nginx_config."""
+    """Дерево настроек nginx. Файлы из include подставляет nginx_config, сразу после самой строки include."""
     top, words, at = [], [], 0
     stack = [top]
     while at < len(text):
@@ -1941,6 +1941,7 @@ def nginx_config(server, path="/etc/nginx/nginx.conf"):
                 if d.name != "include" or not d.args:
                     result.append(d if d.block is None else d._replace(block=expand(d.block, parents)))
                     continue
+                result.append(d)
                 try:
                     files = expand_path(server, os.path.join(folder, d.args[0]))
                 except Skip as why:
@@ -5833,6 +5834,21 @@ def lost_rules(server, version):
                    "Перейти на ufw: сохранить копию /etc/iptables и удалить пакеты: `apt-get remove iptables-persistent netfilter-persistent` — и перезагрузить сервер.")
 
 
+def nginx_conflict(server):
+    """Общие настройки сайтов Airlok лежат в conf.d. Папку sites-enabled установка подключит сама, а эту должен читать сам nginx."""
+    if not exists(server, "/etc/nginx/nginx.conf"):
+        return None
+    config = nginx_config(server)
+    ours = "/etc/nginx/conf.d/airlok-log.conf".split("/")
+    masks = [os.path.join("/etc/nginx", d.args[0]).split("/") for http in config.tree if http.name == "http" for d in http.block or () if d.name == "include" and d.args]
+    if any(len(mask) == len(ours) and all(map(fnmatch.fnmatchcase, ours, mask)) for mask in masks):
+        return None
+    if config.missed:
+        raise config.missed[0]
+    return blocker("nginx_conflict", "nginx не читает папку /etc/nginx/conf.d, а в ней общие настройки сайтов Airlok",
+                   "Добавить в /etc/nginx/nginx.conf внутри блока `http` строку `include /etc/nginx/conf.d/*.conf;` и проверить `nginx -t`.")
+
+
 def install_warnings(server):
     def package(name):
         return seems_installed(server, name)
@@ -5851,9 +5867,6 @@ def install_warnings(server):
         note("firewalld", "Работает firewalld, а установка включит рядом ufw. Два файрвола мешают друг другу: оставить один или запретить установке включать ufw ключом `--no-firewall`.")
     if exists(server, "/etc/nginx/nginx.conf"):
         note("nginx_config", "На сервере есть nginx. Если в его настройках ошибка, установка остановится. Проверить заранее: `sudo nginx -t`.")
-        if not exists(server, "/etc/nginx/sites-enabled"):
-            note("nginx_sites", "nginx поставлен не из пакета Ubuntu, и в нём нет папок, куда Airlok кладёт сайты: первая публикация не удастся. До установки создать их: "
-                 "`mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled`, в /etc/nginx/nginx.conf внутри `http` добавить `include /etc/nginx/sites-enabled/*;` и проверить `nginx -t`.")
     if fragile and package("docker.io") and not all(map(package, AIRLOK_PACKAGES + AIRLOK_DOCKER)):
         note("docker_restart", "Вместе с недостающими пакетами может обновиться Docker, и контейнеры остановятся. Чтобы они поднялись сами, заранее включить автозапуск: "
              "`docker update --restart unless-stopped ИМЯ`.")
@@ -5881,6 +5894,8 @@ def install_changes(server):
                "разрешите сами. Отказаться: ключ `--no-firewall` в команде установки.")
     if exists(server, "/etc/nginx/nginx.conf"):
         yield "Добавит в nginx свои настройки рядом с вашими сайтами и скроет его версию. Стандартную страницу nginx уберёт, если вы её не меняли."
+        if not exists(server, "/etc/nginx/sites-enabled"):
+            yield "Заведёт для своих сайтов папку /etc/nginx/sites-enabled и добавит пользователя nginx в группу www-data, чтобы он отдавал загруженные файлы."
     if docker:
         yield "Допишет в настройки Docker предел для журналов и `live-restore`, если вы не задали их сами."
     yield "Включит fail2ban и автоматические обновления безопасности."
@@ -5927,6 +5942,8 @@ def readiness(server):
                                 "Взять для Airlok отдельный сервер."))
     with doubt("не пропадут ли правила файрвола"):
         blockers += filter(None, [lost_rules(server, version)])
+    with doubt("настройки nginx"):
+        blockers += filter(None, [nginx_conflict(server)])
     with doubt("свободна ли папка /opt/airlok"):
         if exists(server, "/opt/airlok") and ".git" not in (server.names("/opt/airlok") or [".git"]):
             blockers.append(blocker("dir_not_git", "папка /opt/airlok уже занята", "Посмотреть, что в ней, и переименовать: `mv /opt/airlok /opt/airlok.old`."))

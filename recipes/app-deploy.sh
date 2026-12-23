@@ -1385,8 +1385,10 @@ issue_certificate() {
 # Два сайта с одним server_name nginx принимает лишь с предупреждением и отдаёт домен первому
 # по алфавиту: выкатка прошла бы успешно, а по адресу открывалось бы другое приложение.
 ensure_domain_free() {
-	local own=/etc/nginx/sites-enabled/airlok-${APP_NAME}.conf conf owner
-	for conf in /etc/nginx/sites-enabled/*; do
+	local own=/etc/nginx/sites-enabled/airlok-${APP_NAME}.conf conf owner files=(/etc/nginx/sites-enabled/*)
+	# У nginx с nginx.org сайты человека лежат в conf.d. Уже опубликованному сайту они не мешали, его не останавливаем.
+	[[ -e $own ]] || files+=(/etc/nginx/conf.d/*.conf)
+	for conf in "${files[@]}"; do
 		[[ -f $conf && $conf != "$own" ]] || continue
 		awk -v d="$APP_DOMAIN" '$1 == "server_name" {
 			for (i = 2; i <= NF; i++) { n = tolower($i); sub(/;$/, "", n); if (n == d) found = 1 }

@@ -16,7 +16,7 @@ import checkup  # noqa: E402
 from checkup import Evidence, Finding, Skip, Space  # noqa: E402
 
 MB = 2 ** 20
-NGINX = {"/etc/nginx/nginx.conf": "http { }"}
+NGINX = {"/etc/nginx/nginx.conf": "http { include /etc/nginx/conf.d/*.conf; }"}
 
 
 def recipe(name):
@@ -135,6 +135,16 @@ class ConnectTest(FindingsTest):
             self.assertEqual(list(self.warnings(ReadyServer(there=[path]))), ["unfinished"], "установка оборвалась на полпути")
             self.assertFalse(self.last["connect"]["installed"])
 
+    def test_nginx_must_read_our_folder(self):
+        def seen(main, **more):
+            texts = {"/etc/nginx/nginx.conf": main, "/etc/nginx/conf.d/hard.conf": "server_tokens off;"}
+            texts.update({"/etc/nginx/" + name.replace("_", "."): text for name, text in more.items()})
+            return list(self.blockers(ReadyServer(texts=texts, there=list(texts))))
+        for main in ("http { include /etc/nginx/conf.d/*.conf; }", "http { include conf.d/*; }", "http { include http.conf; }"):
+            self.assertEqual(seen(main, http_conf="include /etc/nginx/conf.d/*.conf;"), [], main)
+        for main in ("http { }", "http { include /etc/nginx/conf.d/hard.conf; }", "http { include /etc/nginx/*.conf; }", "http { server { include /etc/nginx/conf.d/*.conf; } }", "include /etc/nginx/conf.d/*.conf;"):
+            self.assertEqual(seen(main), ["nginx_conflict"], main)
+
     def test_rules_of_the_person(self):
         for name in ("iptables-persistent", "netfilter-persistent"):
             found = self.connect(ReadyServer(packages=[name], docker=False))
@@ -177,8 +187,9 @@ class ConnectTest(FindingsTest):
         self.assertEqual(self.warnings(ReadyServer([steady], packages=["docker.io"])), {}, "поднимется сам")
         self.assertEqual(self.warnings(ReadyServer([busy], packages=[*checkup.AIRLOK_DOCKER, *checkup.AIRLOK_PACKAGES])), {}, "ставить нечего, и Docker не обновится")
 
-        foreign = self.warnings(ReadyServer(there=["/etc/nginx/nginx.conf"], texts=NGINX))
-        self.assertEqual(list(foreign), ["nginx_config", "nginx_sites"])
+        foreign = self.connect(ReadyServer(there=["/etc/nginx/nginx.conf"], texts=NGINX))
+        self.assertTrue(foreign["ready"], "папку для сайтов установка заведёт сама")
+        self.assertIn("sites-enabled", " ".join(foreign["changes"]))
 
     def test_changes(self):
         clean = " ".join(self.connect(ReadyServer(swap=0))["changes"])
@@ -201,7 +212,7 @@ class RecipesTest(FindingsTest):
     CODES = {
         "start/os_unsupported": "os", "preflight/os_version": "os", "preflight/low_memory": "low_memory", "preflight/low_disk": "low_disk", "preflight/ports_busy": "ports_busy",
         "docker_no_compose": "docker_no_compose", "docker_snap": "docker_snap", "dir_not_git": "dir_not_git",
-        "preflight/iptables_rules": "iptables_rules", "nginx_conflict": None,
+        "preflight/iptables_rules": "iptables_rules", "nginx_conflict": "nginx_conflict",
         # Ошибки в настройках nginx видит только он сам, а при проверке он пишет на диск: об этом предупреждаем.
         "nginx_config": None,
         # Так бывает на OpenVZ и LXC: об этом предупреждаем.
@@ -225,6 +236,7 @@ class RecipesTest(FindingsTest):
         self.assertEqual(found, set(self.CODES), "у установки появилась или пропала причина остановиться: решите, видит ли её осмотр")
         named = set(re.findall(r'(?:blocker\(|yield blocker\()"(\w+)"', test_checkup.SourceTest.SOURCE))
         self.assertEqual(named, set(filter(None, self.CODES.values())) | self.OWN)
+        self.assertIn("nginx не читает папку /etc/nginx/conf.d", SERVER_BASE)
 
     def refusal(self, names, run, **env):
         """На чём остановился бы рецепт: настоящие функции, подставной сервер."""

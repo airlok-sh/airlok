@@ -90,6 +90,8 @@ ORDER = ("malware", "admins.second_root", "ssh.empty", "port.docker_api", "port.
 INVENTORY = ("containers", "compose", "pm2", "services", "sites", "cron", "databases")
 # Эти разделы появляются в отчёте, только когда их попросили через --only.
 ASKED_INVENTORY = ("facts", "ports", "packages", "updates", "disk", "details", "log")
+# Эти списки целиком кладут в отчёт то, из чего опись берёт только своё.
+INVENTORY_LISTS = {"list_containers", "list_schedule", "list_services"}
 REASONS = {
     "no_root": "нужен root, запустите через sudo",
     "timeout": "не успели",
@@ -189,6 +191,8 @@ def choose(only, subject):
     names = list(dict.fromkeys(only.split(",")))
     if not set(names) <= set(known):
         raise ValueError("нет такой проверки, есть: " + ", ".join(sorted(known)))
+    if "inventory" in names and set(names) & INVENTORY_LISTS:
+        raise ValueError("inventory — отдельно от " + ", ".join(sorted(INVENTORY_LISTS)) + ": строки в отчёте повторились бы")
     chosen = [known[name] for name in names]
     if any(bool(c.about) != bool(subject) for c in chosen):
         raise ValueError("; ".join(f"{c.name} -- {c.about}" if c.about else f"{c.name} — без уточнения" for c in chosen))
@@ -900,6 +904,11 @@ class Server:
         # Секунда в запасе: иначе срок выйдет раньше, чем мы отдадим то, что успели посчитать.
         return measure(point, self.mounts(), self.left() - 1)
 
+    def weigh(self, folder, seconds):
+        """Сколько места занимает папка. None — за это время посчитали не всё."""
+        sizes, _, complete = self.access(folder, lambda: measure(folder, self.mounts(), min(seconds, self.left() - 1), depth=0))
+        return sizes[folder] if complete else None
+
 
 NO_HOST = {"os": "", "os_version": "", "mem_total_mb": 0, "disk_free_mb": 0}
 
@@ -1128,7 +1137,9 @@ def assemble(events, is_root, duration_ms, max_items=MAX_ITEMS):
     for section, total in report["inventory_total"].items():
         details = [f"{section}: показано {max_items} из {total}"] if total > max_items else []
         details += [f"{section}: внутри строк показаны первые {MAX_ITEMS}"] if section in cut else []
-        report["skipped"] += [{"check": "inventory", "title": "Опись", "reason": "error", "detail": detail} for detail in details]
+        report["skipped"] += [{"check": "inventory", "title": "Опись сервера", "reason": "error", "detail": detail} for detail in details]
+    if any(skip["check"] == "inventory" for skip in report["skipped"]):
+        report["checked"] = [done for done in report["checked"] if done["check"] != "inventory"]
     report["summary"] = {level: sum(f["level"] == level for f in report["findings"]) for level in LEVELS}
     report["summary"]["skipped"] = len(report["skipped"])
     return report
@@ -1175,6 +1186,119 @@ def render_connect(connect, say):
         for change in connect["changes"]:
             say(change, "  - ", "    ")
         say("Осмотр не ходит в сеть, поэтому не знает, открываются ли с сервера github.com и app.airlok.ru. Без них установка остановится.", "  ")
+
+
+def counted(number, one, few, many):
+    """3 сайта, 5 сайтов, 21 сайт."""
+    form = one if number % 10 == 1 and number % 100 != 11 else few if number % 10 in (2, 3, 4) and number % 100 not in (12, 13, 14) else many
+    return f"{number} {form}"
+
+
+def joined(*parts):
+    return ", ".join(filter(None, parts))
+
+
+def port_words(numbers):
+    return (f"порт {numbers[0]}" if len(numbers) == 1 else "порты " + ", ".join(map(str, numbers))) if numbers else ""
+
+
+WHO = {"container": "контейнер", "pm2": "приложение pm2", "service": "служба", "process": "программа"}
+
+
+def lead_words(lead, stopped):
+    """Куда ведёт сайт или часть его адресов."""
+    kind, name, port = lead["kind"], lead["name"], port_words([lead["port"]] if lead["port"] else [])
+    if kind in WHO:
+        who = f"{WHO[kind]} {name}" if name else "одно из приложений pm2"
+        words = joined(who + (f" из {lead['folder']}" if lead["folder"] else ""), port, "сейчас остановлен" if kind == "container" and name in stopped else "")
+    elif kind in ("folder", "redirect", "outside"):
+        words = {"folder": "файлы из " + lead["folder"], "redirect": "переводит на " + name, "outside": "передаёт запросы на " + name}[kind]
+    else:
+        words = joined(name or port, "там никто не отвечает" if kind == "nobody" else "кто отвечает, не видно")
+    # Регулярное выражение вместо адреса человеку ничего не скажет.
+    return f"{lead['path']}: {words}" if re.fullmatch(r"/[\w./-]+", lead["path"]) else words
+
+
+def site_line(site, stopped):
+    names = ", ".join(site["names"][:3]) + (f" и ещё {len(site['names']) - 3}" if len(site["names"]) > 3 else "")
+    # Сначала главная страница, потом программы, потом папки с картинками.
+    leads = sorted(site["leads"], key=lambda lead: (lead["path"] != "/", lead["kind"] == "folder"))
+    words = [lead_words(lead, stopped) for lead in leads[:3]] + ([f"и ещё {len(leads) - 3}"] if len(leads) > 3 else [])
+    https = {True: "HTTPS есть", False: "без HTTPS"}.get(site["https"], "есть ли HTTPS, отсюда не видно")
+    return (names or joined("без домена", port_words(site["ports"]))) + " — " + "; ".join([*(words or ["куда ведёт, не видно"]), https, *([] if site["public"] else ["снаружи не открыт"])])
+
+
+def container_line(container):
+    state = {"restarting": "перезапускается", "paused": "на паузе"}.get(container["state"], "")
+    return f"{container['name']} — " + joined(container["image"], port_words(container.get("ports")), state, "не проходит свою проверку" if container.get("health") == "unhealthy" else "")
+
+
+def pm2_line(app):
+    return f"{app['name']} — " + joined("работает" if app["running"] else "остановлено", f"процессов: {app['processes']}" if app["processes"] > 1 else "", port_words(app["ports"]))
+
+
+def database_line(base):
+    size, inside = "сколько занимает, не узнали", ""
+    if base["size"] is not None:
+        size = amount(base["size"]) if base["size"] >= 2 ** 20 else "меньше 1 МБ"
+        inside = "данные внутри самого контейнера" if base["where"] == "container" and not base["path"] else ""
+    where = {"container": f"контейнер {base['name']}", "file": base["path"]}.get(base["where"], "на самом сервере")
+    return f"{base['kind']} — " + joined(where, "" if base["kind"] == NO_DISK else size, inside)
+
+
+def service_line(service):
+    state = "упала" if service["state"] == "failed" else "работает" if service["state"] == "active" else "перезапускается"
+    return f"{service['name']} — " + joined(state, port_words(service.get("ports")))
+
+
+# Почему задание из списка само не запустится.
+IDLE = {
+    "name": "cron пропускает файлы с точкой в имени", "mode": "у файла не те права или владелец", "newline": "последняя строка файла не закончена",
+    "shebang": "в скрипте нет первой строки #!/bin/sh", "when": "cron не понимает время", "user": "нет такого пользователя", "line": "в файле есть строка с ошибкой",
+    "crontab": "cron не читает /etc/crontab", "cron": "cron не работает", "never": "такого дня не бывает", "file": "в файле таймера ошибка",
+    "off": "таймер выключен", "service": "нет службы, которую он запускает",
+}
+
+
+def schedule_line(job):
+    if job["broken"]:
+        when = "не запустится: " + IDLE.get(job["broken"], "причина не ясна")
+    elif job["next"]:
+        when = "следующий запуск " + time.strftime("%d.%m в %H:%M", time.localtime(job["next"]))
+    else:
+        when = "при загрузке сервера" if "@reboot" in job["when"] else "когда запустится, не видно"
+    return f"{job['name']} — " + joined(when, "прошлый раз с ошибкой" if job["failed"] else "")
+
+
+def inventory_words(inventory, sites):
+    """Что на сервере работает: одна строка с числами и группы — название, по строке на каждую вещь, сколько их и сколько стоит без дела.
+
+    Службы и задания из пакетов человеку здесь ни к чему: они в JSON. sites — сколько всего сайтов: в описи бывают не все.
+    """
+    own = {section: [item for item in inventory[section] if item.get("origin") == "manual"] for section in ("services", "cron")}
+    boxes, apps = inventory["containers"], inventory["pm2"]
+    up = [c for c in boxes if c.get("state") in ("running", "restarting", "paused")]
+    stopped = {c["name"] for c in boxes if c not in up}
+    bases = [base for base in inventory["databases"] if base["live"]]
+    # Служба, которую запускает таймер, между запусками стоит: о ней скажет сам таймер.
+    services = sorted((s for s in own["services"] if s["state"] in ("active", "failed", "activating")), key=lambda s: s["state"] != "failed")
+    jobs = sorted(own["cron"], key=lambda job: (not job["broken"], job["next"] or float("inf")))
+    numbers = [
+        (sites, "сайт", "сайта", "сайтов"), (len(up), "контейнер", "контейнера", "контейнеров"),
+        (sum(app["running"] for app in apps), "приложение pm2", "приложения pm2", "приложений pm2"),
+        (sum(s["state"] == "active" for s in services), "своя служба", "свои службы", "своих служб"),
+        (sum(not job["broken"] for job in jobs), "задание по расписанию", "задания по расписанию", "заданий по расписанию"),
+    ]
+    words = [counted(*row) for row in numbers if row[0]]
+    kinds = list(dict.fromkeys(base["kind"] for base in bases))
+    if bases:
+        words.insert(bool(sites) + bool(up), f"база {kinds[0]}" if len(bases) == 1 else counted(len(bases), "база", "базы", "баз") + f" ({', '.join(kinds)})")
+    groups = (
+        ("Сайты", [site_line(site, stopped) for site in inventory["sites"]], sites, 0), ("Контейнеры", [container_line(c) for c in up], len(up), len(stopped)),
+        ("Базы", [database_line(base) for base in bases], len(bases), 0),
+        ("Приложения pm2", [pm2_line(app) for app in sorted(apps, key=lambda app: not app["running"])], len(apps), 0),
+        ("Свои службы", [service_line(s) for s in services], len(services), 0), ("По расписанию", [schedule_line(job) for job in jobs], len(jobs), 0))
+    return f"На сервере работает: {', '.join(words)}." if words else "Из своего на сервере сейчас ничего не работает.", [group for group in groups if group[1] or group[3]]
 
 
 def render(report, width=80, color=False):
@@ -1240,6 +1364,20 @@ def render(report, width=80, color=False):
             lines.append("")
             say(q["text"], "  ? ", "    ")
             show(q["evidence"], q["evidence_total"])
+    summary_words, groups = inventory_words(report["inventory"], report["inventory_total"].get("sites", 0))
+    if groups:
+        lines.append("")
+        say("ОПИСЬ СЕРВЕРА", code=1)
+        say(summary_words, "  ")
+        for title, rows, total, idle in groups:
+            say(f"{title}:", "  ")
+            for row in rows[:SHOWN_EVIDENCE]:
+                quote(row)
+            if total > SHOWN_EVIDENCE:
+                say(f"и ещё {total - SHOWN_EVIDENCE}", "     ")
+            if idle:
+                say(f"остановлены: {idle}", "     ")
+        say("Папки, службы из пакетов и остальные подробности — в отчёте с ключом `--json`.", "  ", code=2)
     if report["skipped"]:
         lines.append("")
         say("НЕ ПРОВЕРЕНО", code=1)
@@ -1721,6 +1859,8 @@ class Database(NamedTuple):
     names: tuple = ()
     # Уверены ли, что внутри данные человека.
     sure: bool = True
+    # Когда в неё писали последний раз: знаем только про файлы SQLite.
+    written: Optional[int] = None
 
 
 def holds_data(server, process, kind):
@@ -1777,7 +1917,7 @@ def sqlite_files(server, found):
                 picked.append((turns[os.path.dirname(f.path)], f.path, last))
     for _, path, last in sorted(picked):
         sure = bool(OWN_DATA.match(path)) and last > time.time() - SQLITE_LIVE_DAYS * DAY
-        yield Database("sqlite", Evidence("file", path, detail=f"SQLite, запись {day(last)}"), (path,), sure)
+        yield Database("sqlite", Evidence("file", path, detail=f"SQLite, запись {day(last)}"), (path,), sure, int(last))
 
 
 def mentions(job, names):
@@ -2034,9 +2174,21 @@ class Web(NamedTuple):
     folder: str
     sites: List[Site]
     tree: list
+    # Файлы настроек, которые не прочитали.
     missed: List[Skip]
     # От чьего имени nginx читает файлы.
     uid: Optional[int]
+    # Кто ещё отвечает посетителям.
+    others: tuple = ()
+
+    @property
+    def gaps(self):
+        """О каких сайтах мы не знаем."""
+        return unparsed(self.others) + self.missed
+
+
+def unparsed(others):
+    return [Skip("error", "их настройки пока не разбираем: " + ", ".join(sorted(others)))] if others else []
 
 
 OTHER_WEB = {"apache2", "httpd", "caddy", "traefik", "haproxy", "openresty", "angie", "litespeed", "lshttpd"}
@@ -2075,14 +2227,13 @@ def web(server):
                 name = min(sock.programs, key=lambda p: p[1], default=("",))[0]
                 if sock.proto == "tcp" and sock.port in (80, 443) and name and name != "nginx" and not OTHER_WEB & set(name.split()) and not (name == "docker-proxy" and others):
                     others.add("контейнер" if name == "docker-proxy" else name)
-        missed = [Skip("error", "их настройки пока не разбираем: " + ", ".join(sorted(others)))] if others else []
-        folder, sites, tree = "/etc/nginx", [], []
+        folder, sites, tree, missed = "/etc/nginx", [], [], []
         given = [re.search(r" -c (/\S+)", " ".join(process.args)) for process in masters]
         for path in sorted({path.group(1) if path else "/etc/nginx/nginx.conf" for path in given}):
             config = nginx_config(server, path)
             folder, tree = config.folder, tree + config.tree
             missed += config.missed
-        return Web(folder, nginx_sites(tree), tree, missed, uid)
+        return Web(folder, nginx_sites(tree), tree, missed, uid, tuple(others))
     return server.once("web", load)
 
 
@@ -2178,6 +2329,11 @@ def behind_proxy(tree):
     return any(d.name in ("real_ip_header", "set_real_ip_from") or "$http_cf_connecting_ip" in d.args for d in everything(tree))
 
 
+def https_elsewhere(server, site_list, tree):
+    """Похоже ли, что за HTTPS отвечает не nginx, а другая программа или Cloudflare перед ним."""
+    return behind_proxy(tree) or port_busy(server, 443) and not any(x.port == "443" and x.tls for site in site_list for x in site.listens)
+
+
 def unprotected_sites(server, site_list, tree):
     """Сайты, у которых нет HTTPS, и те, где он есть, но с http:// на него не переводят."""
     secured = {name for site in site_list for name in site.names if any(x.tls and x.public for x in site.listens)}
@@ -2189,8 +2345,7 @@ def unprotected_sites(server, site_list, tree):
             for name in filter(is_domain, site.names):
                 (loose if covers(name, secured) else bare)[name] = Evidence("site", name)
     if bare:
-        elsewhere = port_busy(server, 443) and not any(x.port == "443" and x.tls for site in site_list for x in site.listens)
-        if elsewhere or behind_proxy(tree):
+        if https_elsewhere(server, site_list, tree):
             yield Question("web.https_elsewhere", "В nginx у этих сайтов нет HTTPS, но похоже, что перед ним стоит другая программа или Cloudflare. "
                            "Открываются ли они по https:// без предупреждений?", list(bare.values()))
         else:
@@ -2252,7 +2407,7 @@ def renewal(server, names):
 @check("sites", "HTTPS и сертификаты")
 def sites_https(server):
     known = web(server)
-    yield from known.missed
+    yield from known.gaps
     yield from unprotected_sites(server, known.sites, known.tree)
     now, soon, own, names = time.time(), [], [], []
     for found in certificates(server, known.folder, known.sites):
@@ -2463,7 +2618,7 @@ def is_private_file(path, name, is_dir):
 @check("web_files", "Закрытые файлы в папке сайта", wants=is_private_file)
 def private_files_in_web(server, found):
     known = web(server)
-    yield from known.missed
+    yield from known.gaps
     git, unsure = [], []
     # Файлы .sql и .db есть в каждой CMS, и трогать их нельзя: нужны только копии и базы, с которыми работают.
     live = {d.names[0] for d in sqlite_files(server, found) if d.sure}
@@ -5968,6 +6123,665 @@ def readiness(server):
             blockers.append(blocker("dir_not_git", "папка /opt/airlok уже занята", "Посмотреть, что в ней, и переименовать: `mv /opt/airlok /opt/airlok.old`."))
     release = re.search(r'^VERSION_ID="?([\d.]+)', server.read("/etc/os-release"), re.M)
     yield Readiness(blockers=blockers, warnings=install_warnings(server, release.group(1) if release else ""), changes=list(install_changes(server)), unchecked=unchecked)
+
+
+# Опись: что на сервере работает и что с чем связано.
+
+class Lead(NamedTuple):
+    """Куда веб-сервер отдаёт посетителей."""
+    # Начало адреса на сайте или выражение из location.
+    path: str
+    # container, pm2, service, process — кто отвечает; folder — файлы из папки; redirect — другой сайт; outside — адрес, которого
+    # на этом сервере не нашли; nobody — порт никто не слушает; unknown — отсюда не видно.
+    kind: str
+    name: str = ""
+    # Порт на сервере, а если веб-сервер ходит прямо в контейнер — порт внутри контейнера.
+    port: Optional[int] = None
+    # Папка с файлами или та, откуда запустили программу, у которой нет ни контейнера, ни pm2, ни службы.
+    folder: str = ""
+
+
+def dicts(value):
+    """Словари из списка. В чужом файле на его месте бывает что угодно."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def texts(value):
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def box_name(container):
+    return container.get("Name", "").lstrip("/")
+
+
+def short_name(process):
+    """Имя программы без папки и без того, что она дописала к нему сама: redis-server 127.0.0.1:6379."""
+    return os.path.basename(process.args[0].split(" ")[0]).rstrip(":")
+
+
+def parents(server):
+    """Кто кого запустил: номер процесса → номер родителя."""
+    def load():
+        found = {}
+        for process in processes(server):
+            with contextlib.suppress(Skip, IndexError):
+                found[process.pid] = server.read(f"/proc/{process.pid}/stat").rpartition(")")[2].split()[1]
+        return found
+    return server.once("parents", load)
+
+
+PM2_DAEMON = re.compile(r"PM2 v\S+: God Daemon(?: \((/[^()]*)\))?")
+
+
+class Pm2App(NamedTuple):
+    name: str
+    user: str
+    folder: str
+    # В кластере процессов несколько, у остановленного нет ни одного.
+    pids: tuple
+    # Записано ли через pm2 save: остальное после перезагрузки не поднимется.
+    saved: bool
+    daemon: str
+    # None — не узнали.
+    cluster: Optional[bool]
+
+
+def pm2_saved(server, home):
+    """Что записали через pm2 save: имя → папка и режим. Рядом в файле переменные и аргументы приложений: их не берём."""
+    try:
+        # В файле список, а load_json отдаёт только словарь.
+        listed = load_json('{"apps": %s}' % read_local(server, home + "/dump.pm2"))
+    except Skip as why:
+        if why.reason != "absent":
+            raise
+        return {}
+    if listed is None:
+        raise Skip("error", f"{home}/dump.pm2: не разобрали")
+    return {str(app.get("name", "")): (str(app.get("pm_cwd", "")), app.get("exec_mode")) for app in dicts(listed.get("apps"))}
+
+
+class Pm2(NamedTuple):
+    apps: List[Pm2App]
+    # Номера его главных процессов.
+    daemons: List[str]
+    missed: List[Skip]
+
+
+def pm2(server):
+    """Приложения pm2. Его самого не зовём: он пишет на диск, а если не работал, то и запускается."""
+    def load():
+        people, apps, daemons, missed = {}, [], [], []
+        with contextlib.suppress(Skip):
+            people = {user.uid: user for user in users(server)}
+        for daemon in processes(server):
+            title = PM2_DAEMON.match(daemon.args[0])
+            # pm2 внутри контейнера — дело самого контейнера.
+            if not title or container_id(server, daemon.pid):
+                continue
+            daemons.append(daemon.pid)
+            user = people.get(owner_of(server, daemon.pid))
+            try:
+                home = server.real(title.group(1) or (user.home if user else "/root") + "/.pm2")
+                saved, files = pm2_saved(server, home), server.names(home + "/pids")
+            except Skip as why:
+                missed.append(why)
+                continue
+            children = {p.pid for p in processes(server) if parents(server).get(p.pid) == daemon.pid and f"{home}/modules/" not in " ".join(p.args[:2])}
+            # В имени файла pm2 меняет необычные знаки на дефис.
+            labels, running = {re.sub(r"[^a-zA-Z0-9\\.-]", "-", name): name for name in saved}, {}
+            for file in files:
+                label = re.fullmatch(r"(.+)-\d+\.pid", file)
+                with contextlib.suppress(Skip):
+                    pid = server.read(f"{home}/pids/{file}", 64).strip() if label else ""
+                    if pid in children:
+                        running.setdefault(labels.get(label.group(1), label.group(1)), []).append(pid)
+            if children - {pid for pids in running.values() for pid in pids}:
+                missed.append(Skip("error", "как называются некоторые приложения"))
+            for name in sorted({*saved, *running}):
+                (folder, mode), pids = saved.get(name, ("", None)), tuple(running.get(name, ()))
+                with contextlib.suppress(Skip):
+                    folder = working_folder(server, pids[0])[0] if pids else folder
+                apps.append(Pm2App(name, user.name if user else "", folder, pids, name in saved, daemon.pid, None if mode is None else mode == "cluster_mode"))
+        return Pm2(apps, daemons, missed)
+    return server.once("pm2", load)
+
+
+def pm2_app(server, pid):
+    """Приложение pm2, в котором работает процесс. Не из pm2 — None, какое именно, не видно — пустая строка."""
+    known = pm2(server)
+    # npm start запускает оболочку, а та — сам сервер.
+    for _ in range(20 if known.daemons else 0):
+        for app in known.apps:
+            if pid in app.pids:
+                return app.name
+        if pid in known.daemons:
+            # Порт кластера держит сам pm2. Чей он, понятно, только если такое приложение одно.
+            shared = [app.name for app in known.apps if app.daemon == pid and app.pids and app.cluster is not False]
+            return shared[0] if len(shared) == 1 else ""
+        pid = parents(server).get(pid)
+    return None
+
+
+# Отсюда запускают что угодно: программа работает сама по себе, а не как часть такой службы.
+STARTERS = re.compile(r"(?:user@\d+|crond?|sshd?|supervisord?)\.service")
+
+
+def unit_of(server, pid):
+    """Служба systemd, в которой работает процесс. У запущенного из терминала её нет."""
+    with contextlib.suppress(Skip):
+        found = re.findall(r"[^/\n]+\.service(?=/|$)", server.read(f"/proc/{pid}/cgroup"), re.M)
+        return found[-1] if found and not STARTERS.fullmatch(found[-1]) else ""
+    return ""
+
+
+def answering(server, pid, path="", port=None):
+    """Чей это процесс: контейнера, приложения pm2, службы или ничей."""
+    number = container_id(server, pid)
+    if number:
+        return Lead(path, "container", container_name(server, number).partition(":")[2], port)
+    app = pm2_app(server, pid)
+    if app is not None:
+        return Lead(path, "pm2", app, port)
+    unit = unit_of(server, pid)
+    if unit:
+        return Lead(path, "service", unit, port)
+    folder = ""
+    with contextlib.suppress(Skip):
+        folder = working_folder(server, pid)[0]
+    return Lead(path, "process", next((short_name(p) for p in processes(server) if p.pid == pid), ""), port, folder)
+
+
+class Listener(NamedTuple):
+    """Кто слушает порт: контейнер или процесс. Порт контейнера, о котором Docker не рассказал, — без имени и номера."""
+    proto: str
+    address: str
+    port: int
+    container: str
+    pid: str
+
+
+def listeners(server):
+    def load():
+        found = []
+        with contextlib.suppress(Skip):
+            found = [Listener(proto, address, port, box_name(c), "") for c in docker_containers(server) for proto, address, port, _ in container_ports(c)]
+        for sock in listening(server.run("ss", "-H", "-tulnp")):
+            program, pid = min(sock.programs, key=lambda p: (p[1] == 1, p[1]), default=("", ""))
+            found.append(Listener(sock.proto, sock.address, sock.port, "", "" if opened_by_docker(program, sock.port) else str(pid)))
+        return found
+    return server.once("listeners", load)
+
+
+def ports_of(server, kind, name):
+    """Какие порты держит контейнер, служба или приложение pm2."""
+    def load():
+        held = collections.defaultdict(set)
+        with contextlib.suppress(Skip):
+            for one in listeners(server):
+                # С высокого порта UDP программа сама ходит в сеть, а не ждёт гостей.
+                if one.container or one.pid and (one.proto == "tcp" or one.port < 32768):
+                    held[("container", one.container) if one.container else answering(server, one.pid)[1:3]].add(one.port)
+        return held
+    return sorted(server.once("ports held", load)[kind, name])
+
+
+def behind(server, path, hosts, number):
+    """Кто отвечает на порту самого сервера, если идти на эти адреса: на разных адресах один порт бывает у разных программ."""
+    try:
+        places = [one for one in listeners(server) if one.proto == "tcp" and one.port == number]
+    except Skip:
+        return Lead(path, "unknown", port=number)
+    # Программа на самом адресе важнее той, что слушает все сразу.
+    found = [one for one in places if one.address in hosts] or [one for one in places if one.address in ANYWHERE]
+    who = next((one for one in found if one.container), found[0] if found else None)
+    if who and who.container:
+        return Lead(path, "container", who.container, number)
+    if who and who.pid:
+        return answering(server, who.pid, path, number)
+    # Порты Kubernetes ядро раздаёт само: программы за ними нет.
+    return Lead(path, "unknown" if who or has_kubernetes(server) else "nobody", port=number)
+
+
+def without_link(path):
+    return re.sub("^/var/run/", "/run/", path)
+
+
+def socket_files(server):
+    """Сокеты, у которых вместо порта файл: путь → номер процесса, который его слушает."""
+    def load():
+        found = {}
+        for line in server.run("ss", "-H", "-xlnp").splitlines():
+            row = re.match(r"\S+\s+\S+\s+\d+\s+\d+\s+(/.*?)\s+\d+\s+\*\s+\d+\s*(.*)", line)
+            pids = re.findall(r",pid=(\d+),fd=", row.group(2)) if row else []
+            if pids:
+                found[without_link(row.group(1))] = min(pids, key=lambda pid: (pid == "1", int(pid)))
+        return found
+    return server.once("socket files", load)
+
+
+def own_addresses(server):
+    with contextlib.suppress(Skip):
+        return server.once("own addresses", lambda: {address for _, address, _ in ADDRESS.findall(server.run("ip", "-o", "address"))})
+    return set()
+
+
+def networks_of(container):
+    return {name: network for name, network in at(container, "NetworkSettings", "Networks").items() if isinstance(network, dict)}
+
+
+def on_host_network(container):
+    return at(container, "HostConfig").get("NetworkMode") == "host"
+
+
+def containers_at(server, host, near=None):
+    """Контейнеры с таким адресом. near — сети, в которых их узнают и по имени."""
+    found = []
+    with contextlib.suppress(Skip):
+        for container in docker_containers(server):
+            for name, network in networks_of(container).items():
+                known = [network.get("IPAddress"), network.get("GlobalIPv6Address")]
+                if near is not None:
+                    known += [box_name(container), *texts(network.get("Aliases")), *texts(network.get("DNSNames"))]
+                if (near is None or name in near) and host in [str(one).lower() for one in known if one]:
+                    found.append(container)
+                    break
+    return found
+
+
+SOCKET_FILE = re.compile(r"(?:\w+://)?unix[:/]/*(/[^:]+)")
+# После имени может идти только адрес страницы: в `www.$host` само имя собирают из кусков.
+WEB_ADDRESS = re.compile(r"(?:(\w+)://)?(\[[\da-f:.]+\]|[^\s/:@$\[\]{}]+)(?::(\d+))?(?=[/?]|$|\$(?:request_|document_)?uri\b|\{http\.request\.)", re.I)
+
+
+def lead_to(server, path, text, inside=None):
+    """Кто стоит за адресом из настроек веб-сервера. inside — контейнер самого веб-сервера: localhost и имена у него свои."""
+    file = SOCKET_FILE.match(text)
+    if file:
+        with contextlib.suppress(Skip):
+            pid = None if inside else socket_files(server).get(without_link(file.group(1)))
+            if pid:
+                return [answering(server, pid, path)]
+        return [Lead(path, "unknown", file.group(1))]
+    address = WEB_ADDRESS.match(text)
+    if not address:
+        return [Lead(path, "unknown")]
+    host, port = address.group(2).strip("[]").lower(), int(address.group(3) or (443 if address.group(1) in ("https", "grpcs") else 80))
+    itself = host in ("localhost", "0.0.0.0", "::", "::1") or host.startswith("127.")
+    own, near = own_addresses(server), None
+    if inside and not on_host_network(inside):
+        near = networks_of(inside)
+        if itself:
+            return [Lead(path, "container", box_name(inside), port)]
+        if host == "host.docker.internal":
+            return [behind(server, path, {address for address in own if not ipaddress.ip_address(address).is_loopback}, port)]
+    if itself or host in own:
+        return [behind(server, path, {host} if host in own else {"127.0.0.1", "::1"}, port)]
+    found = containers_at(server, host, near)
+    # Имя без точки знает только сам сервер или Docker, так что запросы остаются здесь.
+    return [Lead(path, "container", box_name(c), port) for c in found] or [Lead(path, "outside" if "." in host or ":" in host else "unknown", f"{host}:{port}")]
+
+
+def moved_to(url):
+    """Имя другого сайта, на который переводят. У `https://$host…` его нет: это тот же самый сайт."""
+    address = WEB_ADDRESS.match(re.sub(r"^(?:\$scheme|\{http\.request\.scheme\})://", "https://", url))
+    return address.group(2).lower() if address and address.group(1) else ""
+
+
+PASSES = ("proxy_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass", "grpc_pass")
+# С этими настройками файлы из папки сайта nginx не отдаёт.
+NO_FILES = {"memcached_pass", "stub_status", "empty_gif", "js_content", "content_by_lua_block", "content_by_lua_file"}
+
+
+def nginx_routes(chain, path="/", kind=""):
+    """Чем nginx отвечает на адресах сайта: адрес, настройка (proxy_pass и подобные, return, root, alias) и блоки вокруг неё."""
+    block, names = chain[-1], {d.name for d in chain[-1]}
+    rules = [d for d in block if d.name in ("deny", "allow")]
+    if "internal" in names or rules and rules[0] == Directive("deny", ("all",)) or re.match(r"\^?/\\?\.well-known", path):
+        return
+    inner = [(*split_location(d.args), d.block) for d in block if d.name == "location" and d.block is not None]
+    answer = next((d for d in block if d.name == "return"), None)
+    if answer:
+        # Срабатывает раньше, чем nginx выберет location.
+        yield path, answer, chain
+        return
+    passes = [d for outer in block for d in ([outer] if outer.name != "if" else outer.block or ()) if d.name in PASSES]
+    for d in passes:
+        yield path, d, chain
+    tries = setting([block], "try_files")
+    covered = len(chain) == 2 and any(address == "/" and sign in ("", "^~") for sign, address, _ in inner)
+    if not passes and not covered and not names & NO_FILES and kind != "=" and (not tries or any(re.search(r"\$(?:uri|request_uri|document_uri)$", way) for way in tries[:-1])):
+        folder = next((d for outer in reversed(chain) for d in reversed(outer) if d.name in ("root", "alias")), None)
+        if folder and folder.args:
+            yield path, folder, chain
+    for sign, address, nested in inner:
+        yield from nginx_routes([*chain, nested], address, sign)
+
+
+def filled(chain, text):
+    """Адрес с подставленными переменными из set. Если у переменной бывают разные значения, она остаётся как есть."""
+    def value(match):
+        given = {d.args[1] for d in everything(chain[1]) if d.name == "set" and len(d.args) == 2 and d.args[0] == "$" + match.group(1)}
+        return given.pop() if len(given) == 1 else match.group()
+    return re.sub(r"\$\{?(\w+)\}?", value, text)
+
+
+def nginx_leads(server, known, site):
+    for path, d, chain in nginx_routes(site.blocks):
+        value = d.args[-1] if d.args else ""
+        if d.name in ("root", "alias"):
+            yield Lead(path, "folder", folder=os.path.normpath(os.path.join(known.folder, value)))
+        elif d.name == "return":
+            if moved_to(value) and (len(d.args) == 1 or d.args[0] in ("301", "302", "303", "307", "308")):
+                yield Lead(path, "redirect", moved_to(value))
+        else:
+            text = filled(chain, value)
+            address = WEB_ADDRESS.match(text)
+            pool = next((x.block for x in chain[0] if x.name == "upstream" and address and x.args == (address.group(2),)), None)
+            for one in [text] if pool is None else [x.args[0] for x in pool if x.name == "server" and x.args and "down" not in x.args]:
+                yield from lead_to(server, path, one)
+
+
+class Front(NamedTuple):
+    """Кусок настроек сайта: блок server у nginx, маршрут с доменами у Caddy."""
+    names: tuple
+    ports: tuple
+    tls: bool
+    public: bool
+    leads: tuple
+
+
+STOCK_PAGE = re.compile(r"Welcome to nginx!|Caddy works!|Apache2 (?:\w+ )?Default Page|Test Page for")
+
+
+def is_stock(server, folder):
+    """Лежит ли в папке только страница из пакета: сайта там ещё нет."""
+    if folder not in ("/var/www/html", "/usr/share/nginx/html", "/usr/share/caddy"):
+        return False
+    try:
+        names = set(server.names(folder)) - {"index.nginx-debian.html"}
+        return not names or "index.html" in names and bool(STOCK_PAGE.search(read_local(server, folder + "/index.html")))
+    except Skip as why:
+        return why.reason == "absent"
+
+
+def nginx_fronts(server, known):
+    for site in known.sites:
+        names, leads = tuple(name for name in site.names if name not in ("_", "")), tuple(nginx_leads(server, known, site))
+        # Заглушка для чужих имён и страница из пакета — не сайт.
+        if any(map(is_domain, names)) or not all(lead.kind == "folder" and is_stock(server, lead.folder) for lead in leads):
+            yield Front(names, tuple(int(x.port) for x in site.listens if x.port.isdigit()), any(x.tls for x in site.listens), any(x.public for x in site.listens), leads)
+
+
+def caddy_routes(routes, names=(), path="/", folder="", depth=0):
+    """Чем отвечает Caddy: имена, адрес на сайте, обработчик и папка. Вложенные маршруты наследуют всё это от внешних."""
+    for route in dicts(routes) if depth < 20 else ():
+        matchers = dicts(route.get("match"))
+        hosts = tuple(host.lower() for m in matchers for host in texts(m.get("host"))) or names
+        here = next((one for m in matchers for one in texts(m.get("path"))), path)
+        for handler in dicts(route.get("handle")):
+            kind = handler.get("handler")
+            if kind == "vars" and isinstance(handler.get("root"), str):
+                folder = handler["root"]
+            elif kind == "subroute":
+                yield from caddy_routes(handler.get("routes"), hosts, here, folder, depth + 1)
+            elif kind in ("reverse_proxy", "file_server", "static_response"):
+                yield hosts, here, handler, folder
+
+
+def on_host(container, path):
+    """Где папка контейнера лежит на самом сервере. Пустая строка — внутри контейнера."""
+    mounts = [(str(m.get("Destination", "")).rstrip("/"), str(m.get("Source", ""))) for m in dicts(container.get("Mounts"))]
+    found = max((m for m in mounts if m[1] and (path + "/").startswith(m[0] + "/")), key=lambda m: len(m[0]), default=None)
+    return found[1] + path[len(found[0]):] if found else ""
+
+
+def caddy_leads(server, path, handler, folder, inside):
+    path = path[:-1] if path.endswith("/*") else path
+    if handler["handler"] == "file_server":
+        folder = handler["root"] if isinstance(handler.get("root"), str) else folder
+        place = on_host(inside, folder) if inside and folder else folder
+        if place and "{" not in place:
+            yield Lead(path, "folder", folder=place)
+        else:
+            # Папка внутри самого контейнера.
+            yield Lead(path, "container", box_name(inside)) if inside else Lead(path, "unknown")
+    elif handler["handler"] == "static_response":
+        for target in texts(at(handler, "headers").get("Location")):
+            if moved_to(target):
+                yield Lead(path, "redirect", moved_to(target))
+    else:
+        for one in texts([upstream.get("dial") for upstream in dicts(handler.get("upstreams"))]) or [""]:
+            # `reverse_proxy :3000` — порт этой же машины.
+            yield from lead_to(server, path, "localhost" + one if one.startswith(":") else one, inside)
+
+
+def caddy_config(server, process, inside):
+    """Настройки, с которыми Caddy работает сейчас: он хранит их рядом с собой. Caddyfile после запуска могли и поменять."""
+    homes = ["/config", "/root/.config"] if inside else ["/root/.config"]
+    with contextlib.suppress(Skip):
+        homes += [] if inside else [user.home + "/.config" for user in users(server) if user.uid == owner_of(server, process.pid)]
+    for home in homes[::-1]:
+        try:
+            path, text = server.read_inside(process.pid, home + "/caddy/autosave.json")
+        except Skip as why:
+            if why.reason != "absent":
+                raise
+            continue
+        _, age = cpu_share(server, process.pid)
+        if age and server.stat(f"/proc/{process.pid}/root{path}").st_mtime < time.time() - age - 5:
+            raise Skip("error", f"{path} записан ещё до запуска Caddy")
+        config = load_json(text)
+        if config is None:
+            raise Skip("error", f"{path}: не разобрали")
+        return at(config, "apps", "http")
+    raise Skip("error", "не нашли настройки, с которыми он работает")
+
+
+def caddy_fronts(server, process):
+    number, inside = container_id(server, process.pid), None
+    if number:
+        inside = next((c for c in docker_containers(server) if c.get("Id") == number), None)
+        if not inside:
+            raise Skip("error", "его контейнера нет в ответе docker")
+    http = caddy_config(server, process, inside)
+    for srv in filter(None, (at(http, "servers", name) for name in at(http, "servers"))):
+        listens = [m.groups() for m in (re.fullmatch(r"(?:\w+/)?(.*):(\d+)(?:-\d+)?", one) for one in texts(srv.get("listen"))) if m]
+        places, found = [(host, int(port)) for host, port in listens], collections.OrderedDict()
+        # Сертификат Caddy выпускает сам для всех имён, кроме тех, что отвечают только на порту для http.
+        itself = at(srv, "automatic_https").get("disable") is not True and any(port != (http.get("http_port") or 80) for _, port in places)
+        if inside and not on_host_network(inside):
+            places = [(address, port) for proto, address, port, inner in container_ports(inside) if proto == "tcp" and inner in {number for _, number in places}]
+        for names, path, handler, folder in caddy_routes(srv.get("routes")):
+            found.setdefault(names, []).extend(caddy_leads(server, path, handler, folder, inside))
+        for names, leads in found.items():
+            if names or not all(lead.kind == "folder" and is_stock(server, lead.folder) for lead in leads):
+                yield Front(names, tuple(port for _, port in places), bool(srv.get("tls_connection_policies")) or itself and bool(names),
+                            any(not is_own_address(host) for host, _ in places), tuple(leads))
+
+
+def gather(fronts):
+    """Сайты из кусков настроек: у домена их обычно два, для 80 и для 443, а www часто переводят на основной. По строке на сайт: имена и его куски."""
+    places = collections.OrderedDict()
+    for number, front in enumerate(fronts):
+        for name in front.names or (number,):
+            places.setdefault(name, []).append(number)
+    # Перевод на самого себя — это с http на https.
+    leads = [[lead for lead in front.leads if lead.kind != "redirect" or lead.name not in front.names] for front in fronts]
+    sites = collections.OrderedDict()
+    for name, numbers in places.items():
+        sites.setdefault(tuple(n for n in numbers if leads[n]) or tuple(numbers), []).append(name)
+    owner = {name: key for key, names in sites.items() for name in names}
+    for key in list(sites):
+        found = [lead for n in key for lead in leads[n]]
+        home = owner.get(found[0].name) if found and {(lead.kind, lead.name) for lead in found} == {("redirect", found[0].name)} else None
+        if home and home != key:
+            moved = sites.pop(key)
+            sites[home] += moved
+            owner.update(dict.fromkeys(moved, home))
+    for key, names in sites.items():
+        unique = {}
+        for lead in sorted((lead for n in key for lead in leads[n]), key=lambda lead: lead.path != "/"):
+            unique.setdefault(lead[1:], lead)
+        yield [name for name in names if isinstance(name, str)], [fronts[n] for n in sorted({n for name in names for n in places[name]})], list(unique.values())
+
+
+def site_rows(server):
+    known = web(server)
+    others, groups = set(known.others), [("nginx", list(nginx_fronts(server, known)))]
+    for process in processes(server):
+        if process.program == "caddy" and "run" in process.args[1:2]:
+            others.discard("caddy")
+            try:
+                groups.append(("caddy", list(caddy_fronts(server, process))))
+            except Skip as why:
+                yield Skip(why.reason, "сайты Caddy: " + why.detail)
+    yield from (Skip(why.reason, "сайты: " + why.detail) for why in unparsed(others) + known.missed)
+    elsewhere = https_elsewhere(server, known.sites, known.tree)
+    for program, fronts in groups:
+        for names, parts, leads in gather(fronts):
+            yield Item("sites", {
+                "names": names, "server": program, "https": True if any(front.tls for front in parts) else None if program == "nginx" and elsewhere else False,
+                "ports": sorted({port for front in parts for port in front.ports}), "public": any(front.public for front in parts),
+                "leads": [lead._asdict() for lead in leads]})
+
+
+def container_rows(server):
+    if not has_docker(server):
+        return
+    details, projects = {str(c.get("Id"))[:12]: c for c in docker_containers(server)}, collections.OrderedDict()
+    for item in list_containers(server):
+        container = details.get(item.data["id"], {})
+        policy = at(container, "HostConfig", "RestartPolicy").get("Name")
+        yield Item("containers", dict(item.data, ports=sorted({port for _, _, port, _ in container_ports(container)}), restarts=container.get("RestartCount"),
+                                      autostart=policy not in (None, "", "no"), health=at(container, "State", "Health").get("Status", "")))
+        if item.data["project"]:
+            projects.setdefault((item.data["project"], item.data["folder"]), []).append(item.data)
+    for (name, folder), rows in projects.items():
+        yield Item("compose", {"name": name, "folder": folder, "services": sorted({row["service"] for row in rows}),
+                               "running": sum(row["state"] == "running" for row in rows), "total": len(rows)})
+
+
+def pm2_rows(server):
+    known = pm2(server)
+    yield from (Skip(why.reason, "приложения pm2: " + why.detail) for why in known.missed)
+    for app in known.apps:
+        yield Item("pm2", {"name": app.name, "user": app.user, "folder": app.folder, "running": bool(app.pids), "processes": len(app.pids), "saved": app.saved,
+                           "ports": ports_of(server, "pm2", app.name)})
+
+
+def ours(items):
+    """Всё, кроме того, что пришло вместе с системой."""
+    return (item for item in items if isinstance(item, Skip) or item.data["origin"] != "system")
+
+
+def service_rows(server):
+    for item in ours(list_services(server)):
+        if isinstance(item, Skip):
+            yield item
+        # Закрытую через mask службу systemd считает сделанной руками, а своего в ней ничего нет.
+        elif item.data["loaded"] != "masked":
+            yield Item("services", dict(item.data, ports=ports_of(server, "service", item.data["name"])))
+
+
+def schedule_rows(server):
+    yield from ours(list_schedule(server))
+
+
+# Имя программы о базе не говорит: только образ контейнера или служба.
+RUNTIMES = ("java", "beam.smp")
+IN_WORKING_FOLDER = ("PostgreSQL", "MySQL", "MariaDB", "Redis", "Valkey")
+# Где данные у остальных: в контейнере и на самом сервере.
+DATA_FOLDERS = {
+    "MongoDB": ("/data/db", "/var/lib/mongodb"), "ClickHouse": ("/var/lib/clickhouse", "/var/lib/clickhouse"), "RabbitMQ": ("/var/lib/rabbitmq", "/var/lib/rabbitmq"),
+    "Elasticsearch": ("/usr/share/elasticsearch/data", "/var/lib/elasticsearch"), "Qdrant": ("/qdrant/storage", "/var/lib/qdrant"),
+}
+# Держит всё в памяти.
+NO_DISK = "Memcached"
+# На все базы вместе: впереди ещё обход диска.
+WEIGH_SECONDS = 6
+
+
+def database_title(name):
+    known = next((s.title for s in SERVICES if s.kind == "db" and name != "pgbouncer" and re.match(rf"(?:{s.names})$", name)), "")
+    return "Valkey" if name == "valkey-server" else DATABASES.get(name, known)
+
+
+def data_folder(server, pid, title, is_inside):
+    """Папка с данными глазами самой базы. Пустая строка — не узнали."""
+    if title in IN_WORKING_FOLDER:
+        folder = working_folder(server, pid)[0]
+        # Redis, запущенный руками, работает там, где его запустили, и это не папка с данными.
+        return "" if title in ("Redis", "Valkey") and not re.search(r"^/data$|/(?:redis|valkey)(?:/|$)", folder) else folder
+    if title == "MongoDB" and not is_inside:
+        with contextlib.suppress(Skip):
+            given = re.search(r"^\s*dbPath:\s*[\"']?(/[^\s\"']+)", server.read("/etc/mongod.conf"), re.M)
+            if given:
+                return given.group(1)
+    return DATA_FOLDERS.get(title, ("", ""))[not is_inside]
+
+
+def weigh_data(server, pid, folder, container, seconds):
+    """Где данные лежат на самом сервере и сколько занимают. Без пути — внутри контейнера: вместе с ним они и пропадут."""
+    shown = on_host(container, folder) if container else folder
+    place = server.real(shown) if shown else f"/proc/{pid}/root{folder}"
+    if shown and not is_local(server, place):
+        raise Skip("error", "данные на сетевом или незнакомом диске")
+    return shown, server.weigh(place, seconds)
+
+
+def database_rows(server):
+    seen, unknown, deadline = set(), {}, time.monotonic() + WEIGH_SECONDS
+    for process in processes(server):
+        title = database_title(short_name(process))
+        if not title and short_name(process) not in RUNTIMES:
+            continue
+        who, number, container = answering(server, process.pid), container_id(server, process.pid), None
+        with contextlib.suppress(Skip):
+            container = next((c for c in docker_containers(server) if c.get("Id") == number), None) if number else None
+        title = title or database_title(image_of(container) if container else re.sub(r"(?:-server)?\.service$", "", who.name))
+        if not title or (title, who) in seen:
+            continue
+        seen.add((title, who))
+        where, folder, size = who.kind if number else "", "", None
+        with contextlib.suppress(Skip):
+            where = where or ("package" if re.match(r"/usr/(?!local/)|/snap/", server.link(f"/proc/{process.pid}/exe")) else "program")
+        try:
+            inner = data_folder(server, process.pid, title, bool(number)) if container or not number else ""
+            if inner:
+                folder, size = weigh_data(server, process.pid, inner, container, deadline - time.monotonic())
+            if size is None and title != NO_DISK:
+                raise Skip("timeout" if inner else "error" if server.is_root else "no_root", "")
+        except Skip as why:
+            unknown.setdefault(why.reason, []).append(title)
+        yield Item("databases", {"kind": title, "where": where, "name": who.name, "path": folder, "size": size, "ports": ports_of(server, who.kind, who.name),
+                                 "written": None, "live": True})
+    yield from (Skip(reason, "сколько занимают базы: " + ", ".join(dict.fromkeys(titles))) for reason, titles in unknown.items())
+
+
+@check("inventory", "Опись сервера")
+def inventory(server):
+    try:
+        listeners(server)
+        if not server.is_root:
+            raise Skip("no_root", "программы других пользователей")
+    except Skip as why:
+        yield Skip(why.reason, "кто отвечает на портах: " + why.detail)
+    for rows in (container_rows, pm2_rows, service_rows, site_rows, schedule_rows, database_rows):
+        try:
+            yield from rows(server)
+        except Skip as why:
+            yield why
+
+
+@check("sqlite", "Базы SQLite", wants=is_data_file)
+def sqlite_rows(server, found):
+    if not server.is_root:
+        yield Skip("no_root", "закрытые файлы")
+    sizes = {f.path: f.size for f in found.files}
+    for database in sqlite_files(server, found):
+        path = database.names[0]
+        yield Item("databases", {"kind": "SQLite", "where": "file", "name": "", "path": path, "size": sizes[path] + sizes.get(path + "-wal", 0), "ports": [],
+                                 "written": database.written, "live": database.sure})
 
 
 # Что повторяется в советах слово в слово, и чем это заменить во второй раз.

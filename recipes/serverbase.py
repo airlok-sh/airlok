@@ -5,9 +5,13 @@
       дописать в настройки Docker ротацию логов и live-restore, не трогая заданное человеком
   serverbase.py firewall-ports [--listening]
       порты SSH, 80 и 443, а с --listening ещё все, что слушают не только на localhost
-  serverbase.py nginx-has ДИРЕКТИВА [ФАЙЛ]
-      есть ли директива на уровне http в чужих файлах, а с ФАЙЛ — подходит ли он под её путь: вывод nginx -T — в stdin,
-      код 0 — есть, 10 — нет
+  serverbase.py nginx-has ДИРЕКТИВА
+      есть ли директива на уровне http в чужих файлах; nginx-has, nginx-reads и nginx-includes читают вывод nginx -T из
+      stdin и выходят с кодом 0, если да, 10 — если нет
+  serverbase.py nginx-reads ФАЙЛ…
+      читает ли nginx сейчас все эти файлы
+  serverbase.py nginx-includes ФАЙЛ…
+      прочёл бы nginx хоть один из файлов, появись он: по include уровня http в чужих файлах
   serverbase.py nginx-uploads
       дописать запрет ссылок на чужие файлы в /uploads/ сайтов, опубликованных раньше
   serverbase.py uploads-group КАТАЛОГ ГРУППА
@@ -64,34 +68,63 @@ def merge_daemon(conf, flags="", swarm=False, no_new_privileges=False):
 NGINX_TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|(?:\$\{[^}\n]*\}|\\.|[^\s{};\\])+""", re.S)
 
 
+def nginx_directives(text):
+    """Директивы и открытия блоков: слова, внешние блоки и открывает ли строка блок."""
+    blocks, words = [], []
+    for token in NGINX_TOKEN.findall(text):
+        if token[0] == "#":
+            continue
+        if token not in "{};":
+            words.append(token)
+            continue
+        if token != "}" and words:
+            yield words, list(blocks), token == "{"
+        if token == "{":
+            blocks.append(words[0] if words else "")
+        elif token == "}":
+            del blocks[-1:]
+        words = []
+
+
+def dump_files(dump):
+    """Файлы из вывода nginx -T: путь и текст."""
+    parts = re.split(r"^# configuration file (.*):\n", dump, flags=re.M)
+    return list(zip(parts[1::2], parts[2::2]))
+
+
 def http_directives(dump):
     """Директивы уровня http из вывода nginx -T, кроме файлов Airlok. Подключённый файл начинается с того уровня,
     на котором его подключили, а nginx -T его не называет: сниппеты для server тоже считаем уровнем http."""
-    parts = re.split(r"^# configuration file (.*):\n", dump, flags=re.M)
-    for path, text in zip(parts[1::2], parts[2::2]):
+    for path, text in dump_files(dump):
         if re.match(r"(00-|zz-)?airlok", os.path.basename(path)):
             continue
-        blocks, words = [], []
-        for token in NGINX_TOKEN.findall(text):
-            if token[0] == "#":
-                continue
-            if token not in "{};":
-                words.append(token)
-                continue
-            if token == "{":
-                blocks.append(words[0] if words else "")
-            elif token == ";" and words and blocks in ([], ["http"]):
+        for words, blocks, opens in nginx_directives(text):
+            if not opens and blocks in ([], ["http"]):
                 yield words
-            elif token == "}":
-                del blocks[-1:]
-            words = []
+
+
+def unquote(word):
+    return word[1:-1] if word[0] in "\"'" and word[-1] == word[0] else word
+
+
+def real_folder(path):
+    """Путь без ссылок, «//» и «..» в папке; имя файла — как есть, в нём бывает маска."""
+    folder, name = os.path.split(os.path.join("/etc/nginx", path))
+    return os.path.join(os.path.realpath(folder), name)
 
 
 def takes_file(words, path):
-    # Звёздочка в include, как и у nginx, не заменяет косую черту.
-    masks = os.path.join("/etc/nginx", words[1].strip("\"'")).split("/") if len(words) > 1 else []
-    parts = path.split("/")
+    if len(words) < 2:
+        return False
+    # Звёздочка в include, как и у nginx, не заменяет косую черту, а [^…] в fnmatch пишется как [!…].
+    masks = real_folder(unquote(words[1])).replace("[^", "[!").split("/")
+    parts = real_folder(path).split("/")
     return len(masks) == len(parts) and all(map(fnmatch.fnmatchcase, parts, masks))
+
+
+def nginx_reads(dump, paths):
+    read = {os.path.realpath(path) for path, _ in dump_files(dump)}
+    return all(os.path.realpath(path) in read for path in paths)
 
 
 def added_keys(before, after):
@@ -288,7 +321,8 @@ def main(argv):
     fw.add_argument("--listening", action="store_true")
     has = sub.add_parser("nginx-has")
     has.add_argument("directive")
-    has.add_argument("file", nargs="?")
+    for name in ("nginx-reads", "nginx-includes"):
+        sub.add_parser(name).add_argument("files", nargs="+")
     sub.add_parser("nginx-uploads")
     group = sub.add_parser("uploads-group")
     group.add_argument("path")
@@ -297,8 +331,12 @@ def main(argv):
     if args.cmd == "daemon-json":
         return daemon_json(args.path, args.dockerd_flags, args.swarm, args.no_new_privileges)
     if args.cmd == "nginx-has":
-        found = (words for words in http_directives(sys.stdin.read()) if words[0] == args.directive)
-        return 0 if any(not args.file or takes_file(words, args.file) for words in found) else EXIT_UNCHANGED
+        return 0 if any(words[0] == args.directive for words in http_directives(sys.stdin.read())) else EXIT_UNCHANGED
+    if args.cmd == "nginx-reads":
+        return 0 if nginx_reads(sys.stdin.read(), args.files) else EXIT_UNCHANGED
+    if args.cmd == "nginx-includes":
+        includes = [words for words in http_directives(sys.stdin.read()) if words[0] == "include"]
+        return 0 if any(takes_file(words, path) for words in includes for path in args.files) else EXIT_UNCHANGED
     if args.cmd == "nginx-uploads":
         return nginx_uploads()
     if args.cmd == "uploads-group":

@@ -31,7 +31,7 @@ APT_LOCK_WAIT=${AIRLOK_APT_LOCK_WAIT:-600}
 # ставит и install.sh, когда ставит git, и ежедневное обновление списков самой Ubuntu.
 APT_STAMPS=(/var/lib/airlok/apt-lists.stamp /var/lib/apt/periodic/update-success-stamp)
 APT_FRESH_MINUTES=10
-NGINX_DOWN="nginx не запускается: посмотрите причину (sudo journalctl -u nginx -n 20), исправьте и запустите команду ещё раз"
+NGINX_WHY="посмотрите причину (sudo journalctl -u nginx -n 20), исправьте"
 
 # Сервер уже готовили раньше: так повторный запуск узнаётся без новых флагов, ведь update.sh
 # прежней версии вызывает server-base.sh по-старому.
@@ -366,6 +366,9 @@ nginx_files() {
 	compgen -G '/etc/nginx/sites-available/airlok-*.conf' || true
 }
 
+# nginx_save — запомнить файлы. Отсюда и до nginx_keep их возвращает любой выход, в том числе по сигналу: иначе
+# повторный запуск принял бы недоделанное за настройки человека. Без своего перехвата bash не дождался бы запущенной
+# команды, и она правила бы файлы уже после возврата.
 nginx_save() {
 	local f
 	NGINX_SAVED=$(mktemp -d)
@@ -374,15 +377,56 @@ nginx_save() {
 		mkdir -p "$NGINX_SAVED${f%/*}"
 		cp -a "$f" "$NGINX_SAVED$f"
 	done < <(nginx_files)
+	trap nginx_restore EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 141' PIPE
+	trap 'exit 143' TERM
 }
 
-nginx_restore() {
-	local f
-	while read -r f; do
-		rm -f "$f"
-		[[ ! -e $NGINX_SAVED$f && ! -L $NGINX_SAVED$f ]] || cp -a "$NGINX_SAVED$f" "$f"
-	done < <(nginx_files)
+nginx_keep() {
 	rm -rf "${NGINX_SAVED:?}"
+	trap - EXIT HUP INT PIPE TERM
+}
+
+# nginx_restore трогает только изменившееся и подменяет файл целиком: оборвись она, сайт не останется без файла.
+nginx_restore() {
+	trap '' HUP INT PIPE TERM
+	local f saved tmp lost=no
+	while read -r f; do
+		saved=$NGINX_SAVED$f tmp=${f%/*}/.airlok-restore
+		if [[ ! -e $saved && ! -L $saved ]]; then
+			rm -f "$f"
+		elif ! same_file "$saved" "$f"; then
+			rm -f "$tmp"
+			{ cp -a "$saved" "$tmp" && mv -f "$tmp" "$f"; } || lost=yes
+		fi
+	done < <(nginx_files)
+	if [[ $lost == yes ]]; then
+		echo "не удалось вернуть прежние файлы nginx, их копия: ${NGINX_SAVED}/etc/nginx" >&2
+		trap - EXIT HUP INT PIPE TERM
+		return
+	fi
+	nginx_keep
+}
+
+same_file() {
+	if [[ -L $1 || -L $2 ]]; then
+		[[ -L $1 && -L $2 && $(readlink "$1") == "$(readlink "$2")" ]]
+	else
+		cmp -s "$1" "$2"
+	fi
+}
+
+# nginx_before — сервер настраивали и раньше: обновление агента из-за nginx не останавливаем, на сервере могут
+# работать одни боты.
+nginx_before() { [[ -e $NGINX_SAVED/etc/nginx/snippets/airlok-security-headers.conf ]]; }
+
+# nginx_up — запустить nginx, если он не работает. По коду enable --now не судим: в Ubuntu 24.04 он нулевой и тогда,
+# когда служба не поднялась.
+nginx_up() {
+	systemctl enable --now nginx >/dev/null 2>&1 || true
+	systemctl is-active --quiet nginx
 }
 
 # nginx_heal — не наша ли строка мешает nginx: прежние версии ставили server_tokens рядом с такой же
@@ -427,11 +471,14 @@ add_header X-Frame-Options SAMEORIGIN always;
 add_header Referrer-Policy strict-origin-when-cross-origin always;
 EOF
 	# Обновление агента не должно падать оттого, что человек как раз правит свои настройки.
-	if [[ $sound == no && $changed == no ]]; then
-		rm -rf "${NGINX_SAVED:?}"
-		systemctl enable --now nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
+	if [[ $sound == no ]] && nginx_before && ! nginx -t -q 2>/dev/null; then
+		nginx_restore
+		if nginx_up; then
+			note "в настройках nginx ошибка, поэтому их не трогали. Сайты пока работают на прежних, но после перезапуска не откроются: найдите её командой sudo nginx -t и исправьте"
+		else
+			note "в настройках nginx ошибка, поэтому их не трогали. nginx не работает, и сайты не открываются: найдите ошибку командой sudo nginx -t, исправьте и запустите его: sudo systemctl start nginx"
+		fi
 		nginx_unlock
-		note "в настройках nginx ошибка, поэтому их не трогали. Сайты пока работают на прежних, но после перезапуска не откроются: найдите её командой sudo nginx -t и исправьте"
 		return
 	fi
 	# Непринятые настройки nginx -T не покажет, а дальше решаем по ним.
@@ -457,9 +504,14 @@ EOF
 	esac
 	nginx_sites && changed=yes
 	[[ $changed == no ]] || nginx_test yes
-	rm -rf "${NGINX_SAVED:?}"
-	[[ $changed == no ]] || systemctl reload-or-restart nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
-	systemctl enable --now nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
+	if { [[ $changed == yes ]] && ! systemctl reload-or-restart nginx >/dev/null 2>&1; } || ! nginx_up; then
+		nginx_before || die "nginx не запускается: ${NGINX_WHY} и запустите команду ещё раз"
+		nginx_keep
+		nginx_unlock
+		note "nginx не запустился или не перечитал настройки, сайты могут не открываться: ${NGINX_WHY} и выполните sudo systemctl restart nginx"
+		return
+	fi
+	nginx_keep
 	nginx_unlock
 	ok "версия скрыта, общие заголовки безопасности готовы${default}"
 }
@@ -468,21 +520,20 @@ EOF
 # своим файлом только сайты Airlok, а nginx.conf не трогаем. Файл читается последним, чтобы запросы без своего сайта,
 # как и раньше, получал сайт человека. Возвращает 0, если настройки изменились.
 nginx_sites() {
-	local conf=/etc/nginx/conf.d/zz-airlok-sites.conf dump user changed=1 before=no
-	# Сервер уже настроен, и на нём могут работать одни боты: обновление агента из-за сайтов не останавливаем.
-	[[ -e $NGINX_SAVED/etc/nginx/snippets/airlok-security-headers.conf ]] && before=yes
+	local conf=/etc/nginx/conf.d/zz-airlok-sites.conf helper=$RECIPES_DIR/serverbase.py dump user changed=1
 	dump=$(nginx -T 2>/dev/null) || nginx_test yes
-	if [[ $dump != *"# configuration file /etc/nginx/conf.d/airlok-log.conf:"* ]]; then
+	if ! python3 "$helper" nginx-reads /etc/nginx/conf.d/airlok-log.conf <<<"$dump"; then
 		local missing="nginx не читает папку /etc/nginx/conf.d, а в ней общие настройки сайтов Airlok. Добавьте в /etc/nginx/nginx.conf внутри блока http строку include /etc/nginx/conf.d/*.conf;"
-		if [[ $before == yes ]]; then
+		if nginx_before; then
 			note "$missing"
 			return 1
 		fi
-		nginx_restore
 		die "${missing} и запустите команду ещё раз"
 	fi
-	# Эту папку тоже заводит пакет Ubuntu, а в ней Let's Encrypt проверяет домен.
-	mkdir -p /var/www/html
+	# Эту папку тоже заводит пакет Ubuntu, а в ней Let's Encrypt проверяет домен. По одной: родительскую install -d из
+	# Ubuntu 26.04 создал бы по umask.
+	local dir
+	for dir in /var/www /var/www/html; do [[ -d $dir ]] || install -d -m 755 "$dir"; done
 	# Загрузки приложений открыты группе www-data, а nginx с nginx.org работает под своим пользователем.
 	user=$(awk '$1 == "user" { sub(/;.*/, "", $2); print $2; exit }' <<<"$dump")
 	if [[ $user == nginx && " $(id -nG nginx 2>/dev/null) " != *" www-data "* ]]; then
@@ -492,7 +543,10 @@ nginx_sites() {
 			note "nginx не сможет отдавать загруженные файлы: добавьте его в группу (sudo usermod -aG www-data nginx) и перезапустите"
 		fi
 	fi
-	if python3 "$RECIPES_DIR/serverbase.py" nginx-has include /etc/nginx/sites-enabled/airlok-app.conf <<<"$dump"; then
+	# Подключил ли папку сам человек: наш файл прочёл бы те же сайты раньше его сайта. Без нашего файла это видно по
+	# опубликованным сайтам, а если их ещё нет или он уже стоит — по строкам include.
+	if { [[ ! -e $conf ]] && python3 "$helper" nginx-reads /etc/nginx/sites-enabled/airlok-*.conf <<<"$dump"; } ||
+		python3 "$helper" nginx-includes /etc/nginx/sites-{enabled,available}/airlok-app.conf <<<"$dump"; then
 		[[ -e $conf ]] || return "$changed"
 		rm -f "$conf"
 		return 0
@@ -500,7 +554,7 @@ nginx_sites() {
 	mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
 	write_if_changed "$conf" 0644 <<<"include /etc/nginx/sites-enabled/airlok-*.conf;" || return "$changed"
 	# В папке могли остаться сайты, которые nginx до сих пор не читал, в том числе негодные.
-	if [[ $before == yes ]] && ! nginx -t -q 2>/dev/null; then
+	if nginx_before && ! nginx -t -q 2>/dev/null; then
 		rm -f "$conf"
 		note "сайты Airlok не подключены: nginx не принял один из файлов /etc/nginx/sites-enabled/airlok-*.conf. Уберите лишний и обновите агента ещё раз"
 		return "$changed"
@@ -508,7 +562,7 @@ nginx_sites() {
 	ok "сайты Airlok подключены отдельным файлом ${conf}, nginx.conf не тронут"
 }
 
-# nginx_test ГОДНЫЕ — принимает ли nginx настройки. Нет — вернуть файлы и остановиться. ГОДНЫЕ=yes — до
+# nginx_test ГОДНЫЕ — принимает ли nginx настройки. Нет — остановиться, файлы вернёт nginx_restore. ГОДНЫЕ=yes — до
 # наших правок он их принимал, значит, мешают они.
 nginx_test() {
 	local out
@@ -516,7 +570,6 @@ nginx_test() {
 	local re='\[emerg\] ([0-9]+#[0-9]+: )?(.*)'
 	[[ $out =~ $re ]] && out=${BASH_REMATCH[2]}
 	out=${out%%$'\n'*}
-	nginx_restore
 	[[ $1 != yes ]] ||
 		die "настройки Airlok не сочетаются с вашими настройками nginx (${out}). Мы вернули всё как было, ваших сайтов это не затронуло. Исправьте названное место и запустите команду ещё раз, а если не получится, пришлите эту строку в поддержку: https://app.airlok.ru/support"
 	die "nginx не принимает настройки (${out}): исправьте названный файл, проверьте командой sudo nginx -t и запустите команду ещё раз"

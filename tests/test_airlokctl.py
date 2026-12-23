@@ -1,6 +1,7 @@
 """airlokctl — команды и меню сервера: python3 -m unittest discover tests"""
 import contextlib
 import fcntl
+import http.server
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -402,9 +404,61 @@ class ServerTest(unittest.TestCase):
         self.assertIn("a" * 40, text)
         text, code = self.terminal(("Имя: ", "shop\n"), args=("approve", number))
         self.assertEqual(code, 0, text)
-        self.says("Разрешены, повторите их", self.ctl("approvals"))
+        self.says("Разрешены. Если в дашборде ничего не началось, повторите", self.ctl("approvals"))
         self.ctl("approve", number, code=1)
         self.assertRegex(self.ctl("log", "--lines", "1"), "вы разрешили: deploy")
+
+    def fake_dashboard(self, *replies):
+        """Дашборд, которому airlokctl сообщает ответ человека. Возвращает, что пришло."""
+        got, replies = [], list(replies)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                got.append((self.path, self.headers["Authorization"], json.loads(body)["answer"]))
+                code, reply = replies.pop(0) if replies else (200, {})
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(json.dumps(reply).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with open(self.root + "/etc/airlok/dashboard.env", "w") as f:
+            f.write(f"AIRLOK_API_URL=http://127.0.0.1:{server.server_port}/\nAIRLOK_AGENT_TOKEN=airlok_srv_x\n")
+        return got
+
+    def test_dashboard_learns_the_answer(self):
+        self.enable("owner/shop", profile="confirm")
+        got = self.fake_dashboard((200, {"started": True}), (200, {"started": False, "message": "приложение уже\x1b[2J новее"}), (404, {}))
+        reboot = self.ask_server("os_upgrade", "reboot")
+        text, code = self.terminal(("да или нет", "да\n"), args=("approve", reboot))
+        self.assertEqual(code, 0, text)
+        self.says("Дальше дашборд сделает всё сам", text)
+        for sha, want in (("b" * 40, "сам дашборд этого не повторит: приложение уже новее. Если это ещё нужно, повторите"), ("c" * 40, "Разрешили. Теперь повторите")):
+            number = self.ask_server("deploy", "shop", "evil/shop", "main", "", sha, "")
+            text, code = self.terminal(("Имя: ", "shop\n"), args=("approve", number))
+            self.assertEqual(code, 0, text)
+            self.says(want, text)
+        self.ctl("deny", self.ask_server("deploy", "shop", "evil/shop", "main", "", "d" * 40, ""))
+        self.ask_server("deploy", "shop", "evil/shop", "main", "", "e" * 40, "")
+        self.ctl("deny", "--all")
+        self.assertEqual(got[0], (f"/agent/v1/approvals/{reboot}", "Bearer airlok_srv_x", "approved"))
+        self.assertEqual([answer for _, _, answer in got], ["approved"] * 3 + ["denied"] * 5, "отозваны и разрешения, которые не пригодились")
+
+    def test_answer_counts_without_the_dashboard(self):
+        self.enable("owner/shop", profile="confirm")
+        with open(self.root + "/etc/airlok/dashboard.env", "w") as f:
+            f.write("AIRLOK_API_URL=http://127.0.0.1:1\nAIRLOK_AGENT_TOKEN=airlok_srv_x\n")
+        number = self.ask_server("os_upgrade", "reboot")
+        text, code = self.terminal(("да или нет", "да\n"), args=("approve", number))
+        self.assertEqual(code, 0, text)
+        self.says("Теперь повторите то же действие в дашборде", text)
+        self.assertEqual(json.loads(self.ctl("approvals", "--json"))[0]["state"], "approved")
 
     def test_request_is_denied(self):
         self.enable("owner/shop", profile="confirm")

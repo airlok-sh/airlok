@@ -100,7 +100,7 @@ DECISIONS = {"accepted": "принята", "refused": "отказ", "needs_appro
              "approved": "вы разрешили", "denied": "вы отклонили", "approval_used": "разрешение использовано"}
 ANSWERS = {"allow": "Можно дашборду", "ask": "Спросить вас", "deny": "Нельзя дашборду"}
 ASK_NOTE = ("«Спросить вас» — сервер не выполнит команду, пока вы не ответите здесь: sudo airlokctl approvals. Разрешение действует "
-            "один раз и час: после него повторите действие в дашборде.")
+            "один раз и час: дашборд узнаёт о нём и делает остальное сам, а если не сделал — повторите действие в нём.")
 
 
 class CtlError(Exception):
@@ -539,7 +539,7 @@ def cmd_approvals(args, as_json):
         hint("deny --all")
     allowed = [i for i in found if i["state"] == "approved"]
     if allowed:
-        print("Разрешены, повторите их в дашборде:")
+        print("Разрешены. Если в дашборде ничего не началось, повторите:")
     for i in allowed:
         say(f"{i['number']:>4}  {request_title(i)}, до {moment(approvals.expires(i))}", " " * 6)
     return 0
@@ -566,7 +566,14 @@ def cmd_approve(args, as_json):
         hint(f"deny {number}")
         return 1
     item = approvals.answer(item, "approved")
-    say(f"Разрешили. Теперь повторите то же действие в дашборде до {moment(approvals.expires(item))}: оно пройдёт один раз.")
+    reply = approvals.report("approved", item)
+    again = f"повторите то же действие в дашборде до {moment(approvals.expires(item))}: оно пройдёт один раз."
+    if reply.get("started") is True:
+        say("Разрешили. Дальше дашборд сделает всё сам, ход виден в нём.")
+    elif reply.get("message"):
+        say(f"Разрешили, но сам дашборд этого не повторит: {str(reply['message'])[:300]}. Если это ещё нужно, {again}")
+    else:
+        say(f"Разрешили. Теперь {again}")
     if "deploy_new" in item["actions"] and strict.new_source(strict.read_policy(), item["fields"]["repo"], item["fields"]["ref"]):
         ref = item["fields"]["ref"]
         say("В следующий раз сервер спросит снова. Чтобы не спрашивал, внесите в список:")
@@ -583,6 +590,7 @@ def cmd_deny(args, as_json):
     if not item:
         raise CtlError(f"запроса {number} нет: на него уже ответили или его срок вышел")
     approvals.answer(item, "denied")
+    approvals.report("denied", item)
     say(f"Отклонили: {request_title(item)}.")
     return 0
 

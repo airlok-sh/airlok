@@ -2,8 +2,8 @@
 """Запросы дашборда, на которые в строгом режиме отвечает человек: «спросить» в strict.py.
 
 Команда, на которую нужно согласие, становится запросом с номером. Человек читает его на самом сервере
-(sudo airlokctl approve НОМЕР), разрешает и повторяет действие в дашборде: свежая команда с тем же смыслом
-проходит один раз. Смысл — это все поля, от которых зависит, что сделает сервер, и то, чьи данные и домен
+(sudo airlokctl approve НОМЕР) и разрешает, а дашборд, узнав об ответе, ставит действие заново: свежая команда с тем же
+смыслом проходит один раз. Смысл — это все поля, от которых зависит, что сделает сервер, и то, чьи данные и домен
 это затронет: сменилось хоть что-то — нужен новый ответ. Токены и временные ссылки в него не входят.
 
 Для агента и рецептов (AIRLOK_JOB_ID — id команды):
@@ -26,6 +26,8 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 # Агент запускает файл от root прямо из клона рецептов: __pycache__ там ни к чему.
 sys.dont_write_bytecode = True
@@ -236,7 +238,7 @@ def permit(kind, values, job=""):
                 raise Refused("строгий режим: запрос слишком большой, чтобы человек мог его проверить")
             store(number + 1, [*found, item])
     raise Asked(item["number"], f"{why}. Посмотрите запрос и ответьте на самом сервере: {ctl('approve ' + str(item['number']))}. "
-                                "Когда разрешите, повторите действие здесь")
+                + ("Когда разрешите, повторите запрос" if kind == "db_query" else "Когда разрешите, действие начнётся само, а если нет — повторите его здесь"))
 
 
 def disown(job):
@@ -278,6 +280,35 @@ def answer(item, state):
     return fresh
 
 
+def dashboard():
+    """Адрес дашборда и токен агента; пусто — сервер не подключён."""
+    conf = {}
+    with contextlib.suppress(OSError, ValueError), open(DASHBOARD_CONF, encoding="utf-8") as f:
+        conf = dict(line.strip().split("=", 1) for line in f if "=" in line and not line.startswith("#"))
+    return conf.get("AIRLOK_API_URL", "").rstrip("/"), conf.get("AIRLOK_AGENT_TOKEN", "")
+
+
+def report(state, *found):
+    """Сообщает дашборду ответ человека: разрешённое он поставит заново сам. Возвращает, что дашборд сказал о последнем
+    запросе; пусто — не ответил или таких сообщений ещё не знает, и действие человек повторит руками."""
+    url, token = dashboard()
+    reply = {}
+    for item in found if url and token else ():
+        # Запрос к базе ждёт открытая страница, повторить его за неё дашборд не может.
+        if item["kind"] == "db_query":
+            continue
+        call = urllib.request.Request(f"{url}/agent/v1/approvals/{item['number']}", data=json.dumps({"answer": state}).encode(), method="POST",
+                                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(call, timeout=10) as answered:
+                reply = json.loads(answered.read(65536))
+        except urllib.error.HTTPError:
+            reply = {}
+        except (OSError, ValueError):
+            return {}
+    return reply if isinstance(reply, dict) else {}
+
+
 def deny_all():
     with queue() as now:
         number, found = load(now)
@@ -287,6 +318,7 @@ def deny_all():
         store(number, found)
     for item in waiting:
         journal("denied", item)
+    report("denied", *waiting)
     return len(waiting)
 
 

@@ -62,7 +62,11 @@ test('sshFailure', () => {
   assert.equal(sshFailure('root@1.2.3.4: Permission denied (publickey,password).'), 'auth')
   assert.equal(sshFailure('ssh: connect to host 1.2.3.4 port 22: Connection timed out'), 'network')
   assert.equal(sshFailure('WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!'), 'hostkey')
-  assert.equal(sshFailure('kex_exchange_identification: banner exchange'), 'other')
+  assert.equal(sshFailure('kex_exchange_identification: read: Connection reset by peer'), 'closed')
+  assert.equal(sshFailure('Connection closed by 1.2.3.4 port 22'), 'closed')
+  assert.equal(sshFailure('ssh: connect to host 1.2.3.4 port 22: Connection refused'), 'network')
+  assert.equal(sshFailure('Received disconnect: Too many authentication failures\nConnection closed by 1.2.3.4'), 'auth')
+  assert.equal(sshFailure('Bad owner or permissions on ~/.ssh/config'), 'other')
 })
 
 function captureIO({ tty = false } = {}) {
@@ -181,7 +185,7 @@ test('server connect without a key refuses to ask for the password outside a ter
   const io = captureIO()
   const code = await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys)
   assert.equal(code, 1)
-  assert.match(io.errLines.join('\n'), /пароль здесь ввести негде.*в своём терминале/s)
+  assert.match(io.errLines.join('\n'), /пароль или фразу ключа здесь негде.*в своём терминале/s)
   assert.equal(sys.calls.length, 1)
   assert.deepEqual(dash.state.created, [], 'сервер в дашборде не заводится раньше времени')
 })
@@ -206,14 +210,36 @@ test('server connect in a terminal makes a key, puts it on the server and confir
   assert.equal(sys.calls[1].args.at(-1), key)
   assert.equal(sys.calls[2].input, 'ssh-ed25519 AAAA airlok@test\n')
   assert.ok(!sys.calls[2].args.includes('BatchMode=yes'), 'здесь ssh спрашивает пароль')
-  assert.ok(sys.calls[2].args.includes('PubkeyAuthentication=no'), 'ключи из ssh-agent не съедают попытки входа до пароля')
-  assert.ok(sys.calls[3].args.includes('IdentitiesOnly=yes'), 'проверяем именно ключ Airlok')
+  assert.ok(sys.calls[2].args.includes('PreferredAuthentications=keyboard-interactive,password,publickey'),
+    'ключи из ssh-agent не съедают попытки входа до пароля, а ключ с фразой подходит серверу без пароля')
+  assert.ok(['IdentitiesOnly=yes', 'IdentityAgent=none'].every((o) => sys.calls[3].args.includes(o)), 'проверяем именно ключ Airlok')
+  assert.ok(sys.calls.filter((c) => c.cmd === 'ssh').every((c) => c.args.includes('ControlPath=none')), 'и новым соединением')
   assert.ok(sys.calls[4].args.includes(key))
   assert.match(sys.calls[4].args.at(-1), /; env AIRLOK_SSH_CONFIRM=cli bash .* --ssh-keys-only$/)
   assert.match(sys.calls[5].args.at(-1), /confirm-ssh/)
   assert.deepEqual(dash.state.created, ['prod'])
   assert.match(io.errLines.join('\n'), /Вход по паролю закрыт/)
+  assert.ok(io.errLines.includes(`Зайти на сервер: ssh -i ${key} -o IdentitiesOnly=yes root@1.2.3.4`), 'команда работает и с полным ssh-agent')
   assert.match(io.errLines.join('\n'), /устройство «.+»/)
+})
+
+test('server connect says why ssh did not let in', async (t) => {
+  const cases = [
+    [['Permission denied (publickey,password).', 'Permission denied, please try again.\nPermission denied (publickey,password).'], /Пароль не подошёл.*ssh-add/s],
+    [['Too many authentication failures', 'Permission denied, please try again.\nToo many authentication failures'], /Пароль не подошёл/],
+    [['Permission denied (publickey).', 'Permission denied (publickey).'], /пускает только по ключу.*airlok_ed25519\.pub/],
+    [['Permission denied (publickey,password).', 'kex_exchange_identification: Connection closed by remote host'], /подождите минуту/],
+    [['Connection closed by 1.2.3.4 port 22'], /подождите минуту/],
+  ]
+  for (const [[probe, copy], want] of cases) {
+    const dash = await fakeDashboard()
+    t.after(dash.close)
+    const sys = fakeSystem(dash, [{ code: 255, output: probe }, { code: 0 }, { code: 255, output: copy }])
+    const io = captureIO({ tty: true })
+    assert.equal(await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys), 1)
+    assert.match(io.errLines.join('\n'), want)
+    assert.deepEqual(dash.state.created, [])
+  }
 })
 
 test('server connect works with a dashboard that has no devices yet', async (t) => {

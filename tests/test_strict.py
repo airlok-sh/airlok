@@ -155,6 +155,36 @@ class AppTailTest(unittest.TestCase):
             self.assertNotIn("compose logs", source, name)
 
 
+class EnvAdviceTest(unittest.TestCase):
+    """env_advice из lib.sh: в строгом режиме переменные из дашборда не приходят, и советовать его нельзя."""
+
+    def advice(self, mode):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = os.path.join(tmp, "policy.env")
+            with open(policy, "w", encoding="utf-8") as f:
+                f.write(f"AIRLOK_MODE={mode}\n")
+            script = 'source "$1"; POLICY_CONF=$2 APP_DIR=/srv/apps/shop; env_advice'
+            return subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh"), policy],
+                                  capture_output=True, text=True, check=True).stdout
+
+    def test_strict_names_the_file_on_server(self):
+        out = self.advice("strict")
+        self.assertIn("/srv/apps/shop/shared/user.env", out)
+        self.assertNotIn("на странице приложения", out)
+
+    def test_normal_mode_names_dashboard_first(self):
+        out = self.advice("normal")
+        self.assertTrue(out.startswith("задайте их на странице приложения в дашборде airlok"), out)
+        self.assertIn("/srv/apps/shop/shared/user.env", out)
+
+    def test_recipes_do_not_send_to_dashboard_themselves(self):
+        for name in ("app-deploy.sh", "app-restart.sh"):
+            with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
+                source = f.read()
+            self.assertIn("$(env_advice)", source, name)
+            self.assertNotIn("на странице приложения в дашборде", source, name)
+
+
 def server_shell():
     return subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0
 

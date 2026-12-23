@@ -184,13 +184,13 @@ secrets() {
 		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || missing+=("$name")
 	done
 	if ((${#missing[@]})); then
-		die "не заданы обязательные переменные: ${missing[*]}. Задайте их на странице приложения в дашборде airlok или впишите в ${user_env} в виде ИМЯ=значение и опубликуйте снова — что в них, описано в airlok.yml или compose.yml проекта"
+		die "не заданы обязательные переменные: ${missing[*]}. Что в них, описано в airlok.yml или compose.yml проекта. Чтобы задать, $(env_advice) и опубликуйте снова"
 	fi
 	for name in ${ENV_HINTS:-}; do
 		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || waiting+=("$name")
 	done
 	if ((${#waiting[@]})); then
-		note "проект ждёт переменные из .env.example: ${waiting[*]} — если приложение без них не запустится, задайте их на странице приложения в дашборде airlok"
+		note "проект ждёт переменные из .env.example: ${waiting[*]} — если приложение без них не запустится, $(env_advice)"
 	fi
 
 	# Переменные сборки: NEXT_PUBLIC_*, VITE_* и отмеченные build: true в airlok.yml — их
@@ -1211,7 +1211,7 @@ deploy() {
 			die "новая версия не запустилась, вернули предыдущую (${ROLLED_BACK})"
 		fi
 		if ((crashed)) || [[ $APP_KIND == worker ]]; then
-			die "приложение падает при запуске — причина ${where}. Если ему не хватает переменных окружения, задайте их на странице приложения в дашборде airlok или впишите в ${APP_DIR}/shared/user.env и опубликуйте снова"
+			die "приложение падает при запуске — причина ${where}. Если ему не хватает переменных окружения, $(env_advice) и опубликуйте снова"
 		fi
 		local path
 		path=$(release_health "$RELEASE")

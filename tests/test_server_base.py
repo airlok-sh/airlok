@@ -30,11 +30,11 @@ serverbase = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(serverbase)
 
 
-def func(*names):
+def func(*names, src=SRC):
     """Текст функций server-base.sh: многострочных и в одну строку."""
     out = []
     for name in names:
-        m = re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, SRC, re.M | re.S) or re.search(r"^%s\(\) \{.*\}\n" % name, SRC, re.M)
+        m = re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S) or re.search(r"^%s\(\) \{.*\}\n" % name, src, re.M)
         out.append(m.group(0))
     return "\n".join(out)
 
@@ -448,6 +448,8 @@ files() { echo "$ETC/nginx.conf"; ! grep -q 'conf.d/' "$ETC/nginx.conf" || ls "$
         self.ubuntu()
         self.fake("nginx", "ETC=%s\n%s" % (self.etc, self.NGINX))
         self.fake("systemctl", "exit 0")
+        self.fake("usermod", "exit 0")
+        self.fake("id", "echo nginx")
         self.fake("python3", '[[ $2 != nginx-uploads ]] || exit 10; exec %s "$@"' % sys.executable)
 
     def ubuntu(self, extra=""):
@@ -468,8 +470,8 @@ files() { echo "$ETC/nginx.conf"; ! grep -q 'conf.d/' "$ETC/nginx.conf" || ls "$
     def web(self, log_format='write_if_changed /etc/nginx/conf.d/airlok-log.conf 0644 <<<"log_format airlok x;"'):
         script = ('source "$1"; %s; nginx_lock() { :; }; nginx_unlock() { :; }; default_site_pristine() { :; }; '
                   'eval "$2"; NGINX_DOWN="nginx не запускается"; web' % PORTABLE_WRITE)
-        funcs = "ensure_log_format() { %s; }\n" % log_format + func("nginx_files", "nginx_save", "nginx_restore", "nginx_heal", "web", "nginx_test")
-        funcs = funcs.replace("/etc/nginx", self.etc)
+        funcs = "ensure_log_format() { %s; }\n" % log_format + func("nginx_files", "nginx_save", "nginx_restore", "nginx_heal", "web", "nginx_sites", "nginx_test")
+        funcs = funcs.replace("/etc/nginx", self.etc).replace("/var/www", os.path.join(self.root, "www"))
         open(self.calls, "w").close()
         return subprocess.run(["bash", "-c", script, "bash", LIB, funcs], capture_output=True, text=True,
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "TMPDIR": self.root})
@@ -563,6 +565,45 @@ files() { echo "$ETC/nginx.conf"; ! grep -q 'conf.d/' "$ETC/nginx.conf" || ls "$
                      log_format='echo "мешает log_format" >/etc/nginx/broken; trap "rm -f /etc/nginx/broken" EXIT')
         self.assertEqual(os.readlink(os.path.join(self.etc, "sites-enabled", "default")), "../sites-available/default")
 
+    def test_nginx_org_gets_a_folder_and_own_file(self):
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, ""))
+        os.rmdir(os.path.join(self.etc, "sites-enabled"))
+        theirs = self.files()["nginx.conf"]
+        self.works()
+        self.assertEqual(self.files()["nginx.conf"], theirs)
+        self.assertEqual(self.files()["conf.d/zz-airlok-sites.conf"], "include %s/sites-enabled/airlok-*.conf;\n" % self.etc)
+        self.assertTrue(os.path.isdir(os.path.join(self.etc, "sites-enabled")))
+        self.assertIn("usermod -aG www-data nginx", self.called())
+        self.fake("id", "echo nginx www-data")
+        self.works()
+        self.assertNotIn("usermod -aG www-data nginx", self.called())
+        self.assertNotIn("systemctl reload-or-restart nginx", self.called())
+        self.ubuntu()
+        self.works()
+        self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files(), "папку подключил сам человек: дважды одни сайты не читаем")
+
+    def test_person_connected_the_folder_to_nginx_org(self):
+        self.works()
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, "    include %s/sites-enabled/*;\n" % self.etc))
+        self.works()
+        self.assertIn("usermod -aG www-data nginx", self.called())
+        self.assertIn("systemctl reload-or-restart nginx", self.called(), "группу рабочие процессы получат после перечитывания")
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "www", "html")))
+
+    def test_nginx_that_does_not_read_conf_d(self):
+        self.put("nginx.conf", "user nginx;\nhttp {\n}\n")
+        self.refused("не читает папку", "внутри блока http")
+        self.put("snippets/airlok-security-headers.conf", "# сервер настроили раньше, на нём одни боты\n")
+        self.assertIn("не читает папку", self.works().stdout, "обновление агента не падает")
+
+    def test_old_sites_nginx_never_read(self):
+        """Файлы в sites-enabled остались, а nginx.conf их не подключал: негодный не останавливает обновление."""
+        self.put("nginx.conf", self.CONF % ("nginx", self.etc, ""))
+        self.put("snippets/airlok-security-headers.conf", "# сервер настроили раньше\n")
+        self.fake("nginx", 'ETC=%s\n[ ! -e "$ETC/conf.d/zz-airlok-sites.conf" ] || { echo "nginx: [emerg] cannot load certificate" >&2; exit 1; }\n%s' % (self.etc, self.NGINX))
+        self.assertIn("сайты Airlok не подключены", self.works().stdout)
+        self.assertNotIn("conf.d/zz-airlok-sites.conf", self.files())
+
     def test_dead_nginx_is_explained(self):
         self.fake("systemctl", "exit 1")
         out = self.web()
@@ -571,8 +612,8 @@ files() { echo "$ETC/nginx.conf"; ! grep -q 'conf.d/' "$ETC/nginx.conf" || ls "$
 
 
 class HttpDirectivesTest(unittest.TestCase):
-    def has(self, text, directive, path="/etc/nginx/conf.d/my.conf"):
-        out = subprocess.run([sys.executable, os.path.join(RECIPES, "serverbase.py"), "nginx-has", directive], capture_output=True, text=True,
+    def has(self, text, *args, path="/etc/nginx/conf.d/my.conf"):
+        out = subprocess.run([sys.executable, os.path.join(RECIPES, "serverbase.py"), "nginx-has", *args], capture_output=True, text=True,
                              input="# configuration file %s:\n%s\n" % (path, text))
         self.assertIn(out.returncode, (0, 10), out.stderr)
         return out.returncode == 0
@@ -587,6 +628,13 @@ class HttpDirectivesTest(unittest.TestCase):
         ):
             self.assertEqual(self.has(text, "server_tokens"), want, text)
         self.assertFalse(self.has("server_tokens off;", "server_tokens", path="/etc/nginx/conf.d/00-airlok.conf"), "своя строка")
+
+    def test_include_that_takes_our_sites(self):
+        site = "/etc/nginx/sites-enabled/airlok-app.conf"
+        for path, want in (("/etc/nginx/sites-enabled/*", True), ("sites-enabled/*.conf", True), ('"/etc/nginx/sites-enabled/*.conf"', True),
+                           ("/etc/nginx/sites-enabled/shop.conf", False), ("/etc/nginx/*.conf", False), ("/etc/nginx/conf.d/*.conf", False)):
+            self.assertEqual(self.has("http { include %s; }" % path, "include", site), want, path)
+        self.assertFalse(self.has("http { server { include /etc/nginx/sites-enabled/*; } }", "include", site))
 
 
 class BruteforceTest(AptCase):
@@ -851,6 +899,37 @@ class DefaultSiteTest(AptCase):
     def test_own_files_in_www_stay(self):
         open(os.path.join(self.www, "index.html"), "w").close()
         self.assertFalse(self.pristine())
+
+
+class DomainFreeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.etc = tmp.name
+        for folder in ("sites-enabled", "conf.d"):
+            os.mkdir(os.path.join(self.etc, folder))
+
+    def put(self, name, domain):
+        with open(os.path.join(self.etc, name), "w") as f:
+            f.write("server {\n    server_name %s;\n}\n" % domain)
+
+    def taken(self):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            text = func("ensure_domain_free", src=f.read()).replace("/etc/nginx", self.etc)
+        out = subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; APP_NAME=shop APP_DOMAIN=shop.example.ru; ensure_domain_free', "bash", LIB, text], capture_output=True, text=True)
+        self.assertEqual(out.returncode != 0, "домен shop.example.ru уже" in out.stderr, out.stderr)
+        return out.returncode != 0
+
+    def test_other_sites(self):
+        self.assertFalse(self.taken())
+        self.put("sites-enabled/my", "www.my.example.ru Shop.example.ru")
+        self.assertTrue(self.taken())
+
+    def test_site_in_conf_d(self):
+        self.put("conf.d/my.conf", "shop.example.ru")
+        self.assertTrue(self.taken(), "nginx с nginx.org: сайты человека лежат здесь")
+        self.put("sites-enabled/airlok-shop.conf", "shop.example.ru")
+        self.assertFalse(self.taken(), "сайт уже опубликован: выкатку не останавливаем")
 
 
 def site_with_uploads(app_dir):

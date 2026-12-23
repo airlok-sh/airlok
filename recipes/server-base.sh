@@ -350,8 +350,8 @@ bruteforce() {
 
 # Файлы nginx, которые правит web. Сайты приложений дописывает nginx-uploads.
 nginx_files() {
-	printf '/etc/nginx/%s\n' conf.d/00-airlok.conf conf.d/airlok-log.conf snippets/airlok-security-headers.conf \
-		sites-enabled/default
+	printf '/etc/nginx/%s\n' conf.d/00-airlok.conf conf.d/airlok-log.conf conf.d/zz-airlok-sites.conf \
+		snippets/airlok-security-headers.conf sites-enabled/default
 	compgen -G '/etc/nginx/sites-available/airlok-*.conf' || true
 }
 
@@ -444,12 +444,57 @@ EOF
 	10) ;;
 	*) note "запрет ссылок в загрузках заработает после следующей публикации сайтов" ;;
 	esac
+	nginx_sites && changed=yes
 	[[ $changed == no ]] || nginx_test yes
 	rm -rf "${NGINX_SAVED:?}"
 	[[ $changed == no ]] || systemctl reload-or-restart nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
 	systemctl enable --now nginx >/dev/null 2>&1 || die "$NGINX_DOWN"
 	nginx_unlock
 	ok "версия скрыта, общие заголовки безопасности готовы${default}"
+}
+
+# nginx_sites — читает ли nginx сайты из sites-enabled. У nginx с nginx.org такой папки нет: заводим её и подключаем
+# своим файлом только сайты Airlok, а nginx.conf не трогаем. Файл читается последним, чтобы запросы без своего сайта,
+# как и раньше, получал сайт человека. Возвращает 0, если настройки изменились.
+nginx_sites() {
+	local conf=/etc/nginx/conf.d/zz-airlok-sites.conf dump user changed=1 before=no
+	# Сервер уже настроен, и на нём могут работать одни боты: обновление агента из-за сайтов не останавливаем.
+	[[ -e $NGINX_SAVED/etc/nginx/snippets/airlok-security-headers.conf ]] && before=yes
+	dump=$(nginx -T 2>/dev/null) || nginx_test yes
+	if [[ $dump != *"# configuration file /etc/nginx/conf.d/airlok-log.conf:"* ]]; then
+		local missing="nginx не читает папку /etc/nginx/conf.d, а в ней общие настройки сайтов Airlok. Добавьте в /etc/nginx/nginx.conf внутри блока http строку include /etc/nginx/conf.d/*.conf;"
+		if [[ $before == yes ]]; then
+			note "$missing"
+			return 1
+		fi
+		nginx_restore
+		die "${missing} и запустите команду ещё раз"
+	fi
+	# Эту папку тоже заводит пакет Ubuntu, а в ней Let's Encrypt проверяет домен.
+	mkdir -p /var/www/html
+	# Загрузки приложений открыты группе www-data, а nginx с nginx.org работает под своим пользователем.
+	user=$(awk '$1 == "user" { sub(/;.*/, "", $2); print $2; exit }' <<<"$dump")
+	if [[ $user == nginx && " $(id -nG nginx 2>/dev/null) " != *" www-data "* ]]; then
+		if usermod -aG www-data nginx; then
+			changed=0
+		else
+			note "nginx не сможет отдавать загруженные файлы: добавьте его в группу (sudo usermod -aG www-data nginx) и перезапустите"
+		fi
+	fi
+	if python3 "$RECIPES_DIR/serverbase.py" nginx-has include /etc/nginx/sites-enabled/airlok-app.conf <<<"$dump"; then
+		[[ -e $conf ]] || return "$changed"
+		rm -f "$conf"
+		return 0
+	fi
+	mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+	write_if_changed "$conf" 0644 <<<"include /etc/nginx/sites-enabled/airlok-*.conf;" || return "$changed"
+	# В папке могли остаться сайты, которые nginx до сих пор не читал, в том числе негодные.
+	if [[ $before == yes ]] && ! nginx -t -q 2>/dev/null; then
+		rm -f "$conf"
+		note "сайты Airlok не подключены: nginx не принял один из файлов /etc/nginx/sites-enabled/airlok-*.conf. Уберите лишний и обновите агента ещё раз"
+		return "$changed"
+	fi
+	ok "сайты Airlok подключены отдельным файлом ${conf}, nginx.conf не тронут"
 }
 
 # nginx_test ГОДНЫЕ — принимает ли nginx настройки. Нет — вернуть файлы и остановиться. ГОДНЫЕ=yes — до

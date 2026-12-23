@@ -13,6 +13,8 @@
 отбрасываются, а в логи уходит строка о том, сколько пропущено. Если дашборд недоступен,
 строки копятся в памяти до 5 МБ, дальше выбрасываются самые старые. Где остановились
 в каждом контейнере, запоминается на диске: после перезапуска службы строки не повторяются.
+
+Значения переменных приложения в строках заменяются на «[скрыто]» ещё здесь (secretmask.py).
 """
 import calendar
 import collections
@@ -30,6 +32,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from metrics import conf_value, load_json, save_json  # noqa: E402
+from secretmask import Mask  # noqa: E402
 
 DASHBOARD_CONF = "/etc/airlok/dashboard.env"
 APPS_ROOT = "/srv/apps"
@@ -105,6 +108,11 @@ class Buffer:
         self.tokens = {}
         self.skipped = collections.Counter()
         self.lost = collections.Counter()
+        self.masks = {}
+
+    def mask(self, app):
+        with self.lock:
+            return self.masks.setdefault(app, Mask(app))
 
     @staticmethod
     def weight(e):
@@ -133,7 +141,11 @@ class Buffer:
             if not self._take(app):
                 self.skipped[app] += 1
                 return
-            self._push({"app": app, "ts": ts, "stream": stream, "line": line[:MAX_LINE]})
+        # До обрезки: половину секрета на конце строки по значению уже не узнать. Запас — потому что строка могла прийти
+        # обрезанной: docker logs режет по байтам, очередь задач — до пометки с именем задачи.
+        line = self.mask(app)(line, cut=len(line) >= MAX_LINE - 64)[:MAX_LINE]
+        with self.lock:
+            self._push({"app": app, "ts": ts, "stream": stream, "line": line})
 
     def __len__(self):
         with self.lock:
@@ -235,6 +247,15 @@ def running_containers():
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_ps(out)
+
+
+def container_env(cid):
+    try:
+        out = subprocess.run(["docker", "inspect", "--format", "{{json .Config.Env}}", cid],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=True).stdout
+        return [pair for pair in json.loads(out) or [] if isinstance(pair, str)]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
 
 
 def parse_ps(out):
@@ -385,6 +406,7 @@ def main():
     backoff = 0.0
 
     def start(app, cid, service, after):
+        buf.mask(app).add_container(cid, container_env(cid))
         return Follower(app, cid, service, after, buf)
 
     while not stop.is_set():

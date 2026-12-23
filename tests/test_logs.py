@@ -45,6 +45,29 @@ class ParseTest(unittest.TestCase):
 
 
 class BufferTest(unittest.TestCase):
+    def test_secrets_are_hidden_before_cutting(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "shop", "shared"))
+            with open(os.path.join(root, "shop", "shared", "user.env"), "w", encoding="utf-8") as f:
+                f.write("KEY=secret-value-0123\n")
+            buf = logs.Buffer()
+            buf.masks["shop"] = logs.Mask("shop", root=root)
+            buf.add("shop", "t", "stdout", "x" * (logs.MAX_LINE - 5) + "secret-value-0123 хвост")
+            buf.add("shop", "t", "stdout", "x" * (logs.MAX_LINE - 7) + "secret-")
+            buf.add("shop", "t", "stdout", "короткая secret-")
+            buf.add("blog", "t", "stdout", "secret-value-0123")
+            lines = [e["line"] for e in buf.take_batch()]
+        self.assertEqual(lines[0], "x" * (logs.MAX_LINE - 5) + "[скры", "на обрезе нет половины секрета")
+        self.assertEqual(lines[1], "x" * (logs.MAX_LINE - 7) + "[скрыто"[:7])
+        self.assertEqual(lines[2:], ["короткая secret-", "secret-value-0123"], "чужое приложение этих переменных не знает")
+        self.assertTrue(all(len(line) <= logs.MAX_LINE for line in lines))
+
+    def test_container_env(self):
+        with mock.patch.object(logs.subprocess, "run", return_value=mock.Mock(stdout='["KEY=old-value-012345"]\n')):
+            self.assertEqual(logs.container_env("c1"), ["KEY=old-value-012345"])
+        with mock.patch.object(logs.subprocess, "run", side_effect=logs.subprocess.CalledProcessError(1, "docker")):
+            self.assertEqual(logs.container_env("c1"), [])
+
     def test_rate_limit_reports_skipped(self):
         clock = Clock()
         buf = logs.Buffer(clock)

@@ -408,7 +408,7 @@ emit("ok", cid, "deploy", app, repo, sha, ref, root, " ".join(title.split())[:20
 # хвост вывода, потому что причина неудачи обычно в последних строках. Этапы собираются из
 # отметок рецептов (stage в lib.sh): без отметок их нет, и дашборд оставляет прежние.
 PAYLOAD_PY='
-import datetime, json, re, sys, time
+import datetime, json, os, re, sys, time
 
 KEYS = ("source", "build", "start", "site")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -487,13 +487,37 @@ def copy_parts(path):
     return out
 
 
+# mask — без секретов приложения, о котором команда (MASK_APP). Разрезать секрет может начало куска, поэтому он
+# начинается с новой строки; cut — вывод ещё пишется, и последняя строка бывает недописанной.
+def mask(text, cut=False):
+    if not MASK:
+        return text
+    if len(text) > MASK_WINDOW:
+        text = text[-MASK_WINDOW:]
+        text = text[text.find("\n") + 1:]
+    return MASK(text, cut)
+
+
+MASK, MASK_WINDOW = None, 256 << 10
+if os.environ.get("MASK_APP"):
+    try:
+        sys.path.insert(0, os.environ["RECIPES_DIR"])
+        from secretmask import Mask
+        MASK = Mask(os.environ["MASK_APP"], [os.environ.get("PANEL_ENV")])
+        MASK.current()
+    except (ImportError, OSError) as e:
+        # Итог команды дойти должен, а текст, в котором могли остаться секреты, — нет.
+        MASK = lambda text, cut=False, why="вывод скрыт: переменные приложения не прочитать (%s)" % e: text and why
 mode, status, message, log_path, stages_path = sys.argv[1:6]
 title_path = sys.argv[6] if len(sys.argv) > 6 else ""
 # progress — строки APT::Status-Fd, result — состав копии.
 extra_path = sys.argv[7] if len(sys.argv) > 7 else ""
 log = ANSI.sub("", read(log_path))
-tail = log.encode()[-32768:].decode("utf-8", "ignore")
+tail = mask(log, mode == "progress").encode()[-32768:].decode("utf-8", "ignore")
 st = stages(stages_path, status if mode == "result" else "running", time.time())
+for s in st or []:
+    if "note" in s:
+        s["note"] = mask(s["note"])
 if mode == "progress":
     body = {"log": tail, "stages": st or []}
     if extra_path:
@@ -504,7 +528,7 @@ if not message:
     prefix = "Ошибка:" if status == "failed" else "Готово:"
     for line in reversed(log.splitlines()):
         if line.startswith(prefix):
-            message = line[len("Ошибка:"):].strip() if status == "failed" else line.strip()
+            message = mask(line[len("Ошибка:"):].strip() if status == "failed" else line.strip())
             break
 if not message and status == "failed":
     message = "команда завершилась с ошибкой, подробности в журнале"
@@ -556,7 +580,8 @@ send_result() {
 # должна подхватить недописанный.
 result_file() {
 	local tmp=$RESULTS_DIR/.$1.tmp
-	install -d -m 700 "$RESULTS_DIR" && python3 -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
+	install -d -m 700 "$RESULTS_DIR" && MASK_APP=${MASK_APP:-} RECIPES_DIR=${RECIPES_DIR:-} PANEL_ENV=${PANEL_ENV:-} \
+		python3 -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
 	rm -f "$tmp"
 	return 1
 }
@@ -586,9 +611,10 @@ resume_later() {
 # отправить настоящий итог. Служба кончилась, не оставив итога, — её оборвали.
 resume_jobs() {
 	[[ -s $RESUME ]] || return 0
-	local id kind unit log status outcome stages title limit
+	local id kind unit log status outcome stages title limit MASK_APP
 	while read -r id kind unit log; do
 		[[ $id =~ ^[0-9a-fA-F-]{36}$ && $unit =~ ^airlok-(publish|restart)-[a-z][a-z0-9-]{1,30}$ ]] || continue
+		MASK_APP=${unit#airlok-*-}
 		echo "команда ${id}: ждём, пока ${unit} закончит"
 		limit=$((SECONDS + DEPLOY_TIMEOUT))
 		while systemctl is-active --quiet "$unit" && ((SECONDS < limit)); do
@@ -710,7 +736,8 @@ results_flusher() {
 stream_progress() {
 	local id=$1 log=$2 stages=$3 apt_status=${4:-} body=$RUN_DIR/progress.json sent="" sum code
 	while sleep "$PROGRESS_EVERY"; do
-		python3 -c "$PAYLOAD_PY" progress running "" "$log" "$stages" "" "$apt_status" >"$body" || continue
+		MASK_APP=${MASK_APP:-} RECIPES_DIR=${RECIPES_DIR:-} PANEL_ENV=${PANEL_ENV:-} \
+			python3 -c "$PAYLOAD_PY" progress running "" "$log" "$stages" "" "$apt_status" >"$body" || continue
 		sum=$(cksum <"$body")
 		[[ $sum == "$sent" ]] && continue
 		code=$(dashboard_fetch POST "/agent/v1/commands/${id}/log" /dev/null "@${body}") || code=000
@@ -735,7 +762,7 @@ open_env() {
 
 run_deploy() {
 	local id=$1 app=$2 repo=$3 sha=$4 ref=$5 root=$6 title=$7 token=$8 domain=$9 has_env=${10} git_auth=${11:-}
-	local log=$CMD_LOG stages=$STATE_DIR/command.stages subject=$STATE_DIR/command.title public=0 rc message="" streamer panel=""
+	local MASK_APP=$app log=$CMD_LOG stages=$STATE_DIR/command.stages subject=$STATE_DIR/command.title public=0 rc message="" streamer panel=""
 	[[ -z $token ]] && public=1
 	echo "команда ${id}: публикация ${repo}${root:+/${root}} ${sha:0:12} «${title}» как ${app}${domain:+ на ${domain}}"
 	if [[ $has_env == 1 ]]; then
@@ -762,13 +789,14 @@ run_deploy() {
 	rc=$?
 	kill "$streamer" 2>/dev/null
 	wait "$streamer" 2>/dev/null
-	rm -f "$RUN_DIR/progress.json" "$PANEL_ENV"
+	rm -f "$RUN_DIR/progress.json"
 	if ((rc == 124 || rc == 137)); then
 		message="публикация не уложилась в $((DEPLOY_TIMEOUT / 60)) минут и была остановлена"
 	fi
 	# Службу агента остановили, когда публикация уже меняла версию: её служба доводит дело до конца.
 	if [[ ${LONG_STOP:-} == 1 ]] && job_pending "$id" "airlok-publish-${app}"; then
 		resume_later "$id" deploy "airlok-publish-${app}" "$log"
+		rm -f "$PANEL_ENV"
 		return
 	fi
 	if ((rc == 0)); then
@@ -776,13 +804,14 @@ run_deploy() {
 	else
 		send_result "$id" failed "$message" "$log" "$stages" "$subject"
 	fi
-	rm -f "$subject"
+	# После итога: публикация могла упасть раньше, чем сохранила новые значения, а прятать в логе надо и их.
+	rm -f "$subject" "$PANEL_ENV"
 }
 
 # run_restart — перезапуск выкаченного приложения без сборки: с переменными из дашборда, если
 # они пришли.
 run_restart() {
-	local id=$1 app=$2 has_env=$3 log=$CMD_LOG rc message="" panel=""
+	local id=$1 app=$2 MASK_APP=$2 has_env=$3 log=$CMD_LOG rc message="" panel=""
 	echo "команда ${id}: перезапуск ${app}"
 	if [[ $has_env == 1 ]]; then
 		if ! open_env "$app"; then
@@ -797,7 +826,6 @@ run_restart() {
 	AIRLOK_JOB_ID=$id AIRLOK_PANEL_ENV=$panel timeout --kill-after=30 "$RESTART_TIMEOUT" "$RECIPES_DIR/app-restart.sh" "$app" \
 		</dev/null >"$log" 2>&1
 	rc=$?
-	rm -f "$PANEL_ENV"
 	if ((rc == 124 || rc == 137)); then
 		message="перезапуск не уложился в $((RESTART_TIMEOUT / 60)) минут и был остановлен"
 	fi
@@ -806,11 +834,12 @@ run_restart() {
 	else
 		send_result "$id" failed "$message" "$log"
 	fi
+	rm -f "$PANEL_ENV"
 }
 
 # run_remove — убрать приложение с сервера: после успеха дашборд удаляет его и у себя.
 run_remove() {
-	local id=$1 app=$2 with_data=$3 log=$CMD_LOG rc message="" args=()
+	local id=$1 app=$2 MASK_APP=$2 with_data=$3 log=$CMD_LOG rc message="" args=()
 	[[ $with_data == 1 ]] && args=(--with-data)
 	echo "команда ${id}: удаление ${app}${args:+ вместе с данными}"
 	install -m 600 /dev/null "$log"
@@ -927,7 +956,7 @@ run_ssh_password() {
 # run_data_move — данные приложения: выгрузить и загрузить при переезде, запустить остановленное
 # снова, сделать копию базы или восстановить её. Ссылки на хранилище — только в окружении app-data.sh.
 run_data_move() {
-	local id=$1 op=$2 app=$3 db_url=$4 files_url=$5 data_url=$6 log=$CMD_LOG parts=$RUN_DIR/copy-parts rc status=failed message=""
+	local id=$1 op=$2 app=$3 MASK_APP=$3 db_url=$4 files_url=$5 data_url=$6 log=$CMD_LOG parts=$RUN_DIR/copy-parts rc status=failed message=""
 	echo "команда ${id}: данные ${app} — ${op}"
 	install -m 600 /dev/null "$log"
 	rm -f "$parts"
@@ -1348,10 +1377,10 @@ stop_current() {
 		if job_pending "$CUR_ID" "airlok-restart-${CUR_APP}"; then
 			resume_later "$CUR_ID" restart "airlok-restart-${CUR_APP}" "$CUR_LOG"
 		else
-			LONG_STOP=1 CMD_KIND=$CUR_KIND send_result "$CUR_ID" failed "" "$CUR_LOG"
+			MASK_APP=$CUR_APP LONG_STOP=1 CMD_KIND=$CUR_KIND send_result "$CUR_ID" failed "" "$CUR_LOG"
 		fi
 		;;
-	*) LONG_STOP=1 CMD_KIND=$CUR_KIND send_result "$CUR_ID" failed "" "$CUR_LOG" ;;
+	*) MASK_APP=$CUR_APP LONG_STOP=1 CMD_KIND=$CUR_KIND send_result "$CUR_ID" failed "" "$CUR_LOG" ;;
 	esac
 }
 

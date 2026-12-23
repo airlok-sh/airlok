@@ -339,6 +339,36 @@ run_data_move 1 backup shop "" "" ""; run_data_move 2 start shop "" "" ""
         self.assertEqual(got["stages"][1]["note"], "Go", "повторная отметка без пометки её не стирает")
         self.assertEqual(got["stages"][1]["started_at"], "2026-10-26T07:33:25Z", "и не сдвигает начало")
 
+    def test_app_secrets_are_hidden(self):
+        """Значения из shared/*.env и новые, ещё не сохранённые, не уходят ни в логе, ни в причине, ни в пометке этапа."""
+        saved, fresh, root = "saved-password-0123", "fresh-password-4567", os.path.join(self.tmp.name, "apps")
+        os.makedirs(os.path.join(root, "shop", "shared"))
+        for path, value in ((os.path.join(root, "shop", "shared", "user.env"), saved), (os.path.join(self.tmp.name, "panel.env"), fresh)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"KEY='{value}'\n")
+        with open(self.log, "w", encoding="utf-8") as f:
+            f.write(f"{fresh}\n" + "шаг\n" * 200000 + f"a {saved}\n" * 3000 + f"Ошибка: нет связи с {saved}\nпароль {fresh[:10]}")
+        self.mark(f"1793000000 source running {fresh}")
+        code = PAYLOAD_PY.replace("from secretmask import Mask", f"import secretmask; secretmask.APPS_ROOT = {root!r}; Mask = secretmask.Mask")
+        env = {**os.environ, "MASK_APP": "shop", "RECIPES_DIR": os.path.dirname(AGENT), "PANEL_ENV": os.path.join(self.tmp.name, "panel.env")}
+        for mode in ("progress", "result"):
+            out = subprocess.run([sys.executable, "-c", code, mode, "failed", "", self.log, self.stages, ""], env=env, capture_output=True, check=True)
+            got = json.loads(out.stdout)
+            self.assertNotIn(saved, out.stdout.decode())
+            self.assertNotIn(fresh, out.stdout.decode())
+            self.assertGreater(len(got["log"].encode()), 32000, "маска не укоротила показанный кусок")
+            self.assertEqual(got["stages"][0]["note"], "[скрыто]")
+        self.assertEqual(got["message"], "нет связи с [скрыто]")
+        self.assertEqual(self.payload("progress")["log"][-10:], fresh[:10], "команда не о приложении: прятать нечего")
+
+    def test_result_survives_without_mask(self):
+        out = subprocess.run([sys.executable, "-c", PAYLOAD_PY, "result", "failed", "", self.log, "", ""], capture_output=True, check=True,
+                             env={**os.environ, "MASK_APP": "shop", "RECIPES_DIR": self.tmp.name})
+        got = json.loads(out.stdout)
+        self.assertEqual(got["status"], "failed")
+        self.assertIn("вывод скрыт", got["log"])
+        self.assertIn("вывод скрыт", got["message"])
+
     def test_failed_result(self):
         self.mark("1793000000 source running", "1793000005 build running Go")
         got = self.payload("result", "failed")

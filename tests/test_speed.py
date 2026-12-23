@@ -2,6 +2,7 @@
 
 Разбор маячков и гистограммы должны совпадать с internal/speed в backend (speed_test.go).
 """
+import fcntl
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ def load(name):
 
 speed = load("speed")
 metrics = load("metrics")
+LOCK = speed.NGINX_LOCK
 
 MINUTE = 1761541200  # 2025-10-27T05:00:00Z
 CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36"
@@ -156,9 +158,9 @@ class ApplyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.nginx = os.path.join(tmp.name, "nginx")
         os.makedirs(os.path.join(self.nginx, "sites-available"))
-        was = speed.NGINX_DIR, speed.SHARE_DIR
-        speed.NGINX_DIR, speed.SHARE_DIR = self.nginx, os.path.join(tmp.name, "share")
-        self.addCleanup(lambda: setattr(speed, "NGINX_DIR", was[0]) or setattr(speed, "SHARE_DIR", was[1]))
+        for name, value in (("NGINX_DIR", self.nginx), ("SHARE_DIR", os.path.join(tmp.name, "share")), ("NGINX_LOCK", os.path.join(tmp.name, "lock"))):
+            self.addCleanup(setattr, speed, name, getattr(speed, name))
+            setattr(speed, name, value)
         self.calls = []
         self.nginx_ok = True
 
@@ -206,6 +208,17 @@ class ApplyTest(unittest.TestCase):
 
         self.assertTrue(speed.apply(set(), run=self.run_cmd))
         self.assertFalse(os.path.exists(self.snippet("shop")))
+
+    def test_waits_while_sites_are_edited(self):
+        self.site("shop")
+        with open(speed.NGINX_LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse(speed.apply({"shop"}, run=self.run_cmd))
+            self.assertEqual(self.calls, [])
+            self.assertFalse(os.path.exists(self.snippet("shop")))
+        self.assertTrue(speed.apply({"shop"}, run=self.run_cmd))
+        with open(os.path.join(RECIPES, "lib.sh"), encoding="utf-8") as f:
+            self.assertIn("\nNGINX_LOCK=%s\n" % LOCK, f.read(), "замок один на все рецепты")
 
     def test_nginx_refused_reverts(self):
         old = site_conf("shop").replace(speed.include_line("shop"), "")

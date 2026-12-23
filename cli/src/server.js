@@ -116,8 +116,11 @@ export const system = {
 
 function sshArgs(key, target, opts = {}) {
   const args = ['-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30']
-  if (opts.batch !== false) args.push('-o', 'BatchMode=yes')
-  if (key) args.push('-i', key)
+  // Сервер считает каждый предложенный ключ попыткой входа, а их обычно шесть. Все ключи из ssh-agent
+  // исчерпали бы их раньше, чем дело дошло до пароля или до ключа Airlok.
+  if (opts.batch === false) args.push('-o', 'PubkeyAuthentication=no')
+  else args.push('-o', 'BatchMode=yes')
+  if (key) args.push('-i', key, '-o', 'IdentitiesOnly=yes')
   if (opts.port) args.push('-p', String(opts.port))
   return [...args, '--', target.dest]
 }
@@ -300,9 +303,12 @@ async function connectDevice(api, serverId, usedKey, home, io, sys) {
 // человека). Пароль от сервера спрашивает сам ssh в терминале: CLI и ИИ-агент его не видят.
 async function ensureAccess(target, key, port, io, sys, echo) {
   const hasKey = Boolean(await stat(key).catch(() => null))
-  const probe = await sys.run('ssh', [...sshArgs(hasKey ? key : '', target, { port }), 'true'])
-  if (probe.code === 0) return hasKey ? key : ''
-  explainProbe(probe.output, target)
+  // Ключ Airlok мог остаться от другого сервера, а на этот пускает собственный ключ человека.
+  for (const used of hasKey ? [key, ''] : ['']) {
+    const probe = await sys.run('ssh', [...sshArgs(used, target, { port }), 'true'])
+    if (probe.code === 0) return used
+    explainProbe(probe.output, target)
+  }
 
   if (!io.interactive) {
     throw new ServerError(

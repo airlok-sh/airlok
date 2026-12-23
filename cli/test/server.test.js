@@ -206,6 +206,8 @@ test('server connect in a terminal makes a key, puts it on the server and confir
   assert.equal(sys.calls[1].args.at(-1), key)
   assert.equal(sys.calls[2].input, 'ssh-ed25519 AAAA airlok@test\n')
   assert.ok(!sys.calls[2].args.includes('BatchMode=yes'), 'здесь ssh спрашивает пароль')
+  assert.ok(sys.calls[2].args.includes('PubkeyAuthentication=no'), 'ключи из ssh-agent не съедают попытки входа до пароля')
+  assert.ok(sys.calls[3].args.includes('IdentitiesOnly=yes'), 'проверяем именно ключ Airlok')
   assert.ok(sys.calls[4].args.includes(key))
   assert.match(sys.calls[4].args.at(-1), /; env AIRLOK_SSH_CONFIRM=cli bash .* --ssh-keys-only$/)
   assert.match(sys.calls[5].args.at(-1), /confirm-ssh/)
@@ -222,6 +224,23 @@ test('server connect works with a dashboard that has no devices yet', async (t) 
   assert.equal(await main(['server', 'connect', '1.2.3.4', '--json'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys), 0)
   assert.equal(JSON.parse(io.outLines[0]).device, '')
   assert.doesNotMatch(io.errLines.join('\n'), /не добавился/)
+})
+
+test('server connect falls back to the user keys when the Airlok key is from another server', async (t) => {
+  const dash = await fakeDashboard()
+  t.after(dash.close)
+  const dir = await home()
+  await mkdir(join(dir, '.ssh'))
+  await writeFile(join(dir, '.ssh', 'airlok_ed25519'), 'key')
+  const sys = fakeSystem(dash, [
+    { code: 255, output: 'Permission denied (publickey).' },
+    { code: 0 },
+    { code: 0, online: true },
+  ])
+  const io = captureIO()
+  assert.equal(await main(['server', 'connect', '1.2.3.4'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: dir }, sys), 0, io.errLines.join('\n'))
+  const key = join(dir, '.ssh', 'airlok_ed25519')
+  assert.deepEqual(sys.calls.slice(0, 3).map((c) => c.args.includes(key)), [true, false, false])
 })
 
 test('server connect retries reuse a server that never came online', async (t) => {

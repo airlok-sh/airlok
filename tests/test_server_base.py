@@ -1908,30 +1908,41 @@ class SSHHardeningTest(AptCase):
         self.dropin = os.path.join(root, "00-airlok.conf")
         self.pending = os.path.join(root, "state", "ssh-pending")
         self.rollback = os.path.join(root, "rollback")
-        self.fake("sshd", '[[ $1 == -t ]] && exit "${SSHD_T_RC:-0}"\n'
-                  'printf "%b\\n" "${SSHD_CONF:-passwordauthentication yes\\npermitrootlogin yes}"')
+        self.sshd_run = os.path.join(root, "run-sshd")
+        self.reread = os.path.join(root, "reread")
+        # Папки sshd нет во всех тестах: так на Ubuntu 24.04 после перезагрузки, пока по SSH никто не подключался.
+        self.fake("sshd", '[[ -d "%s" ]] || { echo "Missing privilege separation directory" >&2; exit 255; }\n'
+                  '[[ $1 == -t ]] && exit "${SSHD_T_RC:-0}"\n'
+                  'printf "%%b\\n" "${SSHD_CONF:-passwordauthentication yes\\npermitrootlogin yes}"' % self.sshd_run)
+        # IDLE — служба ssh не запущена: reload тогда падает, а команды с try- ничего не делают.
         self.fake("systemctl", 'case $1 in\nstop) [[ -n ${TIMER:-} ]] ;;\nis-enabled) exit "${ENABLED_RC:-1}" ;;\n'
-                  'enable) exit "${ENABLE_RC:-0}" ;;\nesac')
+                  'enable) exit "${ENABLE_RC:-0}" ;;\nreload | try-reload-or-restart)\n'
+                  '[[ -z ${IDLE:-} ]] || { [[ $1 == try-* ]]; exit; }\n'
+                  '{ [[ -e "%s" ]] && echo closed || echo open; } >>"%s" ;;\nesac' % (self.dropin, self.reread))
         self.fake("systemd-run", 'printf %%s "${@: -1}" >"%s"' % self.rollback)
 
     def run_ssh(self, command, **env):
         funcs = func("authorized_keys_present", "ssh_guard", "ssh_hardening", "confirm_ssh", "ssh_open") \
             .replace("/root/.ssh/authorized_keys", self.keys).replace("/etc/systemd/system", self.units)
-        script = ('source "$1"; eval "$2"; %s; need_root() { :; }; SSH_DROPIN=$3 SSH_PENDING=$4 '
-                  'SSH_ROLLBACK_UNIT=airlok-ssh-rollback SSH_GUARD_UNIT=airlok-ssh-guard.service SSH_ROLLBACK_SECONDS=180; "$5"'
+        script = ('source "$1"; eval "$2"; %s; need_root() { :; }; SSH_DROPIN=$3 SSH_PENDING=$4 SSHD_RUN=$5 '
+                  'SSH_ROLLBACK_UNIT=airlok-ssh-rollback SSH_GUARD_UNIT=airlok-ssh-guard.service SSH_ROLLBACK_SECONDS=180; "$6"'
                   % PORTABLE_WRITE)
         base = {k: v for k, v in os.environ.items() if k not in ("SUDO_USER", "AIRLOK_SSH_USER")}
-        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, self.dropin, self.pending, command],
+        return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, self.dropin, self.pending, self.sshd_run, command],
                               capture_output=True, text=True, env={**base, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
 
     def guard(self):
         with open(self.unit, encoding="utf-8") as f:
             return dict(line.split("=", 1) for line in f.read().splitlines() if "=" in line)
 
-    def close(self):
-        out = self.run_ssh("ssh_hardening")
+    def close(self, **env):
+        out = self.run_ssh("ssh_hardening", **env)
         self.assertEqual(out.returncode, 0, out.stderr)
         return out
+
+    def roll_back(self, **env):
+        with open(self.rollback) as f:
+            subprocess.run(["sh", "-c", f.read()], check=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
 
     def test_closing_leaves_mark_that_survives_reboot(self):
         before = int(time.time())
@@ -1954,10 +1965,28 @@ class SSHHardeningTest(AptCase):
 
     def test_timer_rollback_removes_mark(self):
         self.close()
-        with open(self.rollback) as f:
-            subprocess.run(["sh", "-c", f.read()], check=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+        self.roll_back()
         self.assertFalse(os.path.exists(self.dropin))
         self.assertFalse(os.path.exists(self.pending))
+
+    def test_running_sshd_rereads_every_change(self):
+        self.close()
+        self.roll_back()
+        self.close()
+        self.assertEqual(self.run_ssh("ssh_open").returncode, 0)
+        with open(self.reread) as f:
+            self.assertEqual(f.read().split(), ["closed", "open", "closed", "open"])
+
+    def test_nobody_connected_since_boot(self):
+        self.close(IDLE="1")
+        self.assertTrue(os.path.exists(self.dropin))
+        self.roll_back(IDLE="1")
+        self.assertFalse(os.path.exists(self.dropin))
+        self.close(IDLE="1")
+        out = self.run_ssh("ssh_open", IDLE="1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("вход по паролю открыт", out.stdout)
+        self.assertFalse(os.path.exists(self.dropin))
 
     def test_confirm_removes_mark_and_keeps_closed(self):
         self.close()

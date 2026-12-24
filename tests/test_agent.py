@@ -813,7 +813,7 @@ class HeartbeatTest(unittest.TestCase):
             script = f"""
 STATE_DIR={tmp} COPIES_DIR={copies} RECIPES_DIR={tmp} SERVER_CONF=/dev/null
 {sending}
-strict_mode() {{ return 0; }}; ctl_installed() {{ return 1; }}; sshd() {{ return 1; }}; conf_value() {{ :; }}; agent_version() {{ echo v; }}
+strict_mode() {{ return 0; }}; ctl_installed() {{ return 1; }}; ask_sshd() {{ return 1; }}; conf_value() {{ :; }}; agent_version() {{ echo v; }}
 timeout() {{ return 1; }}
 python3() {{ [[ $1 != -c ]] || cat "${{@: -1}}"/* 2>/dev/null || true; }}
 dashboard_call() {{ cat {tmp}/heartbeat.json >>{tmp}/sent; [[ -z ${{LATE:-}} ]] || echo "$LATE" >{copies}/shop; echo "$CODE"; }}
@@ -827,6 +827,25 @@ echo named >{copies}/sending; CODE=204 heartbeat; CODE=204 heartbeat; true
             subprocess.run(["bash", "-c", script], check=True, capture_output=True, timeout=30)
             with open(os.path.join(tmp, "sent"), encoding="utf-8") as f:
                 self.assertEqual(f.read().split(), ["first", "first", "second", "third", "named"], "имя приложения не спорит со служебной папкой")
+
+    def test_password_login_is_known_before_first_connection(self):
+        """После перезагрузки папки sshd ещё нет, но дашборд знает, открыт ли вход по паролю: иначе пропала бы кнопка."""
+        heartbeat = re.search(r"^heartbeat\(\) \{\n.*?^\}$", self.source, re.S | re.M).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = f"""
+source {LIB}
+set +e
+HEARTBEAT_PY=code STATE_DIR={tmp} RECIPES_DIR={tmp} SERVER_CONF=/dev/null SSHD_RUN={tmp}/sshd
+strict_mode() {{ return 0; }}; ctl_installed() {{ return 1; }}; claim_copies() {{ :; }}; agent_version() {{ echo v; }}
+timeout() {{ return 1; }}; dashboard_call() {{ echo 204; }}
+sshd() {{ [[ -d {tmp}/sshd ]] && echo "passwordauthentication $LOGIN"; }}
+python3() {{ [[ $1 != -c ]] || echo "$4" >>{tmp}/sent; }}
+{heartbeat}
+LOGIN=yes heartbeat; rmdir {tmp}/sshd; LOGIN=no heartbeat
+"""
+            subprocess.run(["bash", "-c", script], capture_output=True, timeout=30)
+            with open(os.path.join(tmp, "sent"), encoding="utf-8") as f:
+                self.assertEqual(f.read().split(), ["true", "false"])
 
     def test_reports_ai_agent(self):
         beat = self.beat(ai_report={"tools": {"claude": "2.1.0"}, "login": "yes", "remote": "running"})

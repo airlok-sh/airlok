@@ -935,7 +935,7 @@ run_ssh_password() {
 	fi
 	if ! systemctl is-active --quiet airlok-ssh-rollback.timer; then
 		# Таймера нет: пароль был закрыт раньше или на сервере нет ключей — server-base.sh сказал почему.
-		if grep -qx 'passwordauthentication no' <<<"$(sshd -T 2>/dev/null)"; then
+		if grep -qx 'passwordauthentication no' <<<"$(ask_sshd -T 2>/dev/null)"; then
 			send_result "$id" success "вход по паролю уже закрыт" "$log"
 		else
 			send_result "$id" failed "вход по паролю не закрыт: на сервере нет SSH-ключей ${user}" "$log"

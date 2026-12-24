@@ -843,7 +843,7 @@ ssh_hardening() {
 		return
 	fi
 	local conf
-	conf=$(sshd -T)
+	conf=$(ask_sshd -T)
 	# OpenSSH до 10-й версии (Ubuntu 24.04) печатает prohibit-password старым именем without-password.
 	if grep -qx 'passwordauthentication no' <<<"$conf" && grep -qxE 'permitrootlogin (prohibit|without)-password' <<<"$conf"; then
 		ok "вход только по ключу уже настроен"
@@ -860,16 +860,17 @@ KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 EOF
 	chmod 644 "$SSH_DROPIN"
-	if ! sshd -t; then
+	if ! ask_sshd -t; then
 		rm -f "$SSH_DROPIN" "$SSH_PENDING"
 		die "sshd не принял настройки, вернули как было"
 	fi
 	systemctl reset-failed "$SSH_ROLLBACK_UNIT" 2>/dev/null || true
-	# AccuracySec: без него systemd вправе сдвинуть срабатывание на минуту.
+	# AccuracySec: без него systemd вправе сдвинуть срабатывание на минуту. try-: пока к серверу не подключались, служба
+	# ssh может быть не запущена, и простой reload упал бы; настройки она прочтёт, когда запустится.
 	systemd-run --quiet --unit="$SSH_ROLLBACK_UNIT" --on-active="$SSH_ROLLBACK_SECONDS" \
 		--timer-property=AccuracySec=1s \
-		/bin/sh -c "rm -f '$SSH_DROPIN' '$SSH_PENDING' && systemctl reload ssh"
-	systemctl reload ssh
+		/bin/sh -c "rm -f '$SSH_DROPIN' '$SSH_PENDING' && systemctl try-reload-or-restart ssh"
+	systemctl try-reload-or-restart ssh
 	ok "вход по паролю выключен, root входит только по ключу"
 	# CLI проверяет вход по ключу сам, новым SSH-соединением, а агент ждёт такой вход в журнале sshd.
 	if [[ ${AIRLOK_SSH_CONFIRM:-} == cli || ${AIRLOK_SSH_CONFIRM:-} == agent ]]; then
@@ -899,12 +900,12 @@ ssh_open() {
 	rm -f "$SSH_PENDING"
 	if [[ -e $SSH_DROPIN ]]; then
 		rm -f "$SSH_DROPIN"
-		sshd -t || die "sshd не принимает свои настройки без файла airlok: проверьте /etc/ssh/sshd_config"
-		systemctl reload ssh
+		ask_sshd -t || die "sshd не принимает свои настройки без файла airlok: проверьте /etc/ssh/sshd_config"
+		systemctl try-reload-or-restart ssh
 	fi
 	# Сначала весь вывод, потом grep: grep -q выходит на первом совпадении, sshd получает SIGPIPE, и
 	# под pipefail проверка открытого входа проваливалась бы как «закрыт».
-	if grep -qxE '(passwordauthentication|kbdinteractiveauthentication) yes' <<<"$(sshd -T)"; then
+	if grep -qxE '(passwordauthentication|kbdinteractiveauthentication) yes' <<<"$(ask_sshd -T)"; then
 		ok "вход по паролю открыт"
 		return
 	fi

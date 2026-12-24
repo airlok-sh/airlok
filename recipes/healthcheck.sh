@@ -217,7 +217,7 @@ heartbeat() {
 		policy=$(python3 "$RECIPES_DIR/strict.py" answers 2>/dev/null) || policy=""
 	fi
 	ctl_installed && ctl=1
-	if conf=$(sshd -T 2>/dev/null); then
+	if conf=$(ask_sshd -T 2>/dev/null); then
 		password=false
 		grep -qxE '(passwordauthentication|kbdinteractiveauthentication) yes' <<<"$conf" && password=true
 	fi

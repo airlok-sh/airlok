@@ -912,7 +912,7 @@ compose_command() {
 	case $APP_STACK in
 	nextjs) echo '["node", "node_modules/next/dist/bin/next", "start", "-p", "'"$CONTAINER_PORT"'", "-H", "0.0.0.0"]' ;;
 	static) echo '["nginx", "-g", "daemon off;"]' ;;
-	*) python3 -c 'import json, sys; print(json.dumps(["sh", "-c", sys.argv[1]]).replace("$", "$$"))' "$RUN_CMD" ;;
+	*) python3 -I -c 'import json, sys; print(json.dumps(["sh", "-c", sys.argv[1]]).replace("$", "$$"))' "$RUN_CMD" ;;
 	esac
 }
 

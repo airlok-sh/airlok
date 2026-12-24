@@ -105,7 +105,7 @@ EOF
 find_chat_id() {
 	local token=$1
 	curl -sS --max-time 15 -K - <<<"url = \"https://api.telegram.org/bot${token}/getUpdates\"" |
-		python3 -c '
+		python3 -I -c '
 import json, sys
 data = json.load(sys.stdin)
 chats = [u["message"]["chat"]["id"] for u in data.get("result", []) if "message" in u]

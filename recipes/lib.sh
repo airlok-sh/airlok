@@ -270,6 +270,7 @@ flush_events() {
 # JSON собираем в Python: заголовок коммита может содержать кавычки и переводы строк.
 # id нужен дашборду, чтобы повтор из очереди не задвоил событие, occurred_at — чтобы
 # в истории было время события, а не время его доставки.
+# -I здесь и у остального встроенного кода: без него python взял бы json.py из папки, где запустили рецепт, и выполнил от root.
 EVENT_PY='
 import datetime, json, sys, uuid
 def event(kind, app, domain, payload):
@@ -281,7 +282,7 @@ def event(kind, app, domain, payload):
 # report_deploy ПРИЛОЖЕНИЕ ДОМЕН РЕЛИЗ ЗАГОЛОВОК СТАТУС СЕКУНДЫ СООБЩЕНИЕ
 report_deploy() {
 	[[ -r $DASHBOARD_CONF ]] || return 0
-	report_event "$(python3 -c "$EVENT_PY"'
+	report_event "$(python3 -I -c "$EVENT_PY"'
 app, domain, release, title, status, took, message = sys.argv[1:]
 event("deploy", app, domain, {"release": release[:64], "title": title[:500], "status": status,
     "duration_sec": int(took), "message": message[:2000]})
@@ -291,7 +292,7 @@ event("deploy", app, domain, {"release": release[:64], "title": title[:500], "st
 # report_health ПРИЛОЖЕНИЕ ДОМЕН up|down HTTP-КОД ПРИЧИНА
 report_health() {
 	[[ -r $DASHBOARD_CONF ]] || return 0
-	report_event "$(python3 -c "$EVENT_PY"'
+	report_event "$(python3 -I -c "$EVENT_PY"'
 app, domain, status, code, reason = sys.argv[1:]
 event("health", app, domain, {"status": status, "http_code": int(code) if code.isdigit() else 0,
     "reason": reason[:1000]})

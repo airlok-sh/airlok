@@ -33,6 +33,13 @@
   update                    версии и обновления
   update agent [КОММИТ]     обновить агента
   update system             поставить обновления системы
+  panel                     панель в браузере
+  panel install             поставить её или починить
+  panel open [ДОМЕН]        открыть вход по адресу
+  panel close               закрыть вход по адресу
+  panel link                ссылка для входа
+  panel update              обновить панель
+  panel remove              убрать её с сервера
   log [--lines N]           журнал команд дашборда
   doctor                    проверка сервера
 
@@ -82,6 +89,7 @@ SIGNERS_CONF = "/etc/airlok/allowed_signers"
 SITES = "/etc/nginx/sites-enabled"
 AUDIT_LOG = "/var/log/airlok-commands.log"
 BACKUP = "/usr/local/sbin/airlok-backup"
+PANEL = "/usr/local/bin/airlok-panel"
 BEFORE_DEPLOY = "before-deploy/"
 OS_UNIT = "airlok-os-upgrade"
 OS_LOG = "/var/lib/airlok/os-upgrade.log"
@@ -1145,6 +1153,93 @@ def upgrade_system():
     return code
 
 
+def panel_state():
+    """Что панель говорит о себе; None — её на сервере нет."""
+    if not os.path.exists(PANEL):
+        return None
+    code, out = quiet(PANEL, "status", "--json")
+    try:
+        found = json.loads(out) if code == 0 else None
+    except ValueError:
+        found = None
+    return {"version": 0, "running": False, "url": "", "paused": "", "next": 0, "unsafe": False, **(found if isinstance(found, dict) else {})}
+
+
+def cmd_panel(args, as_json):
+    action = args[0] if args else "show"
+    if action not in ("show", *CHANGES["panel"]):
+        raise CtlError(f"нет такой команды: panel {action}. Все команды: airlokctl help")
+    plain(args, *{"show": (0, 1), "open": (1, 2)}.get(action, (1,)))
+    if action == "install":
+        return install_panel()
+    state = panel_state()
+    if action == "show":
+        return show_panel(state, as_json)
+    if state is None:
+        raise CtlError("панели на сервере нет. Поставить: sudo airlokctl panel install")
+    if action == "remove":
+        if not interactive():
+            raise CtlError("это нужно подтвердить, запустите команду в терминале")
+        if not yes("Убрать панель? Сайты и приложения останутся, а пароль и ключи доступа к ней сотрутся."):
+            say("Ничего не изменилось.")
+            return 0
+        return run(PANEL, "uninstall")
+    return run(PANEL, action, *(["--domain", args[1]] if args[1:] else []))
+
+
+def show_panel(state, as_json):
+    if as_json:
+        emit({"installed": state is not None, **(state or {})})
+        return 0
+    if state is None:
+        say("Панели на сервере нет. С ней всем сервером управляют из браузера: приложениями, защитой, обновлениями, портами и заданиями. "
+            "Дашборд для неё не нужен.")
+        hint("panel install")
+        return 0
+    say(f"Панель: {('версия %s' % state['version']) if state['version'] else 'сборка без номера'}, {'работает' if state['running'] else 'не работает'}.")
+    if not state["running"]:
+        say("Поставить последнюю версию и запустить заново:")
+        hint("panel install")
+        say("Почему не работает:")
+        print("  sudo journalctl -u airlok-panel-core -u airlok-panel -n 30")
+        return 0
+    if state["paused"]:
+        say(f"Вход по адресу https://{state['paused']} закрыт: в этой версии нашли уязвимость. Обновите панель, и он откроется снова:")
+        hint("panel update")
+    elif state["next"]:
+        say(f"Вышла версия {state['next']}:")
+        hint("panel update")
+    if state["url"]:
+        say(f"Открыта по адресу {state['url']}. Ссылка для входа:")
+        hint("panel link")
+    elif not state["paused"]:
+        say("Открывается только через SSH. Как — покажет команда:")
+        hint("panel link")
+        say("Открыть вход по адресу:")
+        hint("panel open")
+    return 0
+
+
+def install_panel():
+    code = run(recipe("panel.sh"))
+    state = panel_state()
+    if code or state is None:
+        return code or 1
+    if state["url"]:
+        return run(PANEL, "link")
+    if not interactive():
+        return show_panel(state, False)
+    print("\nКак вы будете её открывать?")
+    choice = choose(["По готовому адресу, с сертификатом", "По своему домену", "Только через SSH"], "Решу потом")
+    if choice == 1:
+        return do("panel", "open")
+    if choice == 2:
+        return do("panel", "open", ask("Домен: "))
+    if choice == 3:
+        return do("panel", "link")
+    return 0
+
+
 def audit_lines(count):
     lines = []
     for path in (AUDIT_LOG, f"{AUDIT_LOG}.1"):
@@ -1199,6 +1294,9 @@ def checks():
     yield lib(f'has_signers "{SIGNERS_CONF}"')[0] == 0, "подпись новых версий проверяется", "airlokctl update agent"
     updates = system_updates()
     yield not (updates and updates[1]), "перезагрузка не нужна", "reboot"
+    if panel := panel_state():
+        yield panel["running"], "панель в браузере работает", "airlokctl panel install"
+        yield not panel["unsafe"], "в панели нет известных уязвимостей", "airlokctl panel update"
     for a in apps():
         if a.state == "unknown":
             yield False, f"{a.name}: есть свежая проверка сайта", f"{recipe('notify.sh')} install-healthcheck"
@@ -1230,10 +1328,12 @@ def cmd_doctor(args, as_json):
 
 COMMANDS = {"status": cmd_status, "policy": cmd_policy, "approvals": cmd_approvals, "approve": cmd_approve, "deny": cmd_deny,
             "repo": cmd_repo, "domain": cmd_domain, "env": cmd_env, "logs": cmd_logs,
-            "restart": cmd_restart, "remove": cmd_remove, "backup": cmd_backup, "update": cmd_update, "log": cmd_log, "doctor": cmd_doctor}
+            "restart": cmd_restart, "remove": cmd_remove, "backup": cmd_backup, "update": cmd_update, "panel": cmd_panel, "log": cmd_log,
+            "doctor": cmd_doctor}
 # Команды, которые меняют сервер: ответа в JSON у них нет.
 CHANGES = {"policy": ("enable", "disable", "set"), "repo": ("allow", "deny", "bind"), "domain": ("bind",), "env": ("set", "unset"), "backup": ("now",),
-           "update": ("agent", "system"), "restart": (), "remove": (), "approve": (), "deny": ()}
+           "update": ("agent", "system"), "panel": ("install", "open", "close", "link", "update", "remove"), "restart": (), "remove": (),
+           "approve": (), "deny": ()}
 
 
 def call(argv):
@@ -1422,6 +1522,30 @@ def update_screen():
                 do("update", "agent", commit)
 
 
+def panel_screen():
+    do("panel")
+    state = panel_state()
+    if state is None:
+        if choose(["Поставить панель"]):
+            do("panel", "install")
+        return
+    items = [("Ссылка для входа", ("link",)),
+             *([("Закрыть вход по адресу", ("close",))] if state["url"] else
+               [("Открыть по готовому адресу", ("open",)), ("Открыть по своему домену", ("open", None))]),
+             (f"Обновить до версии {state['next']}" if state["next"] else "Проверить обновления", ("update",)),
+             ("Починить: поставить заново", ("install",)), ("Убрать с сервера", ("remove",))]
+    choice = choose([title for title, _ in items])
+    if choice:
+        do("panel", *(ask("Домен: ") if arg is None else arg for arg in items[choice - 1][1]))
+
+
+def panel_note():
+    state = panel_state()
+    if state is None:
+        return "не стоит"
+    return "не работает" if not state["running"] else f"вышла версия {state['next']}" if state["next"] else ""
+
+
 def menu():
     print("Проверяем связь с дашбордом…", flush=True)
     link = dashboard_link()
@@ -1440,6 +1564,7 @@ def menu():
                  ("Переменные приложения", "", env_screen),
                  ("Копии", f"последняя {moment(last)}" if last else "", backup_screen),
                  ("Обновления", f"система: {updates[0]}" if updates and updates[0] else "", update_screen),
+                 ("Панель в браузере", panel_note(), panel_screen),
                  ("Журнал команд дашборда", "", lambda: do("log")),
                  ("Проверка сервера", "", lambda: do("doctor")))
         choice = choose([f"{title:<24}{note}".rstrip() for title, note, _ in items], "Выход")

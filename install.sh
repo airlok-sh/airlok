@@ -15,6 +15,7 @@
 #   --ai claude,codex,gemini  подготовить сервер под ИИ-агента: пользователь ai и эти инструменты (recipes/ai-agent.sh)
 #   --ai-sudo              дать пользователю ai sudo без пароля
 #   --ai-bypass            Remote Control запускает сессии Claude без подтверждений
+#   --panel                поставить панель, в которой сервером управляют из браузера (recipes/panel.sh); дашборд ей не нужен
 #
 # Для строгого режима лучше не запускать скрипт из сети, а прочитать код и поставить именно его:
 #   git clone https://github.com/airlok-sh/airlok /opt/airlok && git -C /opt/airlok checkout КОММИТ
@@ -470,7 +471,7 @@ if [[ -n ${1:-} && ${1:-} != --* ]]; then
 	shift
 	[[ $dashboard =~ $DASHBOARD_RE ]] || die_as bad_option "адрес дашборда — без пути, например https://app.airlok.ru, а здесь ${dashboard}"
 fi
-letsencrypt=0 le_email="" keys_only=0 strict=0 allow=() ai="" ai_opts=()
+letsencrypt=0 le_email="" keys_only=0 strict=0 allow=() ai="" ai_opts=() panel=0
 strict_mode && strict=1
 while (($#)); do
 	case $1 in
@@ -496,6 +497,7 @@ while (($#)); do
 		;;
 	--ai-sudo) ai_opts+=(--sudo) ;;
 	--ai-bypass) ai_opts+=(--bypass) ;;
+	--panel) panel=1 ;;
 	*) die_as bad_option "неизвестная опция: $1" ;;
 	esac
 	shift
@@ -613,8 +615,15 @@ fi
 
 if ((!keys_only)); then
 	echo "  закрыть вход по паролю (если входите по ключу): sudo ${DIR}/recipes/server-base.sh ssh"
-	exit 0
 fi
+
+# После всех подсказок: ссылка для входа должна остаться на экране последней.
+if ((panel)); then
+	echo
+	"$DIR/recipes/airlokctl.py" panel install ||
+		echo "Панель настроена не до конца, остальное готово. Что с ней и как продолжить: sudo ${DIR}/recipes/airlokctl.py panel" >&2
+fi
+((keys_only)) || exit 0
 
 # Закрываем пароль последним шагом: дальше настройки SSH откатятся через 3 минуты, если
 # вход по ключу не подтвердить, и долгая установка не должна съесть это время.

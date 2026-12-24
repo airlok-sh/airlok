@@ -112,7 +112,7 @@ class EnvFileTest(unittest.TestCase):
 class ServerTest(unittest.TestCase):
     """airlokctl целиком на поддельном сервере: свои папки, docker и рецепты."""
 
-    PATHS = ("/proc", "/srv/apps", "/etc/airlok", "/var/lib/airlok", "/var/log", "/usr/local/sbin", "/etc/systemd/system")
+    PATHS = ("/proc", "/srv/apps", "/etc/airlok", "/var/lib/airlok", "/var/log", "/usr/local/sbin", "/usr/local/bin", "/etc/systemd/system")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -128,7 +128,7 @@ class ServerTest(unittest.TestCase):
                 text = text.replace(f'"{path}', f'"{self.root}{path}').replace(f"={path}/", f"={self.root}{path}/")
             text = text.replace('LOCK_DIR = "/run"', f'LOCK_DIR = "{self.root}/run"').replace("os.geteuid() != 0", "False").replace("os.geteuid() == 0", "True")
             self.script(os.path.join(self.recipes, name), text)
-        for name in ("app-restart.sh", "app-remove.sh", "update.sh", "os-upgrade.sh"):
+        for name in ("app-restart.sh", "app-remove.sh", "update.sh", "os-upgrade.sh", "panel.sh"):
             self.script(os.path.join(self.recipes, name), f'#!/bin/bash\necho "{name} $*" >>{self.calls}\nprintf "Готово: \\033[31m{name}\\033[0m\\n"\n')
         for name, body in (("docker", 'printf "строка \\033[2Jлога\\n\\342\\200\\256рив\\n"'), ("systemctl", '[ "$2" != --quiet ] || [ "$3" != airlok-os-upgrade ]'),
                            ("systemd-run", ":"), ("nginx", ":"), ("apt-get", ":")):
@@ -328,6 +328,69 @@ class ServerTest(unittest.TestCase):
             self.says("в терминале", self.ctl(*args, stdin=b"shop\n", code=1))
         self.assertEqual((self.called(), self.shared("git.repo")), ("", "owner/shop\n"))
 
+    def panel(self, **state):
+        """Программа панели, которая отвечает заданным состоянием и записывает, о чём её просили."""
+        found = {"version": 3, "running": True, "url": "", "paused": "", "next": 0, "unsafe": False, **state}
+        self.script(self.root + "/usr/local/bin/airlok-panel", f"#!/bin/bash\nif [[ $1 == status ]]; then echo '{json.dumps(found)}'; exit; fi\n"
+                    f'echo "airlok-panel $*" >>{self.calls}\necho "ответ панели"\n')
+
+    def test_panel(self):
+        self.assertEqual(json.loads(self.ctl("panel", "--json")), {"installed": False})
+        self.says("Панели на сервере нет", self.ctl("panel"))
+        self.says("sudo airlokctl panel install", self.ctl("panel", "open", code=1))
+        self.assertNotIn("панель", self.ctl("doctor", code=1))
+        for state, phrases in (({}, ("Панель: версия 3, работает.", "sudo airlokctl panel open")),
+                               ({"version": 0}, ("сборка без номера",)),
+                               ({"url": "https://panel.example.ru", "next": 4}, ("Открыта по адресу https://panel.example.ru.", "Вышла версия 4:", "panel update")),
+                               ({"running": False, "url": "https://panel.example.ru", "next": 4}, ("не работает.", "sudo airlokctl panel install", "sudo journalctl -u airlok-panel-core")),
+                               ({"paused": "panel.example.ru", "next": 4, "unsafe": True}, ("https://panel.example.ru закрыт", "sudo airlokctl panel update"))):
+            self.panel(**state)
+            shown = self.ctl("panel")
+            self.fits(shown)
+            for phrase in phrases:
+                self.says(phrase, shown)
+            self.assertEqual({k: json.loads(self.ctl("panel", "--json"))[k] for k in state}, state)
+        self.says("✗ в панели нет известных уязвимостей", self.ctl("doctor", code=1))
+        os.unlink(self.calls)
+        for args in (("open",), ("open", "panel.example.ru"), ("close",), ("link",), ("update",)):
+            self.assertIn("ответ панели", self.ctl("panel", *args))
+        self.ctl("panel", "open", "a.example.ru", "b.example.ru", code=1)
+        self.ctl("panel", "tunnel", code=1)
+        self.says("в терминале", self.ctl("panel", "remove", code=1))
+        self.assertEqual(self.called(), "".join(f"airlok-panel {line}\n" for line in ("open", "open --domain panel.example.ru", "close", "link", "update")))
+
+    def test_broken_panel_can_be_fixed(self):
+        self.script(self.root + "/usr/local/bin/airlok-panel", "#!/bin/bash\necho 'нет такой опции' >&2\nexit 1\n")
+        self.says("сборка без номера, не работает", self.ctl("panel"))
+        self.ctl("panel", "install")
+        self.assertIn("panel.sh \n", self.called())
+
+    def test_panel_install_asks_how_to_open(self):
+        self.panel()
+        self.says("Открыть вход по адресу", self.ctl("panel", "install"))
+        self.assertEqual(self.called(), "panel.sh \n")
+        for steps, call in (((("Номер: ", "1\n"),), "open"), ((("Номер: ", "2\n"), ("Домен: ", "panel.example.ru\n")), "open --domain panel.example.ru"),
+                            ((("Номер: ", "3\n"),), "link"), ((("Номер: ", "0\n"),), None)):
+            os.unlink(self.calls)
+            text, code = self.terminal(*steps, args=("panel", "install"))
+            self.assertEqual(code, 0, text)
+            self.assertEqual(self.called(), "panel.sh \n" + (f"airlok-panel {call}\n" if call else ""))
+        os.unlink(self.calls)
+        self.panel(url="https://panel.example.ru")
+        self.terminal(args=("panel", "install"))
+        self.assertEqual(self.called(), "panel.sh \nairlok-panel link\n", "вход уже открыт, спрашивать не о чем")
+        self.script(os.path.join(self.recipes, "panel.sh"), "#!/bin/bash\nexit 1\n")
+        os.unlink(self.calls)
+        self.ctl("panel", "install", code=1)
+        self.assertEqual(self.called(), "")
+
+    def test_panel_is_removed_after_yes(self):
+        self.panel()
+        self.terminal(("да или нет: ", "нет\n"), args=("panel", "remove"))
+        self.assertEqual(self.called(), "")
+        self.terminal(("да или нет: ", "да\n"), args=("panel", "remove"))
+        self.assertEqual(self.called(), "airlok-panel uninstall\n")
+
     def test_without_a_terminal_the_menu_is_help(self):
         started = time.monotonic()
         self.assertEqual(self.ctl(), self.ctl("help"))
@@ -377,7 +440,7 @@ class ServerTest(unittest.TestCase):
     def test_menu_live(self):
         self.enable("owner/shop", profile="confirm")
         text, code = self.terminal(("Номер: ", "2\n"), ("Номер: ", "3\n"), ("Номер правила", "4\n"), ("Номер: ", "7\n"), ("Нет такого", ""), ("Номер: ", "3\n"),
-                                   ("Enter", "\n"), ("Номер: ", "7\n"), ("Enter", "\n"), ("Номер: ", "0\n"))
+                                   ("Enter", "\n"), ("Номер: ", "8\n"), ("Enter", "\n"), ("Номер: ", "0\n"))
         self.assertEqual(code, 0)
         self.assertIn("$ sudo airlokctl policy set restart deny", text)
         self.assertEqual(self.policy().answer("restart"), "deny")
@@ -640,6 +703,8 @@ class MenuIsCommandsTest(unittest.TestCase):
         """Проходит все пункты меню и возвращает команды, которые оно выполнило."""
         policy = None if mode_name == "unclear" else strict.Policy(mode_name == "strict")
         done, app = [], ctl.App("shop", "up", "", None)
+        panel = {"version": 3, "running": True, "url": "", "paused": "", "next": 0, "unsafe": False}
+        panels = {"normal": None, "strict": panel, "unclear": {**panel, "url": "https://a.ru", "next": 4}}
         answers = {"Новый репозиторий, владелец/имя: ": "a/b", "Репозиторий: ": "a/b", "Домен: ": "a.ru", "Имя переменной: ": "KEY", "да или нет: ": "да",
                    "Коммит, который поставить (Enter — не надо): ": "abcdef0"}
 
@@ -658,7 +723,8 @@ class MenuIsCommandsTest(unittest.TestCase):
                 return answers.get(question, "")
 
             fakes = {"choose": choose, "ask": ask, "attempt": lambda argv: done.append(tuple(argv)), "apps": lambda: [app], "mode": lambda: (mode_name, policy),
-                     "header": lambda link: "", "dashboard_link": lambda: "ok", "lib": lambda script: (0, "v1"), "system_updates": lambda: (1, False), "pause": mock.Mock(side_effect=EOFError)}
+                     "header": lambda link: "", "dashboard_link": lambda: "ok", "lib": lambda script: (0, "v1"), "system_updates": lambda: (1, False), "pause": mock.Mock(side_effect=EOFError),
+                     "panel_state": lambda: panels[mode_name]}
             waiting = [{"number": 1, "state": "pending", "kind": "restart", "fields": {"app": "shop"}}]
             opened = mock.patch.multiple(approvals, items=lambda: waiting, logs_window=lambda: {} if mode_name == "strict" else None)
             with mock.patch.multiple(ctl, **fakes), opened, mock.patch.object(strict, "is_strict", lambda: mode_name != "normal"), contextlib.redirect_stdout(io.StringIO()):

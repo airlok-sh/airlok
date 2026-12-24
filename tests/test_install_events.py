@@ -114,6 +114,7 @@ class InstallCase(unittest.TestCase):
         self.write("origin/recipes/notify.sh", NOTIFY, 0o755)
         self.write("origin/recipes/ai-agent.sh", '#!/usr/bin/env bash\nsource "$(dirname "$0")/lib.sh"\ndie_as apt_failed "не вышло"\n', 0o755)
         self.write("origin/recipes/strict.py", "")
+        self.write("origin/recipes/airlokctl.py", "")
         for args in (("init", "-q", "-b", "main"), ("add", "-A"), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")):
             subprocess.run(["git", *args], cwd=self.origin, check=True, capture_output=True)
         self.script = self.patched()
@@ -231,6 +232,17 @@ class ProgressTest(InstallCase):
         self.assertEqual(self.install("--ai", "claude")[0], 0)
         self.assertEqual(self.failures(), [])
         self.assertIn(("connect", "done"), self.seen())
+
+    def test_panel_comes_last_and_does_not_break_the_install(self):
+        self.write("origin/recipes/airlokctl.py", '#!/bin/bash\necho "airlokctl $*"\nexit "${PANEL_CODE:-0}"\n', 0o755)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "panel"], cwd=self.origin, check=True)
+        self.assertNotIn("airlokctl panel", self.install()[1])
+        code, out, err = self.install("--panel")
+        self.assertEqual((code, err, out.splitlines()[-1]), (0, "", "airlokctl panel install"))
+        code, _, err = self.install("--panel", env={"PANEL_CODE": "1"})
+        self.assertEqual(code, 0)
+        self.assertIn("остальное готово", err)
+        self.assertEqual(self.failures(), [])
 
     def test_long_step_shows_signs_of_life(self):
         self.script = self.patched(("SECONDS - sent < 45", "SECONDS - sent < 1"), ("read -r -t 5 what", "read -r -t 1 what"))

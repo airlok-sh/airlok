@@ -588,7 +588,7 @@ send_result() {
 result_file() {
 	local tmp=$RESULTS_DIR/.$1.tmp
 	install -d -m 700 "$RESULTS_DIR" && MASK_APP=${MASK_APP:-} RECIPES_DIR=${RECIPES_DIR:-} PANEL_ENV=${PANEL_ENV:-} \
-		APPROVAL=${APPROVAL:-} python3 -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
+		APPROVAL=${APPROVAL:-} python3 -I -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
 	rm -f "$tmp"
 	return 1
 }
@@ -744,7 +744,7 @@ stream_progress() {
 	local id=$1 log=$2 stages=$3 apt_status=${4:-} body=$RUN_DIR/progress.json sent="" sum code
 	while sleep "$PROGRESS_EVERY"; do
 		MASK_APP=${MASK_APP:-} RECIPES_DIR=${RECIPES_DIR:-} PANEL_ENV=${PANEL_ENV:-} \
-			python3 -c "$PAYLOAD_PY" progress running "" "$log" "$stages" "" "$apt_status" >"$body" || continue
+			python3 -I -c "$PAYLOAD_PY" progress running "" "$log" "$stages" "" "$apt_status" >"$body" || continue
 		sum=$(cksum <"$body")
 		[[ $sum == "$sent" ]] && continue
 		code=$(dashboard_fetch POST "/agent/v1/commands/${id}/log" /dev/null "@${body}") || code=000
@@ -870,7 +870,7 @@ run_db_query() {
 	echo "команда ${id}: запрос к базе"
 	timeout --kill-after=5 "$DBQUERY_TIMEOUT" python3 "$RECIPES_DIR/dbquery.py" <"$DBQ_JSON" >"$out" 2>"$err"
 	if [[ ! -s $out ]]; then
-		python3 -c 'import json, sys; json.dump({"error": {"kind": "failed", "message": "запрос не выполнился: " + sys.stdin.read()[-1000:]}}, sys.stdout)' \
+		python3 -I -c 'import json, sys; json.dump({"error": {"kind": "failed", "message": "запрос не выполнился: " + sys.stdin.read()[-1000:]}}, sys.stdout)' \
 			<"$err" >"$out"
 	fi
 	# Ответ бывает в несколько мегабайт: ждём дольше обычных 10 секунд.
@@ -1217,14 +1217,14 @@ refuse() {
 	echo "команда ${id} (${kind}) не выполнена: ${why}"
 	if [[ $kind == db_query ]]; then
 		# code у запросов к базе — код Postgres, длиннее пяти знаков дашборд не примет: здесь только номер.
-		python3 -c 'import json, sys; json.dump({"error": {"kind": "failed", "message": sys.argv[1], **({"approval": int(sys.argv[2])} if sys.argv[2] else {})}}, sys.stdout)' \
+		python3 -I -c 'import json, sys; json.dump({"error": {"kind": "failed", "message": sys.argv[1], **({"approval": int(sys.argv[2])} if sys.argv[2] else {})}}, sys.stdout)' \
 			"$why" "$APPROVAL" >"$out"
 		dashboard_fetch POST "/agent/v1/db-queries/${id}/result" /dev/null "@${out}" >/dev/null
 		rm -f "$out"
 		return
 	fi
 	if [[ $kind == ai_login || $kind == ai_session ]]; then
-		python3 -c 'import json, sys; json.dump({"status": "failed", "message": sys.argv[1]}, sys.stdout)' "$why" >"$out"
+		python3 -I -c 'import json, sys; json.dump({"status": "failed", "message": sys.argv[1]}, sys.stdout)' "$why" >"$out"
 		dashboard_fetch POST "/agent/v1/${kind//_/-}s/${id}/result" /dev/null "@${out}" >/dev/null
 		rm -f "$out"
 		return
@@ -1400,7 +1400,7 @@ handle() {
 	# CMD_KIND видит send_result: local, чтобы ключи, принятые посреди другой команды, не подменили её вид.
 	local f=() details app="" flusher="" CMD_KIND=unknown
 	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
-	mapfile -d '' -t f < <(python3 -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP" <"$1")
+	mapfile -d '' -t f < <(python3 -I -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP" <"$1")
 	rm -f "$1"
 	[[ ${f[0]:-} == ok ]] && CMD_KIND=${f[2]:-unknown}
 	[[ -n ${f[1]:-} ]] && drop_result "${f[1]}"

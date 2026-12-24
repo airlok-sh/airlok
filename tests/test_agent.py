@@ -318,7 +318,7 @@ echo '{json.dumps(part)}' >>"$AIRLOK_PARTS_FILE"; printf '{{"part"' >>"$AIRLOK_P
         script = f"""
 CMD_LOG={self.tmp.name}/log RUN_DIR={self.tmp.name} RECIPES_DIR={self.tmp.name} DATA_TIMEOUT=20
 timeout() {{ "${{@:3}}"; }}; recipe_wait() {{ wait "$1"; }}
-send_result() {{ python3 -c "$PAYLOAD_PY" result "${{@:2}}"; }}
+send_result() {{ python3 -I -c "$PAYLOAD_PY" result "${{@:2}}"; }}
 {func}
 run_data_move 1 backup shop "" "" ""; run_data_move 2 start shop "" "" ""
 """
@@ -766,7 +766,7 @@ class HeartbeatTest(unittest.TestCase):
         names = re.search(r"^(.*) = sys\.argv\[1:(\d+)\]$", self.code, re.M)
         count = len(names.group(1).split(", "))
         self.assertEqual(int(names.group(2)), count + 1)
-        calls = re.findall(r'python3 -c "\$HEARTBEAT_PY" (.*?) >"\$body"', self.source)
+        calls = re.findall(r'python3 -I -c "\$HEARTBEAT_PY" (.*?) >"\$body"', self.source)
         self.assertEqual([len(shlex.split(c.replace("$(agent_version)", "v"))) for c in calls], [count, count])
 
     def test_policy_is_sent_only_in_strict_mode(self):
@@ -815,7 +815,7 @@ STATE_DIR={tmp} COPIES_DIR={copies} RECIPES_DIR={tmp} SERVER_CONF=/dev/null
 {sending}
 strict_mode() {{ return 0; }}; ctl_installed() {{ return 1; }}; ask_sshd() {{ return 1; }}; conf_value() {{ :; }}; agent_version() {{ echo v; }}
 timeout() {{ return 1; }}
-python3() {{ [[ $1 != -c ]] || cat "${{@: -1}}"/* 2>/dev/null || true; }}
+python3() {{ [[ $2 != -c ]] || cat "${{@: -1}}"/* 2>/dev/null || true; }}
 dashboard_call() {{ cat {tmp}/heartbeat.json >>{tmp}/sent; [[ -z ${{LATE:-}} ]] || echo "$LATE" >{copies}/shop; echo "$CODE"; }}
 {chr(10).join(funcs)}
 CODE=204 heartbeat
@@ -839,7 +839,7 @@ HEARTBEAT_PY=code STATE_DIR={tmp} RECIPES_DIR={tmp} SERVER_CONF=/dev/null SSHD_R
 strict_mode() {{ return 0; }}; ctl_installed() {{ return 1; }}; claim_copies() {{ :; }}; agent_version() {{ echo v; }}
 timeout() {{ return 1; }}; dashboard_call() {{ echo 204; }}
 sshd() {{ [[ -d {tmp}/sshd ]] && echo "passwordauthentication $LOGIN"; }}
-python3() {{ [[ $1 != -c ]] || echo "$4" >>{tmp}/sent; }}
+python3() {{ [[ $2 != -c ]] || echo "$5" >>{tmp}/sent; }}
 {heartbeat}
 LOGIN=yes heartbeat; rmdir {tmp}/sshd; LOGIN=no heartbeat
 """

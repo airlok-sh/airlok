@@ -234,11 +234,11 @@ heartbeat() {
 	timeout 120 python3 "$RECIPES_DIR/osupdates.py" report "$STATE_DIR" >"$os" 2>/dev/null || echo '{}' >"$os"
 	timeout 60 python3 "$RECIPES_DIR/aiagent.py" report >"$ai" 2>/dev/null || echo '{}' >"$ai"
 	claim_copies
-	python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
+	python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
 	code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	# Дашборд старше описи ключей не примет большое тело: отмечаемся без неё, опись уйдёт позже.
 	if [[ $code == 413 ]]; then
-		python3 -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
+		python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
 		code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	elif [[ $code == 2?? ]] && ! ((strict)); then
 		python3 "$RECIPES_DIR/sshkeys.py" report-sent "$STATE_DIR"

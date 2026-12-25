@@ -101,6 +101,20 @@ class DotenvTest(unittest.TestCase):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(envkey.dotenv_line("A", f"1{sep}NEXT_PUBLIC_B=2") + "\n")
                 self.assertEqual(envkey.read_dotenv(path), {"A": f"1{sep}NEXT_PUBLIC_B=2"})
+
+    def test_key_on_several_lines(self):
+        key = "-----BEGIN KEY-----\nabcdef=\nxvmD81E=\n-----END KEY-----"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "user.env")
+            for quote in "'", '"':
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f"A=1\nPEM={quote}{key}{quote}\nB=2\n")
+                self.assertEqual(envkey.read_dotenv(path), {"A": "1", "PEM": key, "B": "2"})
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("A=1\nPEM='-----BEGIN\nabc=\n")
+            with self.assertRaisesRegex(envkey.EnvError, "строка 2: кавычка не закрыта"):
+                envkey.read_dotenv(path, any_name=True)
+            self.assertEqual(envkey.read_dotenv(path)["A"], "1")
         self.assertFalse(envkey.valid_name("DATABASE_URL\n"))
 
     def test_reads_hand_written(self):

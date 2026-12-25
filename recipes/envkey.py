@@ -118,7 +118,15 @@ def dotenv_value(raw):
     return raw.split(" #", 1)[0].strip()
 
 
-def read_dotenv(path):
+def closed(raw):
+    """Закрыта ли кавычка, с которой начинается значение."""
+    quote = raw[0]
+    return re.match(rf"{quote}(?:\\.|[^\\{quote}])*{quote}", raw, re.S) is not None
+
+
+def read_dotenv(path, any_name=False):
+    """any_name — для приложения из compose: вместе с именами, которые обычно занимает рецепт, и с отказом на незакрытую кавычку. Остальным этот
+    файл читает сам Docker."""
     values = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -126,15 +134,24 @@ def read_dotenv(path):
             lines = f.read().split("\n")
     except OSError:
         return values
-    for line in lines:
-        line = line.strip()
+    i = 0
+    while i < len(lines):
+        line, first, i = lines[i].strip(), i, i + 1
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
             line = line[len("export "):].lstrip()
         name, eq, raw = line.partition("=")
-        name = name.strip()
-        if eq and valid_name(name):
+        name, raw = name.strip(), raw.lstrip()
+        if raw[:1] in ("'", '"') and not closed(raw):
+            # Ключ в кавычках бывает на нескольких строках: иначе последняя из них сошла бы за имя переменной.
+            text = raw + "\n" + "\n".join(lines[i:])
+            end = next((n for n in range(i + 1, len(lines) + 1) if closed(raw + "\n" + "\n".join(lines[i:n]))), 0) if closed(text) else 0
+            if end:
+                raw, i = raw + "\n" + "\n".join(lines[i:end]), end
+            elif any_name:
+                raise EnvError(f"{path}, строка {first + 1}: кавычка не закрыта")
+        if eq and (NAME.fullmatch(name) if any_name else valid_name(name)):
             values[name] = dotenv_value(raw)
     return values
 

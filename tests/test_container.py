@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 RECIPES = os.path.join(os.path.dirname(__file__), "..", "recipes")
@@ -87,6 +88,7 @@ class WhyTest(unittest.TestCase):
             "  [Error: EROFS: read-only file system, mkdir '/app/.next/cache']": "приложение пишет в /app/.next/cache",
             "Trace: Error: EROFS: read-only file system, mkdir './data/'": "приложение пишет в ./data",
             "OSError: [Errno 30] Read-only file system: 'out.txt'": "приложение пишет в папку контейнера",
+            "/usr/lib/ruby/fileutils.rb:250:in 'Dir.mkdir': Read-only file system @ dir_s_mkdir - /app/tmp (Errno::EROFS)": "приложение пишет в /app/tmp,",
             "redis.exceptions.ConnectionError: Error -3 connecting to redis:6379. Try again.": "приложение не нашло Redis",
             "Error: getaddrinfo ENOTFOUND mongo": "приложение не нашло MongoDB",
             'django.db.utils.ProgrammingError: relation "wagtailcore_site" does not exist': "run.release",
@@ -97,6 +99,73 @@ class WhyTest(unittest.TestCase):
             "Error: STRIPE_SECRET_KEY environment variable is not set": "переменной STRIPE_SECRET_KEY: ",
         }.items():
             self.assertIn(want, container.why(f"start\n{line}\nnpm notice\n"), line)
+
+    def test_service_of_compose(self):
+        for line, want in (("Error connecting to redis: timeout", "не нашла Redis"), ("Connecting to redis…", ""), ("ModuleNotFoundError: No module named 'flask'", "в образе нет пакета flask"),
+                           ("SENTRY_DSN is not set, error reporting disabled", ""), ("SMTP_HOST is not set, mail is off", ""), ("SMTP_HOST is not set, emails will not be sent", ""),
+                           ("ValueError: SECRET_KEY is not set, using default is not allowed", "не хватает переменной SECRET_KEY"),
+                           ("SASL: SCRAM-SERVER-FIRST-MESSAGE: client password must be a string", "приложение не передало базе пароль"),
+                           ("Access denied for user 'root'@'172.18.0.3' (using password: NO)", "приложение не передало базе пароль"),
+                           ("Access denied for user 'root'@'172.18.0.3' (using password: YES)", "база не приняла пароль"),
+                           ("exec /entrypoint.sh: exec format error", "в файле /entrypoint.sh нет первой строки"), ("env: ‘bash\\r’: No such file or directory", "файл запуска сохранён с концами строк Windows"),
+                           ("env: can't execute 'bash\r': No such file or directory", "файл запуска сохранён с концами строк Windows"),
+                           ("env: can't execute 'bash': No such file or directory", "в образе нет программы bash"), ("env: ‘node’: No such file or directory", "в образе нет программы node"),
+                           ("sh: 0: cannot open /root/start.sh: Permission denied", "не может прочитать /root/start.sh"),
+                           ("python: can't open file '/root/app.py': [Errno 13] Permission denied", "не может прочитать /root/app.py"),
+                           ("PermissionError: [Errno 13] Permission denied: '/app/cache'", "нет прав на /app/cache"), ("Error: EACCES: permission denied, mkdir '/app/.next'", "нет прав на /app/.next"),
+                           ("aiogram.utils.token.TokenValidationError: Token is invalid!", "Telegram не принял токен бота"), ("REDIS_URL is not set, using in-memory cache", ""), ("PORT_NAME is not set and has no default, it is required", "не хватает переменной PORT_NAME"),
+                           ("KeyError: 'BOT_TOKEN'", "не хватает переменной BOT_TOKEN"), ("KeyError: 'name'", ""), ("exec ./start.sh: no such file or directory", "файл ./start.sh не запускается: у него концы строк Windows"),
+                           ("exec /app/main: exec format error", "программа собрана для другого процессора"), ("/bin/sh: ./start.sh: Permission denied", "у файла ./start.sh нет права на выполнение"),
+                           ('FATAL:  password authentication failed for user "app"', "база не приняла пароль"),
+                           ("Error: Cannot find module '/app/dist/main.js'", "в образе нет файла /app/dist/main.js"), ("getaddrinfo ENOTFOUND mysql", "не нашла MySQL")):
+            self.assertTrue(container.why(line, True).startswith(want) and bool(want) == bool(container.why(line, True)), line)
+
+    def test_path_in_another_line(self):
+        log = "Error: EROFS: read-only file system, mkdir '/project/node_modules/.vite-temp'\n  errno: -30,\n  code: 'EROFS',\n  syscall: 'mkdir'\n}"
+        self.assertIn("пишет в /project/node_modules/.vite-temp,", container.why(log, True))
+        self.assertIn("пишет в /project/node_modules/.vite-temp,", container.why(log))
+
+    def test_warning_above_a_crash(self):
+        """Предупреждение о переменной было, но упала программа не из-за неё."""
+        warning = "REDIS_URL is not set\nstarting\n"
+        for crash in ("Traceback (most recent call last):\n  File x\nZeroDivisionError: division by zero", "panic: runtime error: index out of range", "Error: listen EADDRINUSE", "java.lang.IllegalStateException: x"):
+            self.assertEqual((container.why(warning + crash, True), container.why(warning + crash)), ("", ""), crash)
+        for repeat in ("Error: Command failed with exit code 1", "npm error Lifecycle script `start` failed", "INFO shutting down"):
+            self.assertIn("не хватает переменной REDIS_URL", container.why(warning + repeat, True), repeat)
+        self.assertIn("TOKEN_KEY", container.why("KeyError: 'TOKEN_KEY'\n\nDuring handling of the above exception, another exception occurred:\n\nRuntimeError: bad settings", True))
+
+    def test_error_that_explains_nothing(self):
+        """Программа назвала причину и вышла со своей ошибкой: «неверные настройки»."""
+        node = "/app/index.js:5\n  throw new Error('Invalid configuration')\n  ^\n\nError: Invalid configuration\n    at x (/app/index.js:5:9)\n\nNode.js v24.1.0"
+        python = "Traceback (most recent call last):\n  File \"/app/main.py\", line 3, in <module>\n    raise RuntimeError('bad settings')\nRuntimeError: bad settings"
+        redis = "[ioredis] Unhandled error event: Error: getaddrinfo EAI_AGAIN redis\n    at x\n" * 3 + "MaxRetriesPerRequestError: Reached the max retries per request limit (which is 20)."
+        broken = "Error: Server startup failed"
+        for log, want in ((f"BOT_TOKEN is not set\nstopping\nRuntimeError: Configuration error", "переменной BOT_TOKEN"), (f"MongooseError: getaddrinfo ENOTFOUND mongo\n{broken}", "не нашла MongoDB"), (f"Missing environment variable: JWT_SECRET\n{node}", "переменной JWT_SECRET"), (f"ERROR config: BOT_TOKEN is not set\n{python}", "переменной BOT_TOKEN"),
+                          (f"MongoDB connection error: getaddrinfo ENOTFOUND mongo\n{node}", "не нашла MongoDB"), (redis, "не нашла Redis"), (redis + "\nError: Connection is closed.", "не нашла Redis")):
+            self.assertIn(want, container.why(log, True))
+        for line in ("SMTP_HOST is not set\n[ioredis] Unhandled error event: Error: connect ECONNREFUSED 127.0.0.1:6379\nMaxRetriesPerRequestError: x", "SENTRY_DSN is not set\nError: Connection is closed."):
+            self.assertEqual(container.why(line, True), "", "дело в Redis, а не в этой переменной")
+        self.assertIn("переменной REDIS_URL", container.why("REDIS_URL is not set\nError: Connection is closed.", True))
+        self.assertEqual(container.why("SENTRY_DSN is not set\nTypeError: Cannot read properties of undefined (reading 'config')", True), "")
+
+    def test_long_line(self):
+        started = time.monotonic()
+        self.assertEqual(container.why("\n".join(["a" * 100000] * 50), True), "")
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_program_refuses_to_start(self):
+        for line in ("BOT_TOKEN is not set. Bot will not start.", "BOT_TOKEN is missing, the app won't work without it"):
+            self.assertIn("не хватает переменной BOT_TOKEN", container.why(line, True), line)
+        self.assertIn("не хватает переменной API_KEY", container.why("API_KEY is not set. The app will not run without it", True))
+        for line in ("SMTP_HOST is not set, emails will not be sent", "CRON_SECRET is not set, scheduled jobs will not run", "REDIS_URL is not configured, background workers will not run"):
+            self.assertEqual((container.why(line, True), container.why(line)), ("", ""), line)
+
+    def test_shell_of_debian(self):
+        self.assertIn("CRLF", container.why("/usr/bin/env: ‘bash\\r’: No such file or directory", True))
+        self.assertIn("нет программы bash", container.why("/usr/bin/env: ‘bash’: No such file or directory", True))
+
+    def test_folder_the_script_writes_to(self):
+        self.assertIn("пишет в /etc/nginx/conf.d/default.conf,", container.why("/t/c.sh: line 2: can't create /etc/nginx/conf.d/default.conf: Read-only file system", True))
 
     def test_unknown(self):
         for line in ("Error: Cannot find module 'express'", "listening on http://redis:3000", "connected to redis", "ERR_MODULE_NOT_FOUND",

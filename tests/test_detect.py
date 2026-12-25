@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "recipes"))
 from detect import (BERRY_VERSIONS, BUN_SETUP, COREPACK_ENV, DEFAULT_GO, DEFAULT_NODE, DEFAULT_PYTHON, LATEST_BERRY_LOCK,  # noqa: E402
                     NODE_VERSIONS, NPM_INSTALL, DetectError, Package, berry_install, bun_setup, detect, drop_outside_links,
                     fits_node, imported_modules, PY_COMPILE, reusable_install, runtime_warnings, shell_exec, static_output)
-from dockerfile import guess_port  # noqa: E402
+from dockerfile import DockerfileError, guess_port, with_node_options  # noqa: E402
 from manifest import ManifestError, parse, parse_env_example  # noqa: E402
 
 
@@ -257,6 +257,13 @@ class DetectTest(unittest.TestCase):
         with self.assertRaisesRegex(DetectError, "требует Go 1\\.28"):
             detect(project({"go.mod": "module x\n\ngo 1.28\n", "main.go": "package main\n"}))
 
+    def test_unknown_project_says_why(self):
+        for name, want in (("pom.xml", "только по Dockerfile"), ("compose.yml", "только готовые образы"), ("README.md", "не удалось понять")):
+            with self.assertRaisesRegex(DetectError, want):
+                detect(project({name: "services: {db: {image: mysql}}\n"}))
+        with self.assertRaisesRegex(DetectError, "на PHP .* только по Dockerfile"):
+            detect(project({"artisan": "", "composer.json": "{}", "package.json": '{"scripts": {"build": "vite build"}, "devDependencies": {"vite": "7"}}'}))
+
     def test_fits_node(self):
         cases = {
             "": ["20", "22", "24", "26"], "20": ["20"], "v20.11.0": ["20"], "20.x": ["20"], "=20": ["20"], "^20": ["20"],
@@ -278,6 +285,9 @@ class DetectTest(unittest.TestCase):
             ({"package.json": package(">=20")}, DEFAULT_NODE),
             ({"package.json": package("^20.19.0 || >=22.12.0")}, DEFAULT_NODE),
             ({"package.json": package("^20 || ^24")}, "24"),
+            ({"package.json": package(">= 24")}, "24"),
+            ({"package.json": package(">= 26.2.0")}, "26"),
+            ({"package.json": package("<=20")}, "20"),
             ({"package.json": package("20.x")}, "20"),
             ({".nvmrc": "# версия для nvm\nv24.1.0\n", "package.json": package(">=20")}, "24"),
             ({".nvmrc": "lts/iron\n", "package.json": package()}, "20"),
@@ -285,9 +295,6 @@ class DetectTest(unittest.TestCase):
             ({"package.json": package("^18")}, DEFAULT_NODE),
             ({".nvmrc": "lts/*\n", "package.json": package(">=24")}, "24"),
             ({".nvmrc": "node\n", "package.json": package("20.x")}, "20"),
-            ({"package.json": package(">= 24")}, "24"),
-            ({"package.json": package(">= 26.2.0")}, "26"),
-            ({"package.json": package("<=20")}, "20"),
             ({".nvmrc": "lts/hydrogen\n", "package.json": package("^24")}, "24"),
             ({".nvmrc": "lts/*\n", "package.json": package()}, DEFAULT_NODE),
             ({".nvmrc": ">=20\n", "package.json": package("^20")}, "20"),
@@ -383,6 +390,62 @@ services:
         self.assertIn("REQUIRED_KEY", values["ENV_NAMES"].split())
         self.assertNotIn("DATABASE_URL", values["ENV_NAMES"].split())
         self.assertIn("cache", values["DOCKER_WARNINGS"])
+
+    def test_compose_names_its_own_database(self):
+        compose = """
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: shop-postgres
+    environment:
+      POSTGRES_USER: ${PG_USER:-postgres}
+      POSTGRES_PASSWORD: ${PG_SECRET:-postgres}
+      POSTGRES_DB: shop
+  mysql: {image: "mysql:8"}
+  app:
+    build: .
+    env_file: .env
+    environment:
+      SHOP_POSTGRES_HOST: postgres
+      SHOP_POSTGRES_PORT: 5433
+      SHOP_POSTGRES_USER: ${PG_USER:-postgres}
+      SHOP_POSTGRES_PASSWORD: ${SHOP_POSTGRES_PASSWORD:?нужен пароль}
+      SHOP_POSTGRES_DATABASE: shop
+      SHOP_POSTGRES_SSL_MODE: disable
+      SECRET_COPY: ${PG_SECRET:-postgres}
+      ADMIN_USER: postgres
+      ASYNC_URL: postgresql+asyncpg://${PG_USER}:${PG_SECRET}@shop-postgres:5432/shop?ssl=disable
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/shop
+      OUTSIDE_URL: postgres://u:p@db.example.ru:5432/x
+      MYSQL_HOST: mysql
+      MYSQL_PASSWORD: root
+"""
+        example = "DATABASE_URL=postgresql+psycopg://postgres:postgres@postgres/shop  # local\nLOG_LEVEL=info\n"
+        values = parse(None, project({"compose.yml": compose, "Dockerfile": "FROM scratch\n", ".env.example": example}))
+        self.assertEqual(values["DOCKER_DB_NAMES"], "postgres shop-postgres")
+        self.assertEqual(values["DOCKER_DB_ENV"].splitlines(), [
+            "ASYNC_URL=postgresql+asyncpg://app:{password}@shop-postgres:5432/app?ssl=disable",
+            "DATABASE_URL=postgresql+psycopg://app:{password}@postgres:5432/app",
+            "SECRET_COPY={password}",
+            "SHOP_POSTGRES_DATABASE=app",
+            "SHOP_POSTGRES_PASSWORD={password}",
+            "SHOP_POSTGRES_PORT=5432",
+            "SHOP_POSTGRES_USER=app",
+            "SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/app",
+        ])
+        self.assertNotIn("SHOP_POSTGRES_PASSWORD", values["ENV_NAMES"].split(), "пароль своей базы рецепт знает сам")
+
+    def test_compose_with_ready_image_of_the_project(self):
+        app = "image: example.ru/shop:latest, environment: {DATABASE_URL: 'postgres://u:p@db:5432/shop', APP_SECRET: '${APP_SECRET:?нужен}'}"
+        base = "  db: {image: 'postgres:16'}\n  mail: {image: mailhog/mailhog, ports: ['8025:8025']}\n"
+        files = {"compose.yml": f"services:\n{base}  worker: {{{app}}}\n  web: {{{app}, ports: ['80:3000']}}\n", "Dockerfile": "FROM scratch\n"}
+        values = parse(None, project(files))
+        self.assertEqual((values["APP_STACK"], values["DOCKER_PORT"], values["DB_ENABLED"]), ("docker", 3000, 1))
+        self.assertEqual(values["DOCKER_DB_ENV"], "DATABASE_URL=postgres://app:{password}@db:5432/app")
+        self.assertIn("APP_SECRET", values["ENV_NAMES"].split())
+        for change in ({"compose.yml": f"services:\n{base}"}, {"compose.yml": f"services:\n{base}  a: {{{app}}}\n  b: {{{app.replace('shop:', 'admin:')}}}\n"}):
+            values = parse(None, project({**files, **change}))
+            self.assertEqual((values["DOCKER_PORT"], values["DB_ENABLED"]), (0, 0), "чей это сервис, не понять: только Dockerfile")
 
     def test_compose_with_two_builds(self):
         compose = "services:\n  a: {build: ./a}\n  b: {build: ./b}\n"
@@ -744,6 +807,34 @@ class ShellExecTest(unittest.TestCase):
             ({"package.json": pkg('"start":"node server.js"'), "node_modules/x/i.js": "process.env.npm_package_version\n"}, "node server.js"),
         ):
             self.assertEqual(detect(project(files))["start"], want, files)
+
+
+class NodeOptionsTest(unittest.TestCase):
+    """Копия Dockerfile, в которой шаги RUN видят NODE_OPTIONS."""
+
+    def test_only_node_stages(self):
+        self.assertEqual(with_node_options("FROM node:22 AS web\nRUN npm run build\nFROM golang:1.26\nRUN go build\nFROM scratch\n", "--x=1"),
+                         "FROM node:22 AS web\nARG NODE_OPTIONS=--x=1\nRUN npm run build\nFROM golang:1.26\nRUN go build\nFROM scratch\n")
+
+    def test_continuations_and_comments(self):
+        text = "ARG V=22\n# FROM x\nfrom \\\n  node:$V\n\nRUN set -e; \\\n  # FROM y\n  yarn build\n"
+        self.assertEqual(with_node_options(text, "--x=1"), text.replace("node:$V\n", "node:$V\nARG NODE_OPTIONS=--x=1\n"))
+
+    def test_heredoc_is_not_dockerfile(self):
+        text = "FROM node:22\nRUN <<EOF cat >a.py\nfrom os import path\nEOF\nRUN npm run build\n"
+        self.assertEqual(with_node_options(text, "--x=1").count("ARG NODE_OPTIONS=--x=1"), 1)
+
+    def test_own_script_gets_it_everywhere(self):
+        self.assertEqual(with_node_options("FROM a\nRUN ./build.sh\nFROM b", "--x=1"), "FROM a\nARG NODE_OPTIONS=--x=1\nRUN ./build.sh\nFROM b\nARG NODE_OPTIONS=--x=1\n")
+
+    def test_does_not_stay_in_image(self):
+        build, final = "FROM node:22 AS build\nRUN npm run build\n", "FROM node:22\nARG NODE_OPTIONS\nENV NODE_OPTIONS=$NODE_OPTIONS\nRUN npm ci\n"
+        self.assertEqual(with_node_options(build + final, "--x=1"), build.replace("build\n", "build\nARG NODE_OPTIONS=--x=1\n", 1) + final)
+        self.assertEqual(with_node_options(final, "--x=1"), final)
+
+    def test_other_escape(self):
+        with self.assertRaises(DockerfileError):
+            with_node_options("# escape=`\nFROM node\n", "--x=1")
 
 
 if __name__ == "__main__":

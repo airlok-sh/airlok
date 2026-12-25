@@ -18,7 +18,7 @@ import yaml
 
 from cron import CronError, parse_jobs
 from detect import STACKS, DetectError, build_prefix, detect, runtime_warnings, shell_exec, subprojects
-from dockerfile import DockerfileError, find_source
+from dockerfile import DockerfileError, example_value, find_source, read_example
 
 NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -28,7 +28,6 @@ ENV_NAME_ANY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 RESERVED_ENV = {"DATABASE_URL", "UPLOAD_DIR", "UPLOAD_MAX_BYTES", "DATA_DIR", "PORT", "HOSTNAME", "NODE_ENV", "HOME"}
 # Переменные, которые проект описывает сам. Правила те же, что у сборщика хостинга airlok
 # (internal/builder/env.go): дашборд и рецепт должны спрашивать одно и то же.
-EXAMPLE_FILES = (".env.example", ".env.sample", ".env.template")
 EXAMPLE_LINE = re.compile(r"^(#\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 # Значение-заглушка: его всё равно нужно заменить своим.
 PLACEHOLDER = re.compile(r"^(<.*>|.*\byour[-_ ].*|change[-_ ]?me|replace[-_ ]?me|replace[-_ ]with[-_ ].*|paste[-_ ].*|.*[-_ ]here|x{3,}|\.\.\.|todo)$", re.I)
@@ -114,18 +113,6 @@ def env_spec(value):
     return out
 
 
-def example_value(raw):
-    """Значение из .env.example без кавычек и без комментария в конце строки."""
-    raw = raw.strip()
-    if len(raw) >= 2 and raw[0] in "\"'":
-        end = raw.find(raw[0], 1)
-        if end > 0:
-            return raw[1:end]
-    if " #" in raw:
-        raw = raw[:raw.index(" #")]
-    return raw.strip()
-
-
 def parse_env_example(text):
     """Пустое значение или заглушка — переменная обязательна (выкатку она всё же не останавливает,
     см. ENV_HINTS), заполненное или закомментированная строка — необязательна. «По умолчанию» или
@@ -157,16 +144,6 @@ def merge_env(*sources):
             if not any(o["name"] == v["name"] for o in out):
                 out.append(v)
     return out
-
-
-def read_example(root):
-    for name in EXAMPLE_FILES:
-        try:
-            with open(os.path.join(root, name), encoding="utf-8", errors="replace") as f:
-                return f.read()
-        except OSError:
-            continue
-    return ""
 
 
 def parse(data, root):
@@ -251,7 +228,7 @@ def parse(data, root):
     if clash:
         raise ManifestError(f"env: {', '.join(sorted(clash))} задаёт сам рецепт, уберите из списка")
     # Что задаёт рецепт, спрашивать незачем; DATABASE_URL — только когда базу заводит он сам.
-    provided = RESERVED_ENV - ({"DATABASE_URL"} if not db_enabled else set())
+    provided = RESERVED_ENV - ({"DATABASE_URL"} if not db_enabled else set()) | set(docker["db_env"] if docker else ())
     from_compose = [{"name": n, "required": True} for n in docker["env"]] if docker else []
     needed = [v for v in merge_env(declared, from_compose, parse_env_example(read_example(root)))
               if v["required"] and v["name"] not in provided]
@@ -299,6 +276,8 @@ def parse(data, root):
         "DOCKER_PORT": number(run, "port", 0, 0, 65535) or (docker["port"] if docker else 0),
         "DOCKER_ARGS": "\n".join(f"{k}={v}" for k, v in literal_args(docker).items()),
         "DOCKER_DEFAULTS": "\n".join(f"{k}={v}" for k, v in sorted(docker["defaults"].items()) if "\n" not in v) if docker else "",
+        "DOCKER_DB_NAMES": " ".join(docker["db_names"]) if docker else "",
+        "DOCKER_DB_ENV": "\n".join(f"{k}={v}" for k, v in sorted(docker["db_env"].items())) if docker else "",
         "DOCKER_WARNINGS": "\n".join(docker["warnings"]) if docker else "",
         "RUNTIME_WARNINGS": "\n".join(runtime_warnings(plan)),
     }

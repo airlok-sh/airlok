@@ -108,13 +108,13 @@ exit 0
         open(self.release + ".building", "w").close()
 
     def start(self, phase):
-        funcs = "".join(func(DEPLOY, n) for n in ("build_container", "drop_build", "on_term"))
+        funcs = "".join(func(DEPLOY, n) for n in ("build_container", "build_wait", "stall_watch", "memory_stall", "drop_build", "on_term"))
         script = f"""
 source "$1"
 ((BASH_VERSINFO[0] >= 4)) || set +u
 {funcs}
 JOBS_DIR=$T/jobs AIRLOK_DETACHED=1 PUBLISH_UNIT=airlok-publish-shop APP_NAME=shop APP_DIR=$T/app RELEASE=$T/app/releases/r1
-INTERRUPTED=0 BUILD_ENV=() BUILD_PARENT=() BUILD_CACHE="" BUILD_MEM=1024 BUILD_MEM_SWAP=2048 BUILD_UID=1 BUILD_GID=1 BUILD_IMAGE=node
+INTERRUPTED=0 NODE_HEAP=0 BUILD_CGROUP=$T PRESSURE=/dev/null STALL_STEP=1 BUILD_ENV=() BUILD_PARENT=() BUILD_CACHE="" BUILD_MEM=1024 BUILD_MEM_SWAP=2048 BUILD_UID=1 BUILD_GID=1 BUILD_IMAGE=node
 mkdir -p "$JOBS_DIR"
 job_phase "$PUBLISH_UNIT" {phase}
 trap 'rc=$?; ((rc == 0)) || drop_build; echo "exit $rc INTERRUPTED=$INTERRUPTED" >"$T/exit"' EXIT

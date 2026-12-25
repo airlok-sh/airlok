@@ -207,7 +207,7 @@ class DockerfilePullTest(unittest.TestCase):
     @unittest.skipUnless(subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0, "нужен bash 4+, как на сервере")
     def test_build_cache_is_not_shared(self):
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
-            func = re.search(r"^build_image\(\) \{\n.*?^\}\n", f.read(), re.M | re.S).group(0)
+            func = 'NODE_HEAP=0\nbuild_wait() { wait "$1"; }\n' + re.search(r"^build_image\(\) \{\n.*?^\}\n", f.read(), re.M | re.S).group(0)
         # Проект называет в аргументах сборки чужой кэш: действует последний из одинаковых --build-arg.
         script = ('source "$1"; eval "$2"; release_path() { echo "$1"; }; docker() { [[ $1 == buildx ]] || printf "%s\\n" "$@"; }; env() { "$@"; }\n'
                   'BUILD_ENV=() BUILD_PARENT=() DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile RUN_IMAGE=x APP_NAME=blog\n'
@@ -217,6 +217,34 @@ class DockerfilePullTest(unittest.TestCase):
         with open(log) as f:
             args = [line for line in f.read().splitlines() if line.startswith("BUILDKIT_")]
         self.assertEqual(args, ["BUILDKIT_CACHE_MOUNT_NS=shop", "BUILDKIT_CACHE_MOUNT_NS=blog"])
+
+    @unittest.skipUnless(subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0, "нужен bash 4+, как на сервере")
+    def test_node_gets_more_memory(self):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            src = f.read()
+        funcs = re.search(r"^HEAP_OUT=.*$", src, re.M).group(0) + "\n" + "".join(
+            re.search(r"^%s\(\) \{\n.*?^\}\n" % name, src, re.M | re.S).group(0) for name in (
+                "build_image", "slice_refused", "own_node_options", "heap_full", "build_wait", "stall_watch"))
+        project = os.path.join(self.tmp, "project")
+        os.mkdir(project)
+        # docker печатает Dockerfile, по которому собирает, и падает, пока Node не дали больше памяти.
+        script = ('source "$1"; eval "$2"; release_path() { [[ -e $P/$1 ]] && echo "$P/$1"; }; env() { "$@"; }\n'
+                  'docker() { [[ $1 == buildx ]] && return; echo run >>"$P/runs"; local f; f=$(sed "s/.* -f //; s/ .*//" <<<"$*"); echo "$*"; cat "$f"; '
+                  'grep -q "^ARG NODE_OPTIONS=--max-old-space-size=1536" "$f" || { echo "JavaScript heap out of memory"; return 1; }; }\n'
+                  'BUILD_ENV=() BUILD_PARENT=() DOCKER_ARGS="" DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile APP_STACK=docker RUN_IMAGE=x APP_NAME=blog '
+                  'RELEASE=$P/release NODE_HEAP=0 HEAP_MAX=1536 BUILD_STALLED=0 BUILD_CGROUP=$P; build_image "$3"')
+        log = os.path.join(self.tmp, "build.log")
+        accepts = "FROM node:22\nRUN npm run build\nFROM node:22\nARG NODE_OPTIONS\nENV NODE_OPTIONS=$NODE_OPTIONS\n"
+        for text, code, runs in (("FROM node:22\nRUN npm run build\n", 0, 2), (accepts, 0, 2), ("FROM node:22\nENV NODE_OPTIONS=--max-old-space-size=300\nRUN npm run build\n", 1, 1)):
+            with open(os.path.join(project, "Dockerfile"), "w") as f:
+                f.write(text)
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, funcs, log], env={**os.environ, "P": project}, capture_output=True, text=True)
+            self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+            with open(os.path.join(project, "runs")) as f:
+                self.assertEqual(len(f.readlines()), runs)
+            os.remove(os.path.join(project, "runs"))
+            with open(log) as f:
+                self.assertEqual("FROM node:22\nARG NODE_OPTIONS=--max" in f.read(), code == 0)
 
     def test_registry_down(self):
         down = ('ERROR: failed to solve: node:22: failed to resolve source metadata for docker.io/library/node:22: '

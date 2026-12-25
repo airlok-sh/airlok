@@ -33,7 +33,16 @@ MODULES_REV=2
 # Срок жизни снимка: пакеты, которые агент ставит сам без версий (gunicorn, uvicorn), иначе застыли бы.
 MODULES_MAX_MINUTES=4320
 BUILD_SLICE=airlokbuild.slice
+# Сколько секунд публикация ждёт первого ответа приложения.
+HEALTH_WAIT=120
+BUILD_CGROUP=/sys/fs/cgroup/$BUILD_SLICE
 SLICE_REFUSED=$BASE_STAMPS/slice-refused
+# Когда сборка подвесила сервер (stall_watch): столько минут подряд больше стольких процентов времени все процессы ждали
+# память. Тяжёлая, но удачная сборка на 1 ГБ держит 90% минут семь, обычная не доходит и до 15%.
+PRESSURE=/proc/pressure/memory
+STALL_STEP=60
+STALL_PERCENT=60
+STALL_TIMES=15
 # Память, которую сборка оставляет сайтам и базе.
 BUILD_MEM_RESERVE_MB=256
 IMAGE_EXTS="jpg jpeg png webp gif avif"
@@ -155,7 +164,11 @@ secrets() {
 		echo "PORT=${CONTAINER_PORT}"
 		echo "HOST=0.0.0.0"
 		echo "HOSTNAME=0.0.0.0"
-		if ((DB_ENABLED)); then echo "DATABASE_URL=postgres://app:${pw}@db:5432/app"; fi
+		if ((DB_ENABLED)); then
+			[[ $'\n'$DOCKER_DB_ENV == *$'\n'DATABASE_URL=* ]] || echo "DATABASE_URL=postgres://app:${pw}@db:5432/app"
+			# Переменные базы под именами, которые проект дал им в compose.yml.
+			[[ -z $DOCKER_DB_ENV ]] || printf '%s\n' "${DOCKER_DB_ENV//\{password\}/$pw}"
+		fi
 		if ((UPLOADS_ENABLED)); then
 			echo "UPLOAD_DIR=/data/uploads"
 			echo "UPLOAD_MAX_BYTES=$((UPLOAD_MAX_MB * 1024 * 1024))"
@@ -235,7 +248,27 @@ prepare_release() {
 	if [[ -n $(find "$src" -maxdepth 1 -name '.env*' ! -name '*.example') ]]; then
 		note ".env из проекта не копируется: секреты задаются в ${APP_DIR}/shared/user.env"
 	fi
+	[[ $APP_STACK != docker ]] || git_history
 	ok "релиз ${id}"
+}
+
+# git_history — .git для Dockerfile, который сам его просит: версию программы он берёт из git. Только этот коммит, без
+# истории и без адреса репозитория; после сборки убирается.
+git_history() {
+	local file tmp
+	[[ -n ${AIRLOK_GIT_DIR:-} && ${AIRLOK_GIT_SHA:-} =~ ^[0-9a-f]{40,64}$ && -d $AIRLOK_GIT_DIR ]] || return 0
+	file=$(release_path "$DOCKER_FILE") && grep -qE '(^|[^[:alnum:]._])\.git([^[:alnum:]_]|$)|git (describe|rev-parse|log)' "$file" || return 0
+	tmp=$(mktemp -d)
+	if git init -q --bare "$tmp/git" && git --git-dir="$tmp/git" fetch -q --depth 1 "file://$AIRLOK_GIT_DIR" "$AIRLOK_GIT_SHA" &&
+		git --git-dir="$tmp/git" update-ref --no-deref HEAD "$AIRLOK_GIT_SHA" && git --git-dir="$tmp/git" read-tree HEAD &&
+		git --git-dir="$tmp/git" config core.bare false; then
+		rm -f "$tmp/git/FETCH_HEAD"
+		mv "$tmp/git" "$RELEASE/.git"
+		chown -R "$BUILD_USER:$BUILD_USER" "$RELEASE/.git"
+	else
+		note "не удалось приготовить .git для сборки: собираем без него"
+	fi
+	rm -rf "$tmp"
 }
 
 # drop_unfinished — релизы, сборку которых оборвали так, что убрать их было некому (KILL, выключение).
@@ -256,6 +289,7 @@ drop_unfinished() {
 drop_build() {
 	docker rm -f "airlok-build-${APP_NAME}" >/dev/null 2>&1 || true
 	[[ -n ${RELEASE:-} && -e ${RELEASE}.building ]] || return 0
+	rm -f "${RELEASE}.Dockerfile" "${RELEASE}.Dockerfile.dockerignore"
 	[[ -L $APP_DIR/current && $(readlink -f "$RELEASE") == "$(readlink -f "$APP_DIR/current")" ]] || rm -rf "$RELEASE" "${RELEASE}.built"
 	rm -f "${RELEASE}.building"
 }
@@ -316,19 +350,75 @@ base_images() {
 	return 0
 }
 
+# slice_stat ФАЙЛ ПОЛЕ — число из статистики общей cgroup сборок; её ещё нет — 0.
+slice_stat() {
+	local n
+	n=$(awk -v name="$2" '$1 == name {print $2}' "$BUILD_CGROUP/$1" 2>/dev/null) || true
+	echo "${n:-0}"
+}
+
 # build_limits — память сборки: три четверти памяти сервера, но не больше, чем сейчас свободно за
 # вычетом запаса для сайтов и базы, и не меньше 1 ГБ — столько просит next build, и столько было
 # всегда. Swap сверху — не больше самой памяти.
 build_limits() {
-	local total="" avail="" swap=""
+	local total="" avail="" swap="" room
 	read -r total avail swap < <(awk '/^MemTotal:/{t=int($2/1024)} /^MemAvailable:/{a=int($2/1024)} /^SwapTotal:/{s=int($2/1024)}
 		END{print t+0, a+0, s+0}' /proc/meminfo 2>/dev/null) || true
 	BUILD_MEM=$((${total:-0} * 3 / 4))
 	((${avail:-0} - BUILD_MEM_RESERVE_MB >= BUILD_MEM)) || BUILD_MEM=$((${avail:-0} - BUILD_MEM_RESERVE_MB))
 	((BUILD_MEM >= 1024)) || BUILD_MEM=1024
+	# Предел slice общий для всех сборок: занятое теми, что уже идут, для него свободно, иначе новая сборка урезала бы его им.
+	SLICE_MEM=$((${avail:-0} + $(slice_stat memory.stat anon) / 1048576 - BUILD_MEM_RESERVE_MB))
+	((SLICE_MEM <= ${total:-0} * 3 / 4)) || SLICE_MEM=$((${total:-0} * 3 / 4))
+	((SLICE_MEM >= BUILD_MEM)) || SLICE_MEM=$BUILD_MEM
+	SLICE_KILLS=$(slice_stat memory.events oom_kill)
 	swap=${swap:-0}
+	SERVER_MEMORY="${total:-0} МБ и ${swap} МБ swap"
+	room=$((${avail:-0} + swap - BUILD_MEM_RESERVE_MB))
 	((swap <= BUILD_MEM)) || swap=$BUILD_MEM
 	BUILD_MEM_SWAP=$((BUILD_MEM + swap))
+	((room <= BUILD_MEM_SWAP)) || room=$BUILD_MEM_SWAP
+	# Сам Node берёт под кучу не больше половины памяти: меньше этого предлагать незачем (heap_full).
+	HEAP_MAX=$((room * 3 / 4))
+	((HEAP_MAX > ${total:-0} / 2)) || HEAP_MAX=0
+	NODE_HEAP=0 BUILD_STALLED=0
+	if ((HEAP_MAX)) && [[ -e $BASE_STAMPS/app-${APP_NAME}.heap ]] && ! own_node_options; then NODE_HEAP=$HEAP_MAX; fi
+}
+
+HEAP_OUT='JavaScript heap out of memory'
+
+# own_node_options — проект задаёт предел памяти Node сам: его значение не трогаем. Одного имени NODE_OPTIONS в Dockerfile
+# мало: «ENV NODE_OPTIONS=$NODE_OPTIONS» только принимает чужое.
+own_node_options() {
+	[[ $'\n'$(printf '%s\n' "${BUILD_ENV[@]}")$'\n'$DOCKER_ARGS == *$'\n'NODE_OPTIONS=* ]] && return 0
+	[[ $APP_STACK == docker ]] && grep -qE 'max[-_]old[-_]space[-_]size' "$(release_path "$DOCKER_FILE")" 2>/dev/null
+}
+
+# heap_full ЛОГ — Node остановил сборку на своём пределе: это половина памяти сервера, а о swap он не знает. Памяти ещё
+# хватает — соберём второй раз с большим пределом. Удалось — следующие сборки приложения сразу идут с ним.
+heap_full() {
+	((!BUILD_STALLED && !NODE_HEAP && HEAP_MAX)) && grep -q "$HEAP_OUT" "$1" && ! own_node_options || return 1
+	NODE_HEAP=$HEAP_MAX
+	note "Node занял всю память, которую сам себе отвёл, — собираем ещё раз и разрешаем ему ${NODE_HEAP} МБ, вместе со swap"
+}
+
+heap_works() {
+	((NODE_HEAP)) || return 0
+	install -d -m 755 "$BASE_STAMPS"
+	touch "$BASE_STAMPS/app-${APP_NAME}.heap"
+}
+
+# memory_out ЛОГ — чем помочь сборке, которой не хватило памяти; ошибка — дело не в памяти.
+memory_out() {
+	if ((BUILD_STALLED)); then
+		printf 'остановили сборку: ей не хватало памяти, и из-за подкачки с диска весь сервер почти не отвечал. На сервере %s. Добавьте серверу памяти или уберите из сборки тяжёлые пакеты' "$SERVER_MEMORY"
+	elif grep -q "$HEAP_OUT" "$1" && own_node_options; then
+		printf 'Node не хватило памяти, а предел ему задаёт сам проект в NODE_OPTIONS: увеличьте там --max-old-space-size'
+	elif (($(slice_stat memory.events oom_kill) > SLICE_KILLS)) || grep -qE "$HEAP_OUT|signal: killed|exit code: 137|^Killed\$|Cannot allocate memory" "$1"; then
+		printf 'сборке не хватило памяти: на сервере %s. Добавьте серверу памяти или уберите из сборки тяжёлые пакеты' "$SERVER_MEMORY"
+	else
+		return 1
+	fi
 }
 
 # build_slice — slice всех сборок: вес CPU 20 против 100 у system.slice, где работают сайты, nginx и
@@ -351,7 +441,7 @@ Description=Сборки приложений Airlok
 [Slice]
 CPUWeight=20
 IOWeight=20
-MemoryHigh=${BUILD_MEM}M
+MemoryMax=${SLICE_MEM}M
 EOF
 		if ! systemctl daemon-reload; then
 			note "systemd не перечитал ${BUILD_SLICE} — сборка идёт без пониженного приоритета"
@@ -651,10 +741,48 @@ build_steps() {
 # переменных сборки идут через окружение docker, а не аргументами: в ps их не видно. Агенту вывод
 # нужен и в общем логе: дашборд показывает его по ходу выкатки. sh -x печатает каждую команду
 # перед запуском: go build и go mod download молчат минутами, а так видно, какой шаг идёт.
+# build_wait PID — дождаться сборки, которая идёт в фоне; за памятью сервера всё это время следит stall_watch.
+build_wait() {
+	local pid=$1 watch code=0
+	stall_watch "$pid" >/dev/null 2>&1 </dev/null &
+	watch=$!
+	wait "$pid" || code=$?
+	kill "$watch" 2>/dev/null || true
+	if wait "$watch" 2>/dev/null; then BUILD_STALLED=1; fi
+	return "$code"
+}
+
+# stall_watch PID — остановить сборки, если сервер несколько минут подряд почти всё время только ждёт память: сборка в swap
+# сама уже не движется, а вместе с ней стоят сайты, база и SSH. Успех — остановил, иначе сборка кончилась раньше.
+stall_watch() {
+	local was now since=$EPOCHSECONDS bad=0
+	[[ -w $BUILD_CGROUP/cgroup.kill ]] && was=$(memory_stall) || return 1
+	while sleep "$STALL_STEP" && kill -0 "$1"; do
+		now=$(memory_stall) || return 1
+		if ((now - was > (EPOCHSECONDS - since) * 10000 * STALL_PERCENT)); then bad=$((bad + 1)); else bad=0; fi
+		was=$now since=$EPOCHSECONDS
+		((bad >= STALL_TIMES)) || continue
+		trap '' TERM
+		echo 1 >"$BUILD_CGROUP/cgroup.kill"
+		return
+	done
+	return 1
+}
+
+# memory_stall — сколько микросекунд с запуска сервера все его процессы сразу ждали память.
+memory_stall() {
+	local kind total
+	while read -r kind _ _ _ total; do
+		[[ $kind != full ]] || { echo "${total#total=}"; return; }
+	done <"$PRESSURE"
+	return 1
+}
+
 build_container() {
 	# Установка зависимостей выполняет скрипты чужих пакетов, поэтому у сборки нет ни
 	# секретов, ни базы, ни прав: только папка релиза и доступ к реестрам пакетов.
 	local pair passed=() cache=/tmp/airlok-cache mount=()
+	((NODE_HEAP)) && passed+=(-e "NODE_OPTIONS=--max-old-space-size=${NODE_HEAP}")
 	for pair in "${BUILD_ENV[@]}"; do passed+=(-e "${pair%%=*}"); done
 	if [[ -n $BUILD_CACHE ]]; then
 		cache=/cache
@@ -683,7 +811,7 @@ build_container() {
 	else
 		"${run[@]}" >>"$2" 2>&1 &
 	fi
-	wait $!
+	build_wait $!
 }
 
 # release_path ПУТЬ — путь внутри релиза с развёрнутыми ссылками; ошибка, если он выходит наружу.
@@ -709,9 +837,16 @@ build_image() {
 	# сборку другого. Последним: из двух одинаковых --build-arg действует последний, а прежние называет сам проект.
 	args+=(--build-arg "BUILDKIT_CACHE_MOUNT_NS=${APP_NAME}")
 	[[ -n $DOCKER_TARGET ]] && args+=(--target "$DOCKER_TARGET")
-	local context file
+	local context file ignore
 	context=$(release_path "$DOCKER_CONTEXT") || die "каталог сборки ${DOCKER_CONTEXT} — ссылка за пределы проекта, так нельзя"
 	file=$(release_path "$DOCKER_FILE") || die "${DOCKER_FILE} — ссылка за пределы проекта, так нельзя"
+	if ((NODE_HEAP)); then
+		# Переменная попадает в шаг RUN, только если её назвал сам Dockerfile, поэтому собираем по копии с ARG.
+		if python3 "$RECIPES_DIR/dockerfile.py" node-options "$file" "--max-old-space-size=${NODE_HEAP}" >"${RELEASE}.Dockerfile"; then
+			ignore=$(release_path "${DOCKER_FILE}.dockerignore" 2>/dev/null) && cp "$ignore" "${RELEASE}.Dockerfile.dockerignore"
+			file=${RELEASE}.Dockerfile
+		fi
+	fi
 	local run=(env "${BUILD_ENV[@]}" docker build "${BUILD_PARENT[@]}" "${args[@]}" -t "$RUN_IMAGE" -f "$file" "$context")
 	# В фоне — как build_container: остановка не ждёт конца сборки. Клиент docker build, получив
 	# сигнал, отменяет сборку, и BuildKit останавливает шаг RUN.
@@ -720,7 +855,7 @@ build_image() {
 	else
 		"${run[@]}" >"$1" 2>&1 &
 	fi
-	wait $! && return 0
+	build_wait $! && return 0
 	if slice_refused "$1"; then
 		note "сборщик Docker не принял ${BUILD_SLICE}, собираем без пониженного приоритета"
 		install -d -m 755 "$BASE_STAMPS"
@@ -729,7 +864,8 @@ build_image() {
 		build_image "$@"
 		return
 	fi
-	return 1
+	heap_full "$1" || return 1
+	build_image "$@"
 }
 
 # dockerfile_build ЛОГ — сборка по Dockerfile. Базовые образы из FROM Docker сам не обновляет, и сборка
@@ -791,7 +927,7 @@ build() {
 	fi
 	step "Сборка: ${APP_FRAMEWORK}"
 	stage build "$APP_FRAMEWORK"
-	local log=${RELEASE}.build.log pair names=() line
+	local log=${RELEASE}.build.log pair names=() line why
 	for pair in "${BUILD_ENV[@]}"; do names+=("${pair%%=*}"); done
 	((${#names[@]})) && note "переменные сборки: ${names[*]}"
 	private_log "$log"
@@ -804,10 +940,15 @@ build() {
 		local built=0
 		dockerfile_build "$log" && built=1
 		slice_cleanup
+		# И после неудачи: проект, который не собирается, занимает кэшем не меньше места.
+		docker_cache
+		rm -rf "${RELEASE}.Dockerfile" "${RELEASE}.Dockerfile.dockerignore" "$RELEASE/.git"
 		if ((!built)); then
 			[[ ${AIRLOK_BUILD_OUTPUT:-} == 1 ]] || tail -30 "$log" >&2
+			why=$(memory_out "$log") && die "${why}. Полный лог: ${log}"
 			die "сборка по ${DOCKER_FILE} не удалась, полный лог: ${log}$(hub_hint "$log")"
 		fi
+		heap_works
 		chown -R root:root "$RELEASE"
 		chmod -R u+rwX,go+rX,go-w "$RELEASE"
 		printf '%s' "$BUILD_ENV_SUM" >"${RELEASE}.built"
@@ -818,8 +959,12 @@ build() {
 	local built=1
 	if [[ -n $BUILD_INSTALL || -n $BUILD_CMD ]]; then
 		build_cache
-		if ! build_steps "$log"; then
-			built=0
+		build_steps "$log" || built=0
+		if ((!built)) && heap_full "$log"; then
+			prepare_release "$SOURCE_DIR"
+			build_steps "$log" && built=1
+		fi
+		if ((!built)); then
 			# Дело могло быть в самих зависимостях: следующая сборка поставит их заново.
 			((MODULES_RESTORED)) && modules_drop
 			# Только при признаках порчи кэша: ошибку в коде повтор лишь отодвинул бы на вторую сборку.
@@ -841,8 +986,10 @@ build() {
 		if [[ -n $outside ]]; then
 			die "сборка пишет за пределы папки проекта (${outside#*, }): так бывает в монорепозитории, где фронтенд собирается в каталог бэкенда. Публикуйте каталог, в котором собирается всё приложение, или поправьте путь сборки. Полный лог: ${log}"
 		fi
+		why=$(memory_out "$log") && die "${why}. Полный лог: ${log}"
 		die "сборка не удалась, полный лог: ${log}$(hub_hint "$log")"
 	fi
+	heap_works
 	[[ $APP_STACK == nextjs ]] && next_cache
 	# Каталог сайта проверяем сразу: без index.html выкатывать нечего.
 	[[ $APP_STACK == static ]] && { static_root >/dev/null || exit 1; }
@@ -946,6 +1093,10 @@ EOF
     tmpfs:
       - /tmp:size=64m,noexec,nosuid,nodev
 EOF
+		local dir
+		while IFS= read -r dir; do
+			[[ -z $dir ]] || echo "      - ${dir}:size=32m,mode=0755,noexec,nosuid,nodev,uid=${APP_UID},gid=${APP_GID}"
+		done <<<"${WRITABLE_DIRS:-}"
 		if [[ $APP_STACK == nextjs ]]; then
 			echo "      - /app/.next/cache:size=128m,noexec,nosuid,nodev,uid=${APP_UID},gid=${APP_GID}"
 		fi
@@ -1009,6 +1160,10 @@ EOF
     security_opt: ["no-new-privileges:true"]
     mem_limit: 256m
     restart: unless-stopped
+EOF
+			# По имени базы из compose.yml проекта приложение ищет её и тогда, когда адрес записан прямо в коде.
+			if [[ -n $DOCKER_DB_NAMES ]]; then printf '    networks: {default: {aliases: ["%s"]}}\n' "${DOCKER_DB_NAMES// /\", \"}"; fi
+			cat <<EOF
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app -d app"]
       interval: 5s
@@ -1053,13 +1208,19 @@ wait_running() {
 # ждать дальше незачем: ответа не будет.
 wait_healthy() {
 	[[ $APP_KIND == worker ]] && { wait_running; return; }
-	local i code path
+	local i code path until=$((SECONDS + HEALTH_WAIT))
 	path=$(release_health "$RELEASE")
-	for ((i = 0; i < 60; i++)); do
+	# По часам, а не по числу попыток: приложение, которое держит соединение без ответа, тянуло бы каждую по 5 секунд.
+	for ((i = 0; SECONDS < until; i++)); do
 		code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${APP_PORT}${path:-/}" || true)
 		LAST_HEALTH_CODE=$code
 		health_ok "$code" "$path" && return 0
 		((i >= 10 && i % 5 == 0)) && crashing && return 1
+		if ((i >= 5 && i % 5 == 0)) && [[ $code == 000 && $APP_STACK != static ]] && find_port; then
+			write_compose
+			compose up -d --force-recreate --no-deps app >>"$APP_DIR/shared/deploy.log" 2>&1 || return 1
+			until=$((SECONDS + HEALTH_WAIT))
+		fi
 		sleep 2
 	done
 	return 1
@@ -1070,12 +1231,67 @@ wait_healthy() {
 save_compose() { [[ ! -f $APP_DIR/compose.yml ]] || cp -p "$APP_DIR/compose.yml" "$APP_DIR/shared/compose.prev.yml"; }
 restore_compose() { cp -p "$APP_DIR/shared/compose.prev.yml" "$APP_DIR/compose.yml"; }
 
+# writable_dirs — служебные папки образа, куда программы пишут при работе: nginx и Apache без них не запускаются, а
+# контейнер закрыт на запись. Они пустые и живут в памяти до перезапуска.
+writable_dirs() {
+	local tmp probe=airlok-probe-$APP_NAME dir
+	tmp=$(mktemp -d)
+	docker rm -f "$probe" >/dev/null 2>&1 || true
+	# Команда не выполняется: контейнер только создаётся. Но у образа без своей команды Docker требует любую.
+	if docker create --name "$probe" --network none "$RUN_IMAGE" true >/dev/null 2>&1; then
+		for dir in /run /var/run /var/cache /var/log /var/lib/nginx /var/lib/php; do
+			# Содержимое нужно только ради имён: большую папку до конца не читаем.
+			docker cp "$probe:$dir" - 2>/dev/null | head -c 100M >"$tmp/${dir//\//_}" || true
+		done
+		docker rm -f "$probe" >/dev/null 2>&1 || true
+	fi
+	WRITABLE_DIRS=$(python3 "$RECIPES_DIR/container.py" writable "$tmp") || WRITABLE_DIRS=/run
+	rm -rf "$tmp"
+}
+
+# known_port — порт, который приложение слушало на самом деле, хотя рецепт ждал другой (find_port). Ожидание
+# изменилось — запомненное больше не подходит.
+known_port() {
+	local expected="" port=""
+	EXPECTED_PORT=$LISTEN_PORT
+	read -r expected port 2>/dev/null <"$APP_DIR/shared/listen" || true
+	[[ $expected != "$LISTEN_PORT" || ! $port =~ ^[0-9]+$ ]] || LISTEN_PORT=$port
+}
+
+# find_port — приложение не отвечает на ожидаемом порту: смотрим, какой оно слушает, и переключаемся на него. Ошибка —
+# переключаться не на что. LOCAL_PORT — порт, который приложение открыло только для себя, на 127.0.0.1.
+find_port() {
+	local pid ip port scope ports=()
+	read -r pid ip < <(docker inspect -f '{{.State.Pid}} {{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(compose ps -aq app)" 2>/dev/null) || return 1
+	ip=${ip%% *}
+	[[ $pid =~ ^[1-9][0-9]*$ && -n $ip ]] || return 1
+	LOCAL_PORT=""
+	while read -r port scope; do
+		[[ $port != "$LISTEN_PORT" || $scope != any ]] || return 1
+		if [[ $scope == any ]]; then ports+=("$port"); else LOCAL_PORT=$port; fi
+	done < <(python3 "$RECIPES_DIR/container.py" ports "$pid")
+	for port in "${ports[@]}"; do
+		[[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${ip}:${port}/") != 000 ]] || continue
+		note "приложение слушает порт ${port}, а не ${LISTEN_PORT}: переключаемся на него"
+		printf '%s %s\n' "$EXPECTED_PORT" "$port" >"$APP_DIR/shared/listen"
+		LISTEN_PORT=$port
+		return 0
+	done
+	return 1
+}
+
 # listen_port — порт приложения внутри контейнера. Образ из Dockerfile сам решает, где слушать.
 listen_port() {
 	LISTEN_PORT=$CONTAINER_PORT
-	[[ $APP_STACK == docker ]] || return 0
+	WRITABLE_DIRS=""
+	if [[ $APP_STACK != docker ]]; then
+		known_port
+		return 0
+	fi
+	writable_dirs
 	LISTEN_PORT=$DOCKER_PORT
 	((LISTEN_PORT)) || LISTEN_PORT=$(docker image inspect -f '{{json .Config}}' "$RUN_IMAGE" | python3 "$RECIPES_DIR/dockerfile.py" guess-port)
+	known_port
 	[[ $APP_KIND == web ]] && note "приложение слушает порт ${LISTEN_PORT}"
 	# Такой том docker создаст сам, и данные в нём не попадут ни в копии, ни в перенос.
 	local volumes
@@ -1162,7 +1378,8 @@ deploy() {
 	if ! wait_healthy; then
 		local where
 		where=$(app_tail "$log")
-		local crashed=0
+		local crashed=0 reason
+		reason=$(app_reason)
 		crashing && crashed=1
 		if [[ -n $prev && $prev != "$RELEASE" ]]; then
 			RELEASE=$prev
@@ -1170,9 +1387,10 @@ deploy() {
 			restore_compose
 			compose up -d --force-recreate --no-deps app >>"$log" 2>&1 || true
 			ROLLED_BACK=$(basename "$prev")
-			((crashed)) && die "новая версия падает при запуске (причина ${where}), вернули предыдущую (${ROLLED_BACK})"
-			die "новая версия не запустилась, вернули предыдущую (${ROLLED_BACK})"
+			((crashed)) && die "новая версия падает при запуске (${reason:-причина ${where}}), вернули предыдущую (${ROLLED_BACK})"
+			die "новая версия не запустилась${reason:+ (${reason})}, вернули предыдущую (${ROLLED_BACK})"
 		fi
+		[[ -z $reason ]] || die "$reason"
 		if ((crashed)) || [[ $APP_KIND == worker ]]; then
 			die "приложение падает при запуске — причина ${where}. Если ему не хватает переменных окружения, задайте их $(env_where "$APP_NAME") и опубликуйте снова"
 		fi
@@ -1181,6 +1399,7 @@ deploy() {
 		if [[ -n $path && ${LAST_HEALTH_CODE:-000} != 000 ]]; then
 			die "проверка ${path} из airlok.yml (run.health) ответила ${LAST_HEALTH_CODE}, а нужен 2xx или 3xx: поправьте этот адрес в приложении или в airlok.yml"
 		fi
+		[[ -z ${LOCAL_PORT:-} ]] || die "приложение слушает порт ${LOCAL_PORT} только на 127.0.0.1 внутри контейнера, и снаружи его не видно: запускайте его на 0.0.0.0"
 		die "приложение не ответило за 2 минуты: оно должно слушать порт из переменной PORT на 0.0.0.0"
 	fi
 	ln -sfn "$RELEASE" "$APP_DIR/current"
@@ -1196,8 +1415,19 @@ deploy() {
 		rm -rf "$old" "${old%/}.build.log" "${old%/}.built" "${old%/}.health"
 		docker image rm "$(release_image "$(basename "$old")")" >/dev/null 2>&1 || true
 	done
-	# Кэш сборок по Dockerfile быстро занял бы небольшой диск.
-	[[ $APP_STACK != docker ]] || docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
+}
+
+# docker_cache — кэш сборок по Dockerfile, общий на сервер: не старше недели и не больше десятой части диска, от 2 до 10 ГБ.
+# У старого Docker предел называется иначе.
+docker_cache() {
+	local total limit
+	docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
+	total=$(df -Pm /var/lib/docker 2>/dev/null | awk 'NR==2{print $2}') || total=0
+	limit=$((${total:-0} / 10))
+	((limit >= 2048)) || limit=2048
+	((limit <= 10240)) || limit=10240
+	docker builder prune -af --max-used-space "${limit}MB" >/dev/null 2>&1 ||
+		docker builder prune -af --keep-storage "${limit}MB" >/dev/null 2>&1 || true
 }
 
 le_enabled() { [[ $(conf_value "$SERVER_CONF" LETSENCRYPT) == 1 ]]; }
@@ -1614,7 +1844,7 @@ main() {
 	panel_domain
 	if [[ $APP_KIND == web && -z $APP_DOMAIN ]]; then
 		APP_DOMAIN=$(default_domain)
-		[[ -f $src/airlok.yml ]] || note "airlok.yml нет: ${APP_FRAMEWORK}, адрес ${APP_DOMAIN}, без базы и загрузок"
+		[[ -f $src/airlok.yml ]] || note "airlok.yml нет: ${APP_FRAMEWORK}, адрес ${APP_DOMAIN}, $( ((DB_ENABLED)) && echo "база PostgreSQL, загрузок нет" || echo "без базы и загрузок")"
 	fi
 	images
 	local warning

@@ -338,6 +338,19 @@ def apply_js(plan, deps):
     plan["warnings"] = plan["warnings"] + deps["warnings"]
 
 
+def unknown_project(root):
+    for language, files in (("Java или Kotlin", ("pom.xml", "build.gradle", "build.gradle.kts")), ("PHP", ("composer.json", "index.php"))):
+        if any(exists(root, f) for f in files):
+            return f"проект на {language} Airlok собирает только по Dockerfile: добавьте его в корень проекта"
+    compose = next((f for f in ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml") if exists(root, f)), "")
+    if compose:
+        return (f"в {compose} только готовые образы, а кода приложения в папке нет: такие проекты Airlok пока не запускает. "
+                "Если код лежит в другой папке репозитория, укажите её как каталог проекта")
+    return ("не удалось понять, что это за проект: нет package.json, requirements.txt, pyproject.toml, "
+            "go.mod, index.html или main.py. Укажите стек в airlok.yml (app.stack: static, nextjs, node, python или go) "
+            "или каталог проекта внутри репозитория")
+
+
 def detect(root, stack="", kind="", build_command="", build_output="", run_command="", node="", python="", go=""):
     """План сборки: то, что задано в airlok.yml, плюс найденное по файлам проекта."""
     pkg = load_package(root)
@@ -347,11 +360,11 @@ def detect(root, stack="", kind="", build_command="", build_output="", run_comma
     plan = {"stack": stack, "framework": "", "kind": kind, "node": "", "python": "", "go": "", "bun": False,
             "install": "", "build": "", "output": "", "start": "", "manager": "", "corepack": False, "warnings": []}
     if not plan["stack"]:
-        plan["stack"], plan["framework"] = guess_stack(root, pkg, is_python)
+        # package.json в Laravel — только для стилей и скриптов: собрали бы их вместо сайта.
+        laravel = exists(root, "artisan") and exists(root, "composer.json")
+        plan["stack"], plan["framework"] = guess_stack(root, pkg, is_python) if not laravel else ("", "")
         if not plan["stack"]:
-            raise DetectError("не удалось понять, что это за проект: нет package.json, requirements.txt, pyproject.toml, "
-                              "go.mod, index.html или main.py. Укажите стек в airlok.yml (app.stack: static, nextjs, node, python или go) "
-                              "или каталог проекта внутри репозитория")
+            raise DetectError(unknown_project(root))
 
     if plan["stack"] in ("static", "nextjs", "node"):
         plan["node"] = node_version(root, node, pkg)

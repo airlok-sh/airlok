@@ -50,6 +50,9 @@ exec /bin/rm "$@"
 """,
 }
 
+# Предел памяти Node: сборка по стеку и по Dockerfile решают это одинаково.
+HEAP_FUNCS = const("HEAP_OUT") + "\n" + "".join(func(n) for n in (
+    "slice_stat", "own_node_options", "heap_full", "heap_works", "memory_out", "build_wait", "stall_watch", "memory_stall"))
 CACHE_FUNCS = "".join(func(n) for n in ("disk_free", "cache_limit", "evict_caches", "deps_sum", "build_cache", "cache_spoiled", "modules_drop"))
 CACHE_CONSTS = "\n".join(const(n) for n in ("BUILD_CACHE_MIN_FREE_MB", "DEPS_FILES"))
 
@@ -224,13 +227,15 @@ def server_tools():
 
 
 MODULES_FUNCS = "".join(func(n) for n in ("cache_limit", "deps_sum", "modules_outputs", "plain_path", "modules_key", "modules_drop",
-                                          "modules_copy", "modules_save", "modules_restore", "build_steps", "next_cache_script", "build"))
+                                          "modules_copy", "modules_save", "modules_restore", "build_steps", "next_cache_script", "build")) + HEAP_FUNCS
 MODULES_CONSTS = "\n".join(const(n) for n in ("DEPS_FILES", "MODULES_REV", "MODULES_MAX_MINUTES"))
 # Контейнер сборки — sh в папке релиза; запуски — в calls через \\0: скрипт сборки Next.js многострочный.
 # docker отвечает только на image inspect, install соблюдает только -m.
 MODULES_STUBS = """
-build_container() { printf '%s\\0' "$1" >>"$FAKE/calls"; (cd "$RELEASE" && sh -c "$1") >>"$2" 2>&1; }
-build_limits() { :; }
+build_container() { printf '%s\\0' "$1" >>"$FAKE/calls"; (cd "$RELEASE" && HEAP=$NODE_HEAP sh -c "$1") >>"$2" 2>&1; }
+BASE_STAMPS=$FAKE/stamps SOURCE_DIR=. DOCKER_ARGS="" NODE_HEAP=0 SERVER_MEMORY="894 МБ и 0 МБ swap" BUILD_CGROUP=$FAKE/cgroup SLICE_KILLS=0 BUILD_STALLED=0
+build_limits() { HEAP_MAX=${HEAP_MAX:-1536}; [[ ! -e $BASE_STAMPS/app-$APP_NAME.heap ]] || NODE_HEAP=$HEAP_MAX; }
+prepare_release() { :; }
 build_slice() { :; }
 build_cache() { BUILD_CACHE=$BUILD_CACHE_ROOT/$APP_NAME; mkdir -p "$BUILD_CACHE"; }
 cache_spoiled() { return 1; }
@@ -483,6 +488,28 @@ class ModulesSnapshotTest(unittest.TestCase):
         self.ok()
         self.assertEqual(len(self.calls()), 2)
 
+    HEAVY = '[ "$HEAP" = 1536 ] || { echo "FATAL ERROR: JavaScript heap out of memory"; exit 134; }'
+
+    def test_node_gets_more_memory(self):
+        out = self.ok(call="build", BUILD_CMD=self.HEAVY)
+        self.assertIn("разрешаем ему 1536 МБ", out)
+        self.assertEqual(self.calls(), [self.INSTALL, self.HEAVY, self.HEAVY], "зависимости второй раз не ставятся")
+        out = self.ok(call="build", BUILD_CMD=self.HEAVY)
+        self.assertNotIn("ещё раз", out)
+        self.assertEqual(self.calls(), [self.HEAVY], "следующая сборка сразу идёт с большим пределом")
+
+    def test_server_without_spare_memory(self):
+        out = self.publish("HEAP_MAX=0; build", BUILD_CMD=self.HEAVY)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(len(self.calls()), 2, "повтор не поможет")
+        self.assertIn("сборке не хватило памяти: на сервере 894 МБ и 0 МБ swap", out.stderr)
+
+    def test_project_sets_node_options(self):
+        out = self.publish("BUILD_ENV=(NODE_OPTIONS=--max-old-space-size=300); build", BUILD_CMD=self.HEAVY)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("предел ему задаёт сам проект", out.stderr)
+
     def test_build_writing_outside_project(self):
         # Одинарные кавычки — через \047: publish подставляет значения в bash через repr.
         out = self.publish("build", BUILD_CMD='printf "Error: EACCES: permission denied, mkdir \\047/srv/backend/static\\047\\n" >&2; false')
@@ -539,10 +566,71 @@ class NextCacheTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.cache, "next")))
 
 
+class BuildSliceTest(unittest.TestCase):
+    """Общий предел памяти сборок и причина, когда его не хватило."""
+
+    def run_sh(self, avail, stat, call, log=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in {"meminfo": f"MemTotal: 8129536 kB\nMemAvailable: {avail * 1024} kB\nSwapTotal: 0 kB\n", "log": log, **stat}.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            funcs = HEAP_FUNCS + func("build_limits").replace("/proc/meminfo", f"{tmp}/meminfo") + func("build_slice")
+            script = ('source "$1"; eval "$2"; cd "$3"; BUILD_ENV=() BUILD_MEM_RESERVE_MB=256 BASE_STAMPS=$3 BUILD_CGROUP=$3 SLICE_REFUSED=$3/refused DOCKER_ARGS="" APP_STACK=node APP_NAME=shop '
+                      'BUILD_SLICE=airlokbuild.slice\nsystemctl() { :; }; docker() { echo "systemd 29"; }; write_if_changed() { cat >unit; }\n'
+                      'build_limits; build_slice; ' + call)
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, funcs, tmp], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout
+
+    @unittest.skipUnless(server_tools(), "нужны bash 4+ и GNU coreutils, как на сервере")
+    def test_shared_limit(self):
+        self.assertIn("MemoryMax=5954M\n", self.run_sh(7000, {}, "cat unit"), "одной сборке — три четверти памяти")
+        busy = {"memory.stat": f"anon {3000 << 20}\nfile {900 << 20}\n"}
+        unit = self.run_sh(3500, busy, "cat unit; echo $BUILD_MEM")
+        self.assertIn("MemoryMax=5954M\n", unit, "вторая сборка не урезает предел первой")
+        self.assertTrue(unit.endswith("\n3244\n"), "сама берёт из свободного")
+        self.assertNotIn("MemoryHigh", unit, "у мягкого предела сборка без swap не падает, а замирает")
+
+    @unittest.skipUnless(server_tools(), "нужны bash 4+ и GNU coreutils, как на сервере")
+    def test_killed_by_kernel(self):
+        call = 'printf "low 0\\noom_kill %s\\n" "$((SLICE_KILLS + {}))" >memory.events; memory_out log || echo нет'
+        events, log = {"memory.events": "low 0\noom_kill 3\n"}, "Next.js build worker exited with code: null and signal: SIGKILL\n"
+        self.assertIn("сборке не хватило памяти: на сервере 7939 МБ и 0 МБ swap", self.run_sh(7000, events, call.format(1), log))
+        self.assertEqual(self.run_sh(7000, events, call.format(0), log), "нет\n", "раньше убитые сборки ни при чём")
+
+
+@unittest.skipUnless(server_tools(), "нужны bash 4+ и GNU coreutils, как на сервере")
+class StalledBuildTest(unittest.TestCase):
+    """Сборка, из-за которой весь сервер ждёт память, останавливается; остальные идут до конца."""
+
+    def wait(self, grows, build, kill=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            if kill:
+                open(os.path.join(tmp, "cgroup.kill"), "w").close()
+            # Время ожидания памяти растёт, пока идёт сборка; настоящая сборка умирает от cgroup.kill.
+            script = ('source "$1"; eval "$2"; cd "$3"; PRESSURE=$3/pressure BUILD_CGROUP=$3 STALL_STEP=0.1 STALL_PERCENT=60 STALL_TIMES=3 BUILD_STALLED=0 SLICE_KILLS=0 SERVER_MEMORY="894 МБ" APP_STACK=node BUILD_ENV=() DOCKER_ARGS=""\n'
+                      'fill() { printf "some avg10=0 avg60=0 avg300=0 total=9\\nfull avg10=0 avg60=0 avg300=0 total=%s\\n" "$1" >new && mv new pressure; }; fill 5\n'
+                      f'(for ((i = 1; i < 60; i++)); do {"fill $((i * 10000000))" if grows else ":"}; sleep 0.05; done) & {build} &\n'
+                      'code=0; build_wait $! || code=$?; echo "$code $BUILD_STALLED $(cat cgroup.kill 2>/dev/null)"; memory_out /dev/null || echo; kill %1')
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, HEAP_FUNCS, tmp], capture_output=True, text=True, timeout=20)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout.strip()
+
+    def test_stopped(self):
+        out = self.wait(True, "(until [[ -s cgroup.kill ]]; do sleep 0.05; done; exit 137)")
+        self.assertTrue(out.startswith("137 1 1\nостановили сборку: ей не хватало памяти"), out)
+        self.assertIn("На сервере 894 МБ", out)
+
+    def test_left_alone(self):
+        self.assertEqual(self.wait(False, "(sleep 0.8; exit 3)"), "3 0", "сервер память не ждёт")
+        self.assertEqual(self.wait(True, "true"), "0 0", "кончилась раньше")
+        self.assertEqual(self.wait(True, "sleep 0.8", kill=False), "0 0", "старое ядро: останавливать нечем")
+
+
 class BuildContainerTest(unittest.TestCase):
     """Аргументы docker run сборки: кэш, вес CPU, память."""
 
-    def run_build(self, meminfo, cache, parent="()"):
+    def run_build(self, meminfo, cache, parent="()", heap=False):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             os.makedirs(bin_dir)
@@ -552,7 +640,9 @@ class BuildContainerTest(unittest.TestCase):
             proc = os.path.join(tmp, "meminfo")
             with open(proc, "w") as f:
                 f.write(meminfo)
-            funcs = const("BUILD_MEM_RESERVE_MB") + "\n" + func("build_limits").replace("/proc/meminfo", proc) + func("build_container")
+            if heap:
+                open(os.path.join(tmp, "app-shop.heap"), "w").close()
+            funcs = const("BUILD_MEM_RESERVE_MB") + f"\nBASE_STAMPS={tmp} BUILD_CGROUP={tmp} DOCKER_ARGS='' APP_STACK=node\n" + HEAP_FUNCS + func("build_limits").replace("/proc/meminfo", proc) + func("build_container")
             # set +u: пустой массив в bash 3 (macOS) под set -u — ошибка, на сервере bash 5.
             script = ('source "$1"; ((BASH_VERSINFO[0] >= 4)) || set +u; eval "$2"; BUILD_ENV=(); APP_NAME=shop; BUILD_UID=998; BUILD_GID=998; RELEASE=/srv/apps/shop/releases/x; '
                       f'BUILD_IMAGE=node:22-bookworm-slim; BUILD_CACHE={cache!r}; BUILD_PARENT={parent}; build_limits; build_container "npm ci" "$3"; cat "$3"')
@@ -574,6 +664,14 @@ class BuildContainerTest(unittest.TestCase):
         self.assertIn("npm_config_cache=/cache/npm", args)
         self.assertIn("GOMODCACHE=/cache/go-mod", args)
 
+    def test_node_memory(self):
+        small = "MemTotal:  915000 kB\nMemAvailable: 534000 kB\nSwapTotal: %d kB\n"
+        node = "NODE_OPTIONS=--max-old-space-size=%d"
+        self.assertFalse([a for a in self.run_build(small % 2097148, "") if "NODE_OPTIONS" in a], "без нужды предел не трогаем")
+        self.assertIn(node % 1536, self.run_build(small % 2097148, "", heap=True))
+        self.assertFalse([a for a in self.run_build(small % 0, "", heap=True) if "NODE_OPTIONS" in a],
+                         "swap убрали: с большим пределом сборка отняла бы память у сайтов")
+
     def test_large_server_without_swap(self):
         args = self.run_build("MemTotal: 8000000 kB\nMemAvailable: 7000000 kB\nSwapTotal: 0 kB\n", "")
         self.assertEqual(self.flag(args, "--memory"), "5859m")
@@ -590,6 +688,37 @@ class BuildContainerTest(unittest.TestCase):
         args = self.run_build("MemTotal: 4000000 kB\nMemAvailable: 1800000 kB\nSwapTotal: 2097148 kB\n", "")
         self.assertEqual(self.flag(args, "--memory"), "1501m", "не больше свободной памяти за вычетом 256 МБ сайтам")
         self.assertEqual(self.flag(args, "--memory-swap"), "3002m")
+
+
+@unittest.skipUnless(server_tools(), "нужны bash 4+ и GNU coreutils, как на сервере")
+class ComposeDatabaseTest(unittest.TestCase):
+    """База приложения под именами из compose.yml проекта."""
+
+    def run_sh(self, call, names, env):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "shared"))
+            script = ('source "$1"; eval "$2"; write_if_changed() { cat >"$1"; }; step() { :; }; ok() { :; }; APP_DIR=$3 DOCKER_DB_NAMES=$4 DOCKER_DB_ENV=$5\n'
+                      'DB_ENABLED=1 UPLOADS_ENABLED=0 DATA_ENABLED=0 CONTAINER_PORT=3000 LISTEN_PORT=3000 APP_PORT=3100 DOCKER_DEFAULTS="" ENV_NAMES="" APP_NAME=shop '
+                      'APP_STACK=docker APP_KIND=web RUN_CMD="" RUN_IMAGE=x APP_UID=1 APP_GID=1 MEMORY_MB=512 PG_IMAGE=postgres:16\n' + call)
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, func("secrets") + func("write_compose"), tmp, names, env], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout
+
+    def test_variables(self):
+        out = self.run_sh('secrets >/dev/null; cat "$APP_DIR/shared/db.env" "$APP_DIR/shared/app.env"', "postgres",
+                          "DATABASE_URL=postgresql+asyncpg://app:{password}@postgres:5432/app\nPGPASS={password}")
+        values = [line.split("=", 1) for line in out.splitlines()]
+        password = dict(values)["POSTGRES_PASSWORD"]
+        self.assertEqual(len(password), 48)
+        self.assertEqual([v for k, v in values if k == "DATABASE_URL"], [f"postgresql+asyncpg://app:{password}@postgres:5432/app"])
+        self.assertEqual(dict(values)["PGPASS"], password)
+        out = self.run_sh('secrets >/dev/null; cat "$APP_DIR/shared/app.env"', "", "")
+        self.assertRegex(out, r"(?m)^DATABASE_URL=postgres://app:\w{48}@db:5432/app$")
+
+    def test_names(self):
+        call = 'write_compose; cat "$APP_DIR/compose.yml"'
+        self.assertIn('    networks: {default: {aliases: ["postgres", "shop-pg"]}}\n    healthcheck:', self.run_sh(call, "postgres shop-pg", ""))
+        self.assertNotIn("networks", self.run_sh(call, "", ""))
 
 
 STATIC_CONF = re.search(r"^static_conf\(\) \{\n.*?\nEOF\n.*?\n\}\n", SOURCE, re.M | re.S).group(0)

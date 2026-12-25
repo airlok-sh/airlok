@@ -1027,6 +1027,18 @@ class AppTailTest(unittest.TestCase):
         self.assertEqual(out.stdout, "в логе выше\n")
         self.assertFalse(os.path.exists(self.log))
 
+    def test_reason_only_in_normal_mode(self):
+        for mode, want in (("normal", "Данные храните в /data"), ("strict", "")):
+            with open(self.policy, "w", encoding="utf-8") as f:
+                f.write(f"AIRLOK_MODE={mode}\n")
+            script = ('source "$1"; POLICY_CONF=$2 RECIPES_DIR=$3\ncompose() { echo "OSError: Read-only file system: /app/x"; echo "password=secret"; }\n'
+                      'app_reason')
+            out = subprocess.run(["bash", "-c", script, "bash", os.path.join(RECIPES, "lib.sh"), self.policy, RECIPES], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn("secret", out.stdout)
+            self.assertIn(want, out.stdout)
+            self.assertEqual(bool(out.stdout), bool(want))
+
     def test_recipes_show_app_output_only_through_app_tail(self):
         for name in ("app-deploy.sh", "app-restart.sh"):
             with open(os.path.join(RECIPES, name), encoding="utf-8") as f:

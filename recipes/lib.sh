@@ -167,6 +167,11 @@ app_tail() {
 	echo "в логе выше"
 }
 
+# app_reason — частые причины неудачного запуска словами. В строгом режиме вывод приложения остаётся на сервере.
+app_reason() {
+	strict_mode || compose logs --no-log-prefix --tail 200 app 2>/dev/null | python3 "$RECIPES_DIR/container.py" why || true
+}
+
 # conf_set ФАЙЛ КЛЮЧ ЗНАЧЕНИЕ — заменить или добавить KEY=value, остальное не трогать.
 # Значение проверяет вызывающий: переводов строк и мусора в файле быть не должно.
 conf_set() {

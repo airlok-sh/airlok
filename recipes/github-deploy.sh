@@ -268,6 +268,8 @@ deploy() {
 	# Дальше код уже на диске: сборке и приложению токен не нужен.
 	unset AIRLOK_GITHUB_TOKEN AIRLOK_GIT_AUTH GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
 	HANDED_OFF=1
+	# Каталог проекта — не корень репозитория, и .git к нему не подходит.
+	[[ -n $root ]] || export AIRLOK_GIT_DIR=$GIT_DIR_PATH AIRLOK_GIT_SHA=$SHA
 	AIRLOK_RELEASE_ID=${SHA:0:12} AIRLOK_RELEASE_TITLE=$subject AIRLOK_GIT_SLUG=$SLUG AIRLOK_GIT_REPO=${GIT_URL:-$REPO} "$RECIPES_DIR/app-deploy.sh" "$src"
 }
 

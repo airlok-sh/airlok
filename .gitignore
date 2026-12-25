@@ -9,5 +9,6 @@ node_modules/
 !.env.example
 .idea/
 .vscode/
-# Навык копируется в пакет CLI перед публикацией (npm prepack); исходник — skills/.
+# Навык и осмотр сервера копируются в пакет CLI перед публикацией (npm prepack); исходники — skills/ и checkup/.
 cli/skills/
+cli/checkup/

@@ -13,6 +13,7 @@ import { DomainError, domainCommand } from './domain.js'
 import { EnvError, envCommand } from './env.js'
 import { checkFiles, homeProblem, listFiles, pack, PackError } from './pack.js'
 import { telemetryOn } from './progress.js'
+import { inspectCommand } from './inspect.js'
 import { plural, serverCommand, ServerError, system } from './server.js'
 import { agents, detect, filesWithToken, homePath, onPath, setupAgents, SKILLS } from './setup.js'
 
@@ -32,6 +33,7 @@ const help = `Airlok — публикация проекта на хостинг
   npx @airlok/cli env rm ИМЯ --app <имя>        удалить
   npx @airlok/cli domain add ДОМЕН --app <имя>  свой домен приложения на своём сервере: подключить или заменить
   npx @airlok/cli domain show|check|rm --app <имя>   что с доменом, проверить DNS сейчас, отключить
+  npx @airlok/cli server check root@IP          осмотреть сервер: что на нём опасно и что сломается. Без входа, только чтение
   npx @airlok/cli server connect root@IP        подключить свой сервер: поставить на него Airlok по SSH
   npx @airlok/cli server upgrade <имя>          поставить обновления системы на подключённом сервере
   npx @airlok/cli server reboot <имя>           перезагрузить его: сайты недоступны 1–2 минуты
@@ -65,6 +67,12 @@ const help = `Airlok — публикация проекта на хостинг
   --app <имя>       приложение на своём сервере; если имя есть на нескольких серверах — <сервер>/<имя>
   --json            итог одной строкой JSON
   У регистратора заводится A-запись домена на IP сервера; домен включится следующей публикацией.
+
+Для server check:
+  --port <порт>     порт SSH, если не 22
+  --json            отчёт в JSON — для ИИ-агентов и скриптов
+  На сервере ничего не меняется, скрипт на диск не ложится, ключ не добавляется. Отчёт виден только вам: в Airlok он не уходит.
+  Пароль от сервера, если нужен, спросит ssh. Без root отчёт неполный: нужен root@ или sudo без пароля.
 
 Для server connect:
   --name <имя>      имя сервера в дашборде (по умолчанию — его адрес)
@@ -264,6 +272,8 @@ export async function main(argv, io = makeIO(), env = process.env, sys = system)
         return await domainCommand(new Api(s.url, s.token), positionals[1], positionals.slice(2), opts, io)
       }
       case 'server': {
+        const home = env.HOME || env.USERPROFILE || homedir()
+        if (positionals[1] === 'check') return await inspectCommand(positionals.slice(2), opts, io, home, sys)
         let s = await session(env)
         if (!s.token) {
           if (!io.interactive) throw new UserError('Вы не вошли: npx @airlok/cli login (или задайте AIRLOK_TOKEN)')
@@ -271,7 +281,6 @@ export async function main(argv, io = makeIO(), env = process.env, sys = system)
           s = await session(env)
         }
         if (positionals[1] === 'connect') s = await cliLoginSession(s, io, env)
-        const home = env.HOME || env.USERPROFILE || homedir()
         return await serverCommand(new Api(s.url, s.token), s.url, positionals[1], positionals.slice(2), { ...opts, telemetry: telemetryOn(env) }, io, home, sys)
       }
       case 'device': {

@@ -10,14 +10,15 @@
   "files": [
     "bin",
     "src",
-    "skills"
+    "skills",
+    "checkup"
   ],
   "engines": {
     "node": ">=18.17"
   },
   "scripts": {
     "test": "node --test",
-    "prepack": "node -e \"const fs=require('fs');fs.rmSync('skills',{recursive:true,force:true});fs.cpSync('../skills','skills',{recursive:true})\""
+    "prepack": "node -e \"const fs=require('fs');fs.rmSync('skills',{recursive:true,force:true});fs.cpSync('../skills','skills',{recursive:true});fs.rmSync('checkup',{recursive:true,force:true});fs.cpSync('../checkup/checkup.py','checkup/checkup.py')\""
   },
   "repository": {
     "type": "git",

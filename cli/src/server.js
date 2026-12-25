@@ -20,7 +20,7 @@ export class ServerError extends Error {
 }
 
 export const INSTALL_URL = 'https://airlok.ru/install.sh'
-const KEY_NAME = 'airlok_ed25519'
+export const KEY_NAME = 'airlok_ed25519'
 const ONLINE_WAIT_MS = 120_000
 // Сведения о системе приходят с первой отметкой агента: раз в минуту и после подсчёта обновлений.
 const OS_FACTS_WAIT_MS = 120_000
@@ -36,14 +36,20 @@ const USER = /^[a-z_][a-z0-9_-]{0,31}$/
 const HOST = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$|^\[?[0-9A-Fa-f:]+\]?$/
 
 // parseTarget — [пользователь@]адрес. Адрес не может начинаться с «-»: иначе ssh принял бы его за опцию.
-export function parseTarget(target) {
-  if (!target) throw new ServerError('Укажите сервер: npx @airlok/cli server connect root@IP-СЕРВЕРА')
+export function parseTarget(target, command = 'connect') {
+  if (!target) throw new ServerError(`Укажите сервер: npx @airlok/cli server ${command} root@IP-СЕРВЕРА`)
   const at = target.lastIndexOf('@')
   const user = at === -1 ? 'root' : target.slice(0, at)
   const host = (at === -1 ? target : target.slice(at + 1)).replace(/^\[(.*)\]$/, '$1')
   if (!USER.test(user)) throw new ServerError(`Не похоже на имя пользователя: ${user}`)
   if (!HOST.test(host) || !/[A-Za-z0-9]/.test(host)) throw new ServerError(`Не похоже на адрес сервера: ${host}`)
   return { user, host, dest: `${user}@${host}` }
+}
+
+export function parsePort(value) {
+  const port = value ? Number(value) : 0
+  if (value && !(Number.isInteger(port) && port > 0 && port < 65536)) throw new ServerError(`Не похоже на порт: ${value}`)
+  return port
 }
 
 // defaultName — имя сервера в дашборде, если не задано: его адрес. Двоеточия IPv6 в имя не берутся.
@@ -117,6 +123,8 @@ export function sshFailure(output) {
   return 'other'
 }
 
+const missingProgram = (err, cmd) => (err.code === 'ENOENT' ? new ServerError(`Не найдена программа ${cmd}: установите OpenSSH-клиент.`) : err)
+
 // system — внешние программы. run возвращает код и хвост вывода; с out ещё и печатает вывод по ходу.
 export const system = {
   run(cmd, args, { input = '', out } = {}) {
@@ -129,9 +137,47 @@ export const system = {
       }
       child.stdout.on('data', collect)
       child.stderr.on('data', collect)
-      child.on('error', (err) => fail(err.code === 'ENOENT' ? new ServerError(`Не найдена программа ${cmd}: установите OpenSSH-клиент.`) : err))
+      child.on('error', (err) => fail(missingProgram(err, cmd)))
       child.on('close', (code) => done({ code: code ?? 1, output }))
       // Сервер может закрыть соединение, не дочитав stdin: это не ошибка.
+      child.stdin.on('error', () => {})
+      child.stdin.end(input)
+    })
+  },
+  // capture — весь вывод команды, отдельно от ошибок: в них пишет и сам ssh. Вывод длиннее limit байт, ошибки длиннее
+  // errLimit или работа дольше timeout мс — команда остановлена, stopped называет причину: size или time.
+  capture(cmd, args, { input = '', err, limit, errLimit = 1 << 20, timeout }) {
+    return new Promise((done, fail) => {
+      const chunks = []
+      let size = 0
+      let errSize = 0
+      let errors = ''
+      let stopped = ''
+      const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+      const stop = (reason) => {
+        stopped ||= reason
+        child.kill()
+      }
+      const timer = setTimeout(stop, timeout, 'time')
+      child.stdout.on('data', (chunk) => {
+        size += chunk.length
+        if (size <= limit) chunks.push(chunk)
+        else stop('size')
+      })
+      child.stderr.on('data', (chunk) => {
+        errSize += chunk.length
+        if (errSize > errLimit) return stop('size')
+        errors = (errors + chunk.toString('utf8')).slice(-OUTPUT_TAIL)
+        err?.(chunk)
+      })
+      child.on('error', (e) => {
+        clearTimeout(timer)
+        fail(missingProgram(e, cmd))
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        done({ code: code ?? 1, output: Buffer.concat(chunks).toString('utf8'), errors, stopped })
+      })
       child.stdin.on('error', () => {})
       child.stdin.end(input)
     })
@@ -156,7 +202,7 @@ export const system = {
   },
 }
 
-function sshArgs(key, target, opts = {}) {
+export function sshArgs(key, target, opts = {}) {
   // ControlPath: через уже открытое соединение человека вход «проходит», даже если ключа на сервере нет.
   const args = ['-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30', '-o', 'ControlPath=none']
   if (opts.batch !== false) args.push('-o', 'BatchMode=yes')
@@ -169,11 +215,10 @@ function sshArgs(key, target, opts = {}) {
 
 export async function serverCommand(api, origin, sub, rest, opts, io, home, sys = system) {
   if (sub === 'upgrade' || sub === 'reboot') return osCommand(api, origin, sub, rest, opts, io, sys)
-  if (sub !== 'connect') throw new ServerError('server connect [пользователь@]IP, server upgrade <имя>, server reboot <имя> — см. npx @airlok/cli help')
+  if (sub !== 'connect') throw new ServerError('server check [пользователь@]IP, server connect [пользователь@]IP, server upgrade <имя>, server reboot <имя> — см. npx @airlok/cli help')
   if (rest.length > 1) throw new ServerError('Подключается один сервер за раз: server connect root@IP')
   const target = parseTarget(rest[0])
-  const port = opts.port ? Number(opts.port) : 0
-  if (opts.port && !(Number.isInteger(port) && port > 0 && port < 65536)) throw new ServerError(`Не похоже на порт: ${opts.port}`)
+  const port = parsePort(opts.port)
   const name = opts.name ?? defaultName(target.host)
   if (!SERVER_NAME.test(name)) throw new ServerError('Имя сервера: буквы, цифры, пробелы, точки и дефисы, до 64 символов.')
   const ai = opts.ai ?? ''
@@ -381,22 +426,27 @@ async function ensureAccess(target, key, port, io, sys, echo) {
   if (copy.code !== 0) {
     // 255 — код самого ssh, остальные вернула команда на сервере.
     if (copy.code !== 255) throw new ServerError(`Не удалось положить ключ на сервер (код ${copy.code}).`)
-    // Пароля сервер ждёт около двух минут, а ssh узнаёт об этом, только когда его ввели.
-    if (sshFailure(copy.output) === 'closed' && !HUNG_UP.test(copy.output)) {
-      throw new ServerError('Сервер не дождался пароля и закрыл соединение. Найдите пароль — он в письме хостера о сервере или в панели управления — и запустите команду ещё раз.', 'ssh_auth')
-    }
-    explainFailure(copy.output, target, port)
-    throw new ServerError(refusal(`${refused}\n${copy.output}`, target, key), 'ssh_auth')
+    explainRefusal(copy.output, refused, target, port, key)
   }
   const check = await sys.run('ssh', [...sshArgs(key, target, { port }), 'true'])
   if (check.code !== 0) throw new ServerError(`Ключ добавлен, но сервер всё равно не пускает по нему: ${check.output.trim()}`)
   return key
 }
 
+// explainRefusal — почему не вышло войти и в терминале, где ssh мог спросить пароль. refused — ответ на вход по ключам до этого.
+export function explainRefusal(output, refused, target, port, key) {
+  // Пароля сервер ждёт около двух минут, а ssh узнаёт об этом, только когда его ввели.
+  if (sshFailure(output) === 'closed' && !HUNG_UP.test(output)) {
+    throw new ServerError('Сервер не дождался пароля и закрыл соединение. Найдите пароль — он в письме хостера о сервере или в панели управления — и запустите команду ещё раз.', 'ssh_auth')
+  }
+  explainFailure(output, target, port)
+  throw new ServerError(refusal(`${refused}\n${output}`, target, key), 'ssh_auth')
+}
+
 // refusal — что делать, когда не подошло ничего. Способы входа сервер называет в отказе, а исчерпав попытки — молчит.
 function refusal(output, target, key) {
   const password = 'Пароль присылает хостер в письме о сервере или показывает в панели управления.'
-  const hoster = `добавьте серверу в панели хостера ключ из файла ${key}.pub`
+  const hoster = `добавьте серверу в панели хостера ${key ? `ключ из файла ${key}.pub` : 'открытый ключ этого компьютера'}`
   // Не ssh-add: агента может не быть, а в полном агенте до нового ключа попытки не дойдут.
   const ownKey =
     `Если вы входите на сервер своим ключом, допишите в файл ~/.ssh/config эти строки и запустите команду ещё раз:\n` +
@@ -412,13 +462,14 @@ function refusal(output, target, key) {
 }
 
 // explainFailure объясняет, почему ssh не дошёл до входа. Об отказе во входе решает вызвавший.
-function explainFailure(output, target, port) {
+export function explainFailure(output, target, port) {
   switch (sshFailure(output)) {
     case 'auth':
       return
     case 'hostkey': {
       // Имя, под которым ключ записан: порт и адрес бывают и в ~/.ssh/config.
-      const known = /Host key for (\S+) has changed/i.exec(output)?.[1] ?? (port && port !== 22 ? `[${target.host}]:${port}` : target.host)
+      // В вывод ssh пишет и сам сервер, поэтому в совет попадает только то, что похоже на адрес.
+      const known = /Host key for ([\w:][\w.:-]*|\[[\w:][\w.:-]*\]:\d+) has changed/i.exec(output)?.[1] ?? (port && port !== 22 ? `[${target.host}]:${port}` : target.host)
       throw new ServerError(
         `Ключ сервера ${target.host} не совпадает с тем, что этот компьютер помнит. Если сервер переустанавливали, ` +
           `забудьте старый ключ: ssh-keygen -R ${known.startsWith('[') ? `"${known}"` : known}. Если нет — не подключайтесь, это может быть подмена.`,

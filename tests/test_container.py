@@ -13,6 +13,7 @@ LIB = os.path.join(RECIPES, "lib.sh")
 sys.path.insert(0, RECIPES)
 
 import container  # noqa: E402
+import dockerfile  # noqa: E402
 
 with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
     DEPLOY = f.read()
@@ -216,6 +217,11 @@ class GitHistoryTest(unittest.TestCase):
         self.assertEqual(self.git("-C", self.release, "status", "--porcelain").split(), ["??", "Dockerfile"], "код совпадает с коммитом")
         with open(os.path.join(self.release, ".git", "config")) as f:
             self.assertNotIn("secret", f.read())
+
+
+class ComposePortTest(unittest.TestCase):
+    def test_number_in_healthcheck(self):
+        self.assertEqual(dockerfile.compose_port({"healthcheck": {"test": ["CMD", "curl", "-m", 5, "http://localhost:3000/"]}}), 3000)
 
 
 if __name__ == "__main__":

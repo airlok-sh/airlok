@@ -149,7 +149,7 @@ def compose_port(service):
         if valid_port(str(item).removesuffix("/tcp")):
             return valid_port(str(item).removesuffix("/tcp"))
     test = (service.get("healthcheck") or {}).get("test")
-    found = LOCALHOST_PORT.search(" ".join(test) if isinstance(test, list) else str(test or ""))
+    found = LOCALHOST_PORT.search(" ".join(map(str, test)) if isinstance(test, list) else str(test or ""))
     return valid_port(found.group(1)) if found else 0
 
 

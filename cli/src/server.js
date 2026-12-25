@@ -27,6 +27,8 @@ const OS_FACTS_WAIT_MS = 120_000
 // Установка упирается в таймаут агента, а за ним дашборд сам закрывает команду.
 const OS_JOB_WAIT_MS = 75 * 60_000
 const OUTPUT_TAIL = 64 << 10
+// Быстрее этого сервер закрывает соединение сам, а не от того, что не дождался пароля.
+const PASSWORD_WAIT_MS = 20_000
 
 // Как у дашборда: email и адрес попадают в команду для оболочки сервера.
 const EMAIL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/
@@ -120,11 +122,12 @@ export function sshFailure(output) {
   return 'other'
 }
 
-// system — внешние программы. run возвращает код и хвост вывода; с out ещё и печатает вывод по ходу.
+// system — внешние программы. run возвращает код, хвост вывода и сколько шла команда; с out ещё и печатает вывод по ходу.
 export const system = {
   run(cmd, args, { input = '', out } = {}) {
     return new Promise((done, fail) => {
       let output = ''
+      const started = Date.now()
       const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] })
       const collect = (chunk) => {
         output = (output + chunk.toString('utf8')).slice(-OUTPUT_TAIL)
@@ -133,7 +136,7 @@ export const system = {
       child.stdout.on('data', collect)
       child.stderr.on('data', collect)
       child.on('error', (err) => fail(err.code === 'ENOENT' ? new ServerError(`Не найдена программа ${cmd}: установите OpenSSH-клиент.`) : err))
-      child.on('close', (code) => done({ code: code ?? 1, output }))
+      child.on('close', (code) => done({ code: code ?? 1, output, ms: Date.now() - started }))
       // Сервер может закрыть соединение, не дочитав stdin: это не ошибка.
       child.stdin.on('error', () => {})
       child.stdin.end(input)
@@ -385,7 +388,7 @@ async function ensureAccess(target, key, port, io, sys, echo) {
     // 255 — код самого ssh, остальные вернула команда на сервере.
     if (copy.code !== 255) throw new ServerError(`Не удалось положить ключ на сервер (код ${copy.code}).`)
     // Пароля сервер ждёт около двух минут, а ssh узнаёт об этом, только когда его ввели.
-    if (sshFailure(copy.output) === 'closed' && !HUNG_UP.test(copy.output)) {
+    if (sshFailure(copy.output) === 'closed' && !HUNG_UP.test(copy.output) && !(copy.ms < PASSWORD_WAIT_MS)) {
       throw new ServerError('Сервер не дождался пароля и закрыл соединение. Найдите пароль — он в письме хостера о сервере или в панели управления — и запустите команду ещё раз.', 'ssh_auth')
     }
     explainFailure(copy.output, target, port)
@@ -437,7 +440,7 @@ function explainFailure(output, target, port) {
     case 'closed':
       throw new ServerError(
         `Сервер ${target.host} закрыл соединение, не дойдя до входа. Так бывает после нескольких неудачных попыток: подождите минуту ` +
-          `и запустите команду ещё раз. Не поможет — проверьте в панели хостера, что сервер включён.\n${output.trim()}`,
+          `и запустите команду ещё раз. Раньше не пробуйте: каждая попытка продлевает запрет. Не поможет — проверьте в панели хостера, что сервер включён.\n${output.trim()}`,
         'ssh_network',
       )
     default:

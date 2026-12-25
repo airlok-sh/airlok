@@ -199,7 +199,7 @@ function fakeSystem(dash, replies) {
         }
       }
       if (out && reply.output) out(Buffer.from(reply.output))
-      return { code: reply.code, output: reply.output ?? '' }
+      return { code: reply.code, output: reply.output ?? '', ms: reply.ms }
     },
     readFile: async () => 'ssh-ed25519 AAAA airlok@test\n',
     sleep: async () => {},
@@ -668,6 +668,8 @@ test('server connect does not blame the password when the server never asked for
   assert.match(await copied('Permission denied, please try again.\nroot@1.2.3.4: Permission denied (publickey,password).'), /Пароль не подошёл/)
   assert.match(await copied('Connection closed by 1.2.3.4 port 22'), /не дождался пароля/)
   assert.match(await copied(HUNG_UP), /закрыл соединение, не дойдя до входа.*подождите минуту/)
+  const quick = await connect(t, { tty: true, replies: [DENIED, { code: 0 }, { code: 255, output: 'Connection closed by 1.2.3.4 port 22', ms: 300 }] })
+  assert.match(quick.err, /подождите минуту.*Раньше не пробуйте/)
 })
 
 test('server connect works silently with a dashboard that has no attempts', async (t) => {

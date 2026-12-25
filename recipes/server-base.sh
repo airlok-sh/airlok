@@ -405,10 +405,37 @@ docker_apply() {
 
 live_restore_on() { [[ $(docker info --format '{{.LiveRestoreEnabled}}' 2>/dev/null) == true ]]; }
 
+# Что с сетью сервера может сорвать публикации: установщик повторит это в конце, иначе строка затерялась бы в выводе.
+NET_WARNING=/run/airlok-network-warning
+
+net_warning() {
+	note "внимание: $1"
+	(umask 077 && printf '%s\n' "$1" >>"$NET_WARNING") 2>/dev/null || true
+}
+
+# packages_check — открываются ли с сервера npm и PyPI: без них не соберётся почти ни один проект. Пинг при этом может
+# проходить: у части адресов хостеров теряются именно соединения с зарубежными сайтами.
+packages_check() {
+	local site code closed=()
+	command -v curl >/dev/null || return 0
+	for site in registry.npmjs.org pypi.org; do
+		code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${site}/" 2>/dev/null) || true
+		[[ $code =~ ^[1-9] ]] || closed+=("$site")
+	done
+	if ((!${#closed[@]})); then
+		ok "npm и PyPI отвечают"
+		return 0
+	fi
+	net_warning "с сервера не открывается ${closed[*]}, проекты с пакетами оттуда не соберутся. ${OTHER_ADDRESS_ADVICE}"
+}
+
+OTHER_ADDRESS_ADVICE='Обычно соединения этого IP-адреса теряются в сети хостера или дальше, и на самом сервере это не исправить: попросите у хостера другой адрес или возьмите другой сервер'
+
 # hub_check — предупредить заранее, если Docker Hub с сервера не отвечает: с него публикации берут
 # образы сборки, nginx и Postgres. Установку и обновление это не останавливает.
 hub_check() {
-	local mirrors code
+	local mirrors code advice=$HUB_MIRROR_ADVICE
+	rm -f "$NET_WARNING"
 	mirrors=$(docker info --format '{{range .RegistryConfig.Mirrors}}{{.}} {{end}}' 2>/dev/null) || mirrors=""
 	if [[ -n ${mirrors// /} ]]; then
 		ok "образы Docker Hub — через зеркало ${mirrors% }"
@@ -423,7 +450,9 @@ hub_check() {
 		return 0
 	fi
 	if [[ $code =~ ^[1-9] ]]; then code="код ${code}"; else code="нет ответа"; fi
-	note "внимание: Docker Hub с сервера не отвечает (${code}), публикации могут не скачать образы. ${HUB_MIRROR_ADVICE}"
+	# Зеркало тоже не открывается — советовать его незачем.
+	[[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://mirror.gcr.io/v2/ 2>/dev/null) =~ ^[1-9] ]] || advice=$OTHER_ADDRESS_ADVICE
+	net_warning "Docker Hub с сервера не отвечает (${code}), публикации могут не скачать образы. ${advice}"
 }
 
 # firewall включает ufw только при первой установке и открывает в нём всё, что уже слушает снаружи:
@@ -944,6 +973,7 @@ main() {
 	swap
 	docker_daemon
 	hub_check
+	packages_check
 	firewall
 	bruteforce
 	web

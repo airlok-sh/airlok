@@ -18,7 +18,7 @@ import sys
 DEFAULT_NODE = "22"
 DEFAULT_PYTHON = "3.12"
 DEFAULT_GO = "1.27"
-NODE_VERSIONS = ["20", "22", "24"]
+NODE_VERSIONS = ["20", "22", "24", "26"]
 PYTHON_VERSIONS = ["3.10", "3.11", "3.12", "3.13", "3.14"]
 GO_VERSIONS = ["1.25", "1.26", "1.27"]
 # Версии, которые больше не получают исправлений безопасности: их ещё можно выбрать, но
@@ -29,7 +29,7 @@ UNSUPPORTED_RUNTIMES = [
     ("go", "Go", "1.25", "в августе 2026", 'укажите runtime.go: "1.27" или уберите runtime.go из airlok.yml'),
 ]
 # Кодовые имена LTS-версий Node.js, как их пишут в .nvmrc: lts/jod.
-NODE_LTS = {"iron": "20", "jod": "22", "krypton": "24"}
+NODE_LTS = {"iron": "20", "jod": "22", "krypton": "24", "lithium": "26"}
 STACKS = ("static", "nextjs", "node", "python", "go")
 # Куда сборка кладёт программу Go-приложения.
 GO_BINARY = ".airlok/app"
@@ -41,6 +41,7 @@ BUN_BIN = "/app/.airlok/bun/node_modules/.bin"
 PNPM_VERSION = "9.15.9"
 YARN_VERSION = "1.22.22"
 BUN_VERSION = "1.4.4"
+COREPACK_VERSION = "0.37.0"
 # Куда сборка ставит Yarn 2+.
 COREPACK_DIR = "/app/.airlok/corepack"
 # packageManager в package.json: имя, точная версия и, может быть, хеш.
@@ -322,7 +323,11 @@ def js_install(root, pkg, bun):
 
 def berry_install(version):
     """Установка Yarn 2+ через corepack; version — какой Yarn поставить, если packageManager его не задаёт."""
-    install = (f"{COREPACK_ENV} && mkdir -p {COREPACK_DIR}/bin && corepack enable --install-directory {COREPACK_DIR}/bin yarn")
+    # С Node 25 corepack в образ не входит.
+    install = (f"{COREPACK_ENV} && mkdir -p {COREPACK_DIR}/bin && "
+               f"{{ command -v corepack >/dev/null || {{ npm install --no-audit --no-fund --prefix {COREPACK_DIR} corepack@{COREPACK_VERSION} && "
+               f"ln -sf ../node_modules/.bin/corepack {COREPACK_DIR}/bin/corepack; }}; }} && "
+               f"corepack enable --install-directory {COREPACK_DIR}/bin yarn")
     if version:
         install += f" && corepack install -g yarn@{version}"
     return install + " && yarn install --immutable"
@@ -777,13 +782,14 @@ def node_version(root, wanted, pkg):
 
 
 def pick_node(spec):
-    """Версия по умолчанию, если подходит, иначе самая новая подходящая. Ограничение, которое пускает
+    """Версия по умолчанию, если подходит, иначе ближайшая новее неё, а нет таких — самая новая из старых: под свежую
+    ветку готовы не все пакеты. Ограничение, которое пускает
     любую версию (lts/*, node, ">=20"), выбора не сужает: тогда решает следующий источник, а без него —
     версия по умолчанию, так что engines ">=20" получает 22."""
     fit = [v for v in NODE_VERSIONS if fits_node(v, spec)]
     if not fit or len(fit) == len(NODE_VERSIONS):
         return ""
-    return DEFAULT_NODE if DEFAULT_NODE in fit else fit[-1]
+    return next((v for v in fit if int(v) >= int(DEFAULT_NODE)), fit[-1])
 
 
 def version_line(text):

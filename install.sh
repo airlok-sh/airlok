@@ -592,6 +592,11 @@ if [[ -n $ai ]]; then
 	fi
 fi
 
+if [[ -s /run/airlok-network-warning ]]; then
+	printf '\nВнимание, сеть сервера помешает публикациям:\n'
+	sed 's/^/  /' /run/airlok-network-warning
+fi
+
 cat <<EOF
 
 Сервер готов. Дальше:

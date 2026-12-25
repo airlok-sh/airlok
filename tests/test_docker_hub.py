@@ -12,7 +12,7 @@ import unittest
 RECIPES = os.path.join(os.path.dirname(__file__), "..", "recipes")
 LIB = os.path.join(RECIPES, "lib.sh")
 with open(os.path.join(RECIPES, "server-base.sh"), encoding="utf-8") as f:
-    HUB_CHECK = re.search(r"^hub_check\(\) \{\n.*?\n\}\n", f.read(), re.M | re.S).group(0)
+    HUB_CHECK = re.search(r"^NET_WARNING=.*?^hub_check\(\) \{\n.*?\n\}\n", f.read(), re.M | re.S).group(0)
 with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
     DEPLOY = f.read()
 
@@ -163,6 +163,7 @@ class HubCheckTest(unittest.TestCase):
         self.bin = os.path.join(tmp.name, "bin")
         os.makedirs(self.bin)
         self.calls = os.path.join(tmp.name, "calls")
+        self.warning = os.path.join(tmp.name, "warning")
         self.fake("docker", 'printf %s "${MIRRORS:-}"')
         self.fake("curl", '[[ -n ${CURL_FAILS:-} ]] && { printf 000; exit 28; }\nprintf %s "${CODE:-401}"')
 
@@ -172,8 +173,8 @@ class HubCheckTest(unittest.TestCase):
             f.write('#!/bin/bash\necho "%s $*" >>"%s"\n%s\n' % (name, self.calls, body))
         os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
 
-    def check(self, **env):
-        out = subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; hub_check; echo done', "bash", LIB, HUB_CHECK],
+    def check(self, call="hub_check", **env):
+        out = subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; NET_WARNING=$3; ' + call + '; echo done', "bash", LIB, HUB_CHECK, self.warning],
                              capture_output=True, text=True,
                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -190,15 +191,25 @@ class HubCheckTest(unittest.TestCase):
     def test_unreachable_hub_is_warned_about(self):
         out = self.check(CURL_FAILS="1")
         self.assertIn("не отвечает (нет ответа)", out)
-        self.assertIn("registry-mirrors", out)
+        self.assertNotIn("registry-mirrors", out, "зеркало тоже не открывается")
+        self.assertIn("попросите у хостера другой адрес", out)
+        with open(self.warning, encoding="utf-8") as f:
+            self.assertIn("Docker Hub с сервера не отвечает", f.read(), "установщик повторит это в конце")
 
     def test_forbidden_hub_shows_code(self):
-        self.assertIn("не отвечает (код 403)", self.check(CODE="403"))
+        out = self.check(CODE="403")
+        self.assertIn("не отвечает (код 403)", out)
+        self.assertIn("registry-mirrors", out)
 
     def test_mirror_skips_hub(self):
         out = self.check(MIRRORS="https://mirror.gcr.io ", CURL_FAILS="1")
         self.assertIn("через зеркало https://mirror.gcr.io", out)
         self.assertFalse(self.curl_called())
+
+    def test_packages(self):
+        self.assertIn("npm и PyPI отвечают", self.check("packages_check", CODE="200"))
+        self.assertFalse(os.path.exists(self.warning))
+        self.assertIn("не открывается registry.npmjs.org pypi.org", self.check("packages_check", CURL_FAILS="1"))
 
 
 if __name__ == "__main__":

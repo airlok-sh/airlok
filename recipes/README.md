@@ -42,7 +42,7 @@ run:
   command: uvicorn shop.api:app --host 0.0.0.0 --port 8080
   health: /healthz       # адрес проверки; без него — главная страница
 runtime:
-  node: "22"             # 22 или 24 (20 — без исправлений безопасности); без неё — из engines или .nvmrc
+  node: "22"             # 22, 24 или 26 (20 — без исправлений безопасности); без неё — из engines или .nvmrc
   python: "3.12"         # 3.11–3.14 (3.10 — без исправлений безопасности); без неё — из requires-python в pyproject.toml
 ```
 

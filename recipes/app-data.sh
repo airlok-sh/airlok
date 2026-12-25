@@ -478,6 +478,7 @@ main() {
 		return
 	fi
 	[[ -f $APP_DIR/compose.yml ]] || die "приложение ${NAME} на этом сервере ещё не публиковали"
+	[[ $op == resume || ! -f $APP_DIR/shared/parts.json ]] || die "$PARTS_NO_COPY"
 	# Копия в хранилище для остальных — обычная копия: публикация её подождёт.
 	local who=data
 	[[ $op != backup ]] || who=copy
@@ -491,7 +492,7 @@ main() {
 	export) export_data ;;
 	import) import_data ;;
 	resume)
-		start_app || die "приложение не запустилось: docker compose -f ${APP_DIR}/compose.yml logs app"
+		start_app || die "приложение не запустилось: docker compose -f ${APP_DIR}/compose.yml logs"
 		printf 'Готово: приложение снова запущено\n'
 		;;
 	backup) backup_data ;;

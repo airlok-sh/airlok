@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 import yaml
@@ -19,6 +20,7 @@ import yaml
 from cron import CronError, parse_jobs
 from detect import STACKS, DetectError, build_prefix, detect, runtime_warnings, shell_exec, subprojects
 from dockerfile import DockerfileError, example_value, find_source, read_example
+from envkey import EnvError, read_dotenv
 
 NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -42,8 +44,20 @@ OUTPUT = re.compile(r"^(\.|(\.vitepress/)?[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-
 DOCKERFILE = re.compile(r"^(\./)?[A-Za-z0-9_][A-Za-z0-9_./-]*$")
 
 
+COMPOSEFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "composefile.py")
+COMPOSE_SECONDS = 60
+
+
 class ManifestError(Exception):
     pass
+
+
+class ComposeRefused(ManifestError):
+    """Дело в compose.yml, а не в airlok.yml. optional — запускать compose целиком никто не просил."""
+
+    def __init__(self, message, optional=False):
+        super().__init__(message)
+        self.optional = optional
 
 
 def section(data, key):
@@ -146,7 +160,23 @@ def merge_env(*sources):
     return out
 
 
-def parse(data, root):
+def settings(data, root):
+    """Настройки приложения. Compose, который целиком не запустить (доступ к серверу, особые права), не мешает опубликовать само приложение, если
+    оно собирается и отдельно."""
+    try:
+        return parse(data, root)
+    except ComposeRefused as refused:
+        if not refused.optional:
+            raise
+        try:
+            values = parse(data, root, compose=False)
+        except ManifestError:
+            raise refused from None
+        note = f"compose-файл целиком не запустить: {refused}. Публикуем одно приложение, без остальных служб"
+        return {**values, "RUNTIME_WARNINGS": "\n".join(filter(None, (note, values["RUNTIME_WARNINGS"])))}
+
+
+def parse(data, root, compose=True):
     if data is None:
         data = {"version": 1}
     if not isinstance(data, dict) or data.get("version") != 1:
@@ -160,7 +190,7 @@ def parse(data, root):
     # fullmatch: с переводом строки в конце занятый домен разошёлся бы с записанным в nginx.
     if domain and not DOMAIN.fullmatch(domain):
         raise ManifestError("app.domain: домен вида app.example.ru")
-    stack = choice(app, "stack", STACKS + ("docker",), "app.stack")
+    stack = choice(app, "stack", STACKS + ("docker", "compose"), "app.stack")
     kind = choice(app, "type", ("web", "worker"), "app.type")
 
     build = section(data, "build")
@@ -178,6 +208,13 @@ def parse(data, root):
     runtime = section(data, "runtime")
     versions = {k: str(runtime.get(k, "")) for k in ("node", "python", "go")}
     run_command = command(run, "command", "run.command")
+    # airlok.yml только с именем, адресом и переменными не говорит, как запускать приложение: compose по-прежнему в силе.
+    given = any(data.get(key) for key in ("build", "run", "runtime", "capabilities"))
+    mode = compose_mode(given, stack, command(run, "service", "run.service")) if compose else ""
+    plan = compose_plan(root, mode, command(run, "service", "run.service"))
+    lost = plan.get("lost")
+    if lost is None:
+        return compose_values(data, plan, {"APP_NAME": name, "APP_DOMAIN": domain, "HEALTH_PATH": health, "APP_KIND": kind})
     docker = docker_source(root, stack, dockerfile)
     try:
         if docker:
@@ -220,11 +257,8 @@ def parse(data, root):
     if not flag(caps, "outbound_network", True):
         raise ManifestError("outbound_network: false пока не поддерживается, приложение получит доступ в интернет")
 
-    declared = env_spec(data.get("env"))
-    names = [v["name"] for v in declared]
-    if len(names) > 100 or not all(isinstance(n, str) and ENV_NAME.match(n) for n in names):
-        raise ManifestError("env: до 100 имён переменных вида OPENAI_API_KEY")
-    clash = RESERVED_ENV.intersection(names)
+    declared = declared_env(data)
+    clash = RESERVED_ENV.intersection(v["name"] for v in declared)
     if clash:
         raise ManifestError(f"env: {', '.join(sorted(clash))} задаёт сам рецепт, уберите из списка")
     # Что задаёт рецепт, спрашивать незачем; DATABASE_URL — только когда базу заводит он сам.
@@ -266,6 +300,7 @@ def parse(data, root):
         "UPLOAD_EXTS": " ".join(sorted(set(exts))),
         "ENV_NAMES": " ".join(env),
         "ENV_HINTS": " ".join(hints),
+        "ENV_BLANK": "",
         # Явное build из airlok.yml; остальное решает имя (envkey.py build-env).
         "ENV_BUILD": " ".join(v["name"] for v in declared if v["build"] is True),
         "ENV_NO_BUILD": " ".join(v["name"] for v in declared if v["build"] is False),
@@ -279,17 +314,118 @@ def parse(data, root):
         "DOCKER_DB_NAMES": " ".join(docker["db_names"]) if docker else "",
         "DOCKER_DB_ENV": "\n".join(f"{k}={v}" for k, v in sorted(docker["db_env"].items())) if docker else "",
         "DOCKER_WARNINGS": "\n".join(docker["warnings"]) if docker else "",
-        "RUNTIME_WARNINGS": "\n".join(runtime_warnings(plan)),
+        "RUNTIME_WARNINGS": "\n".join([*lost, *runtime_warnings(plan)]),
+    }
+
+
+def declared_env(data):
+    declared = env_spec(data.get("env"))
+    if len(declared) > 100 or not all(isinstance(v["name"], str) and ENV_NAME.match(v["name"]) for v in declared):
+        raise ManifestError("env: до 100 имён переменных вида OPENAI_API_KEY")
+    return declared
+
+
+def compose_mode(given, stack, service):
+    """Запускать ли compose проекта целиком: always — да, optional — если он описывает само приложение, "" — нет. AIRLOK_BUILT_AS — как
+    приложение работает сейчас (files, docker, compose): данные лежат у этих способов по-разному, поэтому сам он не меняется."""
+    built = os.environ.get("AIRLOK_BUILT_AS", "")
+    if built == "compose":
+        if stack not in ("", "compose"):
+            raise ManifestError("приложение запущено из compose, там же его данные: другим способом его не запустить. Создайте для этого новое приложение под другим именем или удалите это вместе с данными")
+        return "always"
+    if stack == "compose" or service and not stack:
+        if built:
+            raise ManifestError("приложение уже работает без compose, и данные его лежат иначе. Чтобы запустить compose целиком, создайте новое приложение под другим именем или удалите это вместе с данными")
+        return "always"
+    return "" if given or built or stack else "optional"
+
+
+def kept_volumes():
+    """Тома, которые у приложения уже есть (parts.json)."""
+    path = os.environ.get("AIRLOK_PARTS_FILE", "")
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)["volumes"]
+
+
+def compose_plan(root, mode, service):
+    """План composefile.py или {"lost": [...]}, если запускать надо не compose: чего при этом не будет. Отдельным процессом: пределы памяти и времени
+    стоят на нём."""
+    if not mode:
+        return {"lost": []}
+    values = {}
+    try:
+        for path in filter(None, os.environ.get("AIRLOK_ENV_FILES", "").split(":")):
+            values.update(read_dotenv(path, any_name=True))
+    except EnvError as e:
+        raise ComposeRefused(str(e)) from None
+    request = json.dumps({"values": values, "site": service, "optional": mode == "optional", "kept": kept_volumes(),
+                          "project": os.environ.get("AIRLOK_GIT_SLUG", "").rpartition("__")[2]})
+    try:
+        done = subprocess.run([sys.executable, COMPOSEFILE, root], input=request, capture_output=True, text=True, timeout=COMPOSE_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise ComposeRefused("compose-файл не разобрать: это занимает слишком много времени", mode == "optional") from None
+    if done.returncode:
+        # Свои причины composefile.py пишет по одной в строке, а убитому за перерасход и сломанному сказать нечего.
+        said = done.stderr.strip() if done.returncode == 1 and "Traceback" not in done.stderr else ""
+        raise ComposeRefused("; ".join(said.splitlines()) or "compose-файл не разобрать: он слишком большой или запутанный", mode == "optional")
+    plan = json.loads(done.stdout)
+    if "lost" in plan and mode == "always":
+        raise ComposeRefused("в проекте нет compose.yml, а приложение запускается из него: верните файл или создайте новое приложение под другим именем")
+    return plan
+
+
+def compose_values(data, plan, known):
+    """Настройки приложения, которое запускается из compose целиком."""
+    run, caps, build = section(data, "run"), section(data, "capabilities"), section(data, "build")
+    extra = [f"build.{key}" for key in build] + [f"run.{key}" for key in ("command", "release") if run.get(key)]
+    extra += [f"capabilities.{key}" for key in ("database", "data", "uploads", "cron") if caps.get(key)]
+    if extra:
+        raise ManifestError(f"приложение запускается из {plan['file']}, поэтому {', '.join(extra)} не подействует: опишите это там")
+    if known["APP_KIND"] == "worker":
+        plan["site"] = None
+    port = number(run, "port", 0, 0, 65535)
+    if plan["site"] and port:
+        plan["site"]["port"] = port
+    path = os.environ.get("AIRLOK_PLAN_FILE")
+    if path:
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump(plan, f, ensure_ascii=False)
+    declared, names = declared_env(data), list(plan["services"])
+    missing = [v["name"] for v in plan["variables"] if v["missing"]]
+    more = f" и ещё {len(names) - 5}" if len(names) > 5 else ""
+    return {
+        **dict.fromkeys(("NODE_VERSION", "PYTHON_VERSION", "GO_VERSION", "BUILD_INSTALL", "BUILD_CMD", "BUILD_PREFIX", "BUILD_COMPILE", "BUILD_OUTPUT",
+                         "RUN_CMD", "RELEASE_CMD", "UPLOAD_EXTS", "DOCKER_CONTEXT", "DOCKER_FILE", "DOCKER_TARGET", "DOCKER_ARGS", "DOCKER_DEFAULTS",
+                         "DOCKER_DB_NAMES", "DOCKER_DB_ENV", "DOCKER_WARNINGS"), ""),
+        **dict.fromkeys(("APP_BUN", "DB_ENABLED", "DATA_ENABLED", "UPLOADS_ENABLED", "UPLOADS_PUBLIC", "DOCKER_PORT"), 0),
+        **known,
+        "APP_STACK": "compose",
+        "APP_KIND": "web" if plan["site"] else "worker",
+        "APP_FRAMEWORK": f"{plan['file']} ({', '.join(names[:5])}{more})",
+        "CRON_JOBS": "[]",
+        # Сколько принимает сайт, решают его службы, а nginx только не должен мешать.
+        "UPLOAD_MAX_MB": 512,
+        "ENV_NAMES": " ".join(dict.fromkeys(missing + [v["name"] for v in declared if v["required"]])),
+        "ENV_HINTS": " ".join(v["name"] for v in plan["variables"] if v["hint"] and not v["missing"]),
+        # Автор умолчания не дал, но и обязательной не назвал: службе хватит пустого значения.
+        "ENV_BLANK": " ".join(v["name"] for v in plan["variables"] if v["missing"] and not v["required"]),
+        "ENV_BUILD": " ".join(v["name"] for v in declared if v["build"] is True),
+        "ENV_NO_BUILD": " ".join(v["name"] for v in declared if v["build"] is False),
+        # Предел на все службы вместе; 0 — три четверти памяти сервера.
+        "MEMORY_MB": number(section(data, "resources"), "memory_mb", 0, 256, 1 << 20) if section(data, "resources").get("memory_mb") else 0,
+        "RUNTIME_WARNINGS": "\n".join(plan["notes"]),
     }
 
 
 def docker_source(root, stack, dockerfile):
     """Что собирать по Dockerfile. Явный стек его отменяет, как на хостинге. Приложение, которое уже
-    собирается по файлам, само способ не меняет (AIRLOK_KEEP_BUILD): Dockerfile мог лежать в проекте
+    собирается по файлам, само способ не меняет (AIRLOK_BUILT_AS): Dockerfile мог лежать в проекте
     давно и не быть рабочим. Для него нужен явный build.dockerfile или app.stack: docker."""
     if stack not in ("", "docker"):
         return None
-    if not stack and not dockerfile and os.environ.get("AIRLOK_KEEP_BUILD"):
+    if not stack and not dockerfile and os.environ.get("AIRLOK_BUILT_AS") == "files":
         return None
     try:
         source = find_source(root, dockerfile)
@@ -331,11 +467,11 @@ def main():
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
-        values = parse(data, root)
+        values = settings(data, root)
     except (OSError, yaml.YAMLError) as e:
         sys.exit(f"Ошибка: не удалось прочитать манифест: {e}")
     except ManifestError as e:
-        sys.exit(f"Ошибка в airlok.yml: {e}" if os.path.exists(path) else f"Ошибка: {e}")
+        sys.exit(f"Ошибка в airlok.yml: {e}" if os.path.exists(path) and not isinstance(e, ComposeRefused) else f"Ошибка: {e}")
     for key, value in values.items():
         print(f"{key}={shlex.quote(str(value))}")
 

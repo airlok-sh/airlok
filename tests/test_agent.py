@@ -198,7 +198,7 @@ class ParseTest(unittest.TestCase):
         sha = "a" * 40
         got = parse({"id": CID, "kind": "deploy", "deploy": {"app": "shop", "repo": "acme/shop", "sha": sha, "ref": "main",
                                                              "root_dir": "web", "title": "Новая  корзина\n", "github_token": ""}})
-        self.assertEqual(got, ["ok", CID, "deploy", "shop", "acme/shop", sha, "main", "web", "Новая корзина", "", "", "0", ""],
+        self.assertEqual(got, ["ok", CID, "deploy", "shop", "acme/shop", sha, "main", "web", "Новая корзина", "", "", "0", "", "0"],
                          "без env в команде агент не трогает файл переменных")
 
     def test_deploy_by_link(self):
@@ -206,7 +206,7 @@ class ParseTest(unittest.TestCase):
         deploy = {"app": "shop", "repo": "https://gitflic.ru/project/acme/shop.git", "sha": sha, "ref": "main", "git_auth": auth}
         got = parse({"id": CID, "kind": "deploy", "deploy": deploy})
         self.assertEqual(got[:5], ["ok", CID, "deploy", "shop", "https://gitflic.ru/project/acme/shop.git"])
-        self.assertEqual(got[-1], auth)
+        self.assertEqual(got[-2], auth)
         for repo in ("https://gitverse.ru/acme.git", "http://gitverse.ru/acme/shop.git", "https://gitverse.ru/acme/../shop.git",
                      "https://user:x@gitverse.ru/acme/shop.git", "https://gitverse.ru/acme/shop", "https://gitverse.ru/-x/shop.git"):
             self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "repo": repo}})[0], "bad", repo)
@@ -216,19 +216,25 @@ class ParseTest(unittest.TestCase):
     def test_deploy_domain(self):
         deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
         for domain in ("shop.example.ru", "xn--80aairftm.xn--p1ai", "a1.b-c.io"):
-            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "domain": domain}})[-3], domain)
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "domain": domain}})[-4], domain)
         for domain in ("Shop.Example.ru", "shop..ru", "-shop.ru", "shop.ru; reboot", "shop.ru\n", "shop", "x" * 250 + ".ru", 42):
             self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "domain": domain}})[0], "bad", domain)
+
+    def test_deploy_moved(self):
+        deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
+        for moved, want in ((True, "1"), (False, "0")):
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": moved}})[-1], want)
+        self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": "да"}})[0], "bad")
 
     def test_deploy_env(self):
         deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "env.json")
             env = [{"name": "API_KEY", "value": "v1:QUJD", "extra": "x"}]
-            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": env}}, path)[-2], "1")
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": env}}, path)[-3], "1")
             with open(path) as f:
                 self.assertEqual(json.load(f), [{"name": "API_KEY", "value": "v1:QUJD"}])
-            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": []}}, path)[-2], "1",
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": []}}, path)[-3], "1",
                              "пустой список — в дашборде переменных не осталось, файл очистится")
             for env in ("x", [{"name": "A B", "value": "v1:QUJD"}], [{"name": "A", "value": "plain"}],
                         [{"name": "A", "value": "v1:QUJD\nB=1"}], [{"name": "A"}]):
@@ -470,7 +476,7 @@ class RemoveTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "app-remove.sh"), encoding="utf-8") as f:
             src = f.read()
         self.funcs = "\n".join([re.search(r"^compose\(\) \{.*\}$", src, re.M).group(0)] + [
-            re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0) for name in ("stop_containers", "remove_files")])
+            re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0) for name in ("stop_containers", "part_volumes", "remove_files")])
         self.tmp = tempfile.TemporaryDirectory()
         self.bin = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.bin)
@@ -512,7 +518,7 @@ class RemoveTest(unittest.TestCase):
         self.assertEqual(len(down), 1)
         self.assertTrue(down[0].endswith(" down"), "--remove-orphans убрал бы контейнеры чужого проекта с тем же именем")
         self.assertIn("docker rm -f c0ffee cafe", calls, "разовые контейнеры задач тоже убираются")
-        self.assertFalse([c for c in calls if c.startswith("docker volume")], "том базы не трогается")
+        self.assertFalse([c for c in calls if c.startswith("docker volume rm")], "том базы не трогается")
         self.assertFalse([c for c in calls if c.startswith("userdel")], "uid владельца загрузок остаётся занятым")
         for gone in ("compose.yml", "current", "releases"):
             self.assertFalse(os.path.lexists(os.path.join(self.app, gone)), gone)
@@ -539,7 +545,7 @@ class RemoveTest(unittest.TestCase):
     def test_no_database(self):
         os.remove(os.path.join(self.app, "shared/db.env"))
         calls = self.remove("1")
-        self.assertFalse([c for c in calls if c.startswith("docker volume")],
+        self.assertFalse([c for c in calls if c.startswith("docker volume rm")],
                          "базы Airlok у приложения не было — том ИМЯ_pgdata не его")
 
 

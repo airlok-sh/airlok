@@ -7,13 +7,43 @@
 # он не сможет: для этого нужна внешняя проверка.
 
 source "$(dirname "$0")/lib.sh"
+source "$RECIPES_DIR/parts.sh"
 set +e
 
 STATE_DIR=/var/lib/airlok/health
 FAILS_BEFORE_ALERT=2
 
+compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_DIR" "$@" </dev/null; }
+
+# parts_down ИМЯ — что не так со службами приложения из compose, словами; пусто — все работают. Упавшую однажды не считаем: сообщим, если она
+# падает и к следующей проверке.
+parts_down() {
+	local APP_DIR=$APPS_ROOT/$1
+	parts_state | awk -F'\t' '$2 ~ /^(down|waiting|flaps)$/ {printf "%sслужба %s: %s", sep, $1, $3; sep = "; "}'
+}
+
 diagnose() {
-	local name=$1 dir=$APPS_ROOT/$1 reasons=() cid state
+	local name=$1 dir=$APPS_ROOT/$1 reasons=() cid state logs="logs app" down
+	if has_parts "$name"; then
+		logs=logs
+		down=$(parts_down "$name")
+		[[ -z $down ]] || reasons+=("$down")
+		[[ ! -e $dir/shared/switching ]] || reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова или перезапустите приложение")
+	else
+		diagnose_app
+	fi
+	systemctl is-active --quiet nginx || reasons+=("nginx не работает")
+	local disk
+	disk=$(df -P / | awk 'NR==2{gsub("%",""); print $5}')
+	((disk >= 95)) && reasons+=("диск заполнен на ${disk}%")
+	if ((${#reasons[@]} == 0)); then
+		reasons+=("контейнер работает, но приложение отвечает ошибкой; смотрите логи: docker compose -f ${dir}/compose.yml ${logs}")
+	fi
+	printf '%s; ' "${reasons[@]}" | sed 's/; $//'
+}
+
+# diagnose_app — часть diagnose: контейнер приложения, у которого он один.
+diagnose_app() {
 	cid=$(docker compose -f "$dir/compose.yml" --project-directory "$dir" ps -aq app </dev/null 2>/dev/null)
 	if [[ -z $cid ]]; then
 		reasons+=("контейнер приложения не найден")
@@ -24,23 +54,28 @@ diagnose() {
 		[[ $restarting == true ]] && reasons+=("приложение падает и перезапускается по кругу")
 		[[ $status != running && $oom != true ]] && reasons+=("контейнер приложения остановлен (${status}, код ${code})")
 	fi
-	systemctl is-active --quiet nginx || reasons+=("nginx не работает")
-	local disk
-	disk=$(df -P / | awk 'NR==2{gsub("%",""); print $5}')
-	((disk >= 95)) && reasons+=("диск заполнен на ${disk}%")
-	if ((${#reasons[@]} == 0)); then
-		reasons+=("контейнер работает, но приложение отвечает ошибкой; смотрите логи: docker compose -f ${dir}/compose.yml logs app")
-	fi
-	printf '%s; ' "${reasons[@]}" | sed 's/; $//'
 }
 
 # worker_code — «ответ» фонового приложения: сайта у него нет, работает — значит, контейнер
 # жив и не перезапускается по кругу.
 worker_code() {
 	local dir=$APPS_ROOT/$1 cid
+	if has_parts "$1"; then
+		[[ -z $(parts_down "$1") ]] && echo 200 || echo 000
+		return
+	fi
 	cid=$(docker compose -f "$dir/compose.yml" --project-directory "$dir" ps -aq app </dev/null 2>/dev/null)
 	[[ -n $cid && $(docker inspect -f '{{.State.Running}} {{.State.Restarting}}' "$cid" 2>/dev/null) == "true false" ]] &&
 		echo 200 || echo 000
+}
+
+# has_site ИМЯ — есть ли у приложения сайт: порт наружу публикуют только такие.
+has_site() {
+	if has_parts "$1"; then
+		[[ -n $(parts get "$APPS_ROOT/$1/shared/parts.json" site) ]]
+	else
+		grep -qs '^    ports:' "$APPS_ROOT/$1/compose.yml"
+	fi
 }
 
 check_app() {
@@ -48,7 +83,7 @@ check_app() {
 	conf=/etc/nginx/sites-enabled/airlok-${name}.conf
 	if [[ -f $conf ]]; then
 		domain=$(awk '$1=="server_name"{gsub(";", "", $2); print $2; exit}' "$conf")
-	elif grep -qs '^    ports:' "$APPS_ROOT/$name/compose.yml"; then
+	elif has_site "$name"; then
 		# Сайт приложения отключён руками: проверять нечего.
 		return
 	else
@@ -59,6 +94,7 @@ check_app() {
 	app_busy "$name" && return
 	# Работа с данными оборвалась, а служба, которая её доделывает, почему-то не ждёт.
 	[[ ! -e $UNFINISHED_DIR/$name ]] || NAME=$name recover_later
+	! has_parts "$name" || APP_NAME=$name APP_DIR=$APPS_ROOT/$name parts_revive
 
 	local path=""
 	if [[ -n $domain ]]; then

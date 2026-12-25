@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Песочница и деплой приложения: по airlok.yml из корня проекта, а без него — по файлам
-# проекта (Next.js, Node, Python, Go, статика), как на хостинге airlok.
+# Песочница и деплой приложения: по airlok.yml из корня проекта, а без него — по compose или по файлам
+# проекта (Next.js, Node, Python, Go, статика). Compose запускается целиком, со всеми службами (parts.sh).
 #
 #   app-deploy.sh /путь/к/проекту
 #
 # Повторный запуск выкатывает новую версию. Если она не поднялась, остаётся предыдущая.
 
 source "$(dirname "$0")/lib.sh"
+source "$RECIPES_DIR/parts.sh"
 
 BUILD_USER=airlok-build
 PG_IMAGE=postgres:16
@@ -48,6 +49,10 @@ BUILD_MEM_RESERVE_MB=256
 IMAGE_EXTS="jpg jpeg png webp gif avif"
 # Свой домен из дашборда: ASCII, кириллица уже в punycode (xn--p1ai для .рф).
 DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}|xn--[a-z0-9-]{1,59})$'
+# Аргументы сборки одной службы из compose, каждый — «ИМЯ=значение», и через пробел имена тех, где есть значения человека.
+PART_ARGS=() PART_PRIVATE=""
+# Эти переменные понимают Docker, git и сам Go: с ними проект менял бы работу программ, запущенных от root.
+CLIENT_ENV='^(PATH|HOME|USER|SHELL|PWD|TMPDIR|LANG|TERM|EDITOR|PAGER|NO_COLOR|KUBECONFIG|SSLKEYLOGFILE|SOURCE_DATE_EPOCH|.*_PROXY|GO(DEBUG|GC|MAXPROCS|MEMLIMIT|TRACEBACK|COVERDIR)|(LC|LD|DOCKER|BUILDKIT|BUILDX|EXPERIMENTAL|COMPOSE|MOBY|CONTAINERD?|OTEL|SSH|SSL|XDG|KUBE|GIT|BASH|SYSTEMD)_.*)$'
 
 ensure_users() {
 	step "Пользователи"
@@ -91,8 +96,12 @@ EOF
 
 layout() {
 	step "Каталоги"
-	install -d -m 755 -o root -g root "$APPS_ROOT" "$APP_DIR" "$APP_DIR/releases" "$APP_DIR/shared"
+	install -d -m 755 -o root -g root "$APPS_ROOT" "$APP_DIR" "$APP_DIR/shared"
+	# В коде с compose бывают и файлы с паролями, а читает его на сервере только Docker.
+	install -d -m "$([[ $APP_STACK == compose ]] && echo 700 || echo 755)" -o root -g root "$APP_DIR/releases"
 	install -d -m 700 -o root -g root "$APP_DIR/shared/backups"
+	# Сейчас способ виден по данным на диске, а неудачная публикация положит рядом свой compose.yml.
+	[[ ! ${AIRLOK_BUILT_AS:-} =~ ^(docker|files)$ || ${AIRLOK_MOVED:-} == 1 ]] || echo "$AIRLOK_BUILT_AS" >"$APP_DIR/shared/built_as"
 	ok "код в ${APP_DIR}/releases: владелец root, приложению только чтение"
 	if ((UPLOADS_ENABLED)); then
 		local uploads=$APP_DIR/shared/uploads
@@ -129,25 +138,32 @@ uploads_private() {
 	ok "загрузки закрыты от nginx: сайт их не отдаёт"
 }
 
+PORTS_LOCK=/run/airlok-ports.lock
+
 allocate_port() {
-	local f=$APP_DIR/shared/port p
+	local f=$APP_DIR/shared/port p lock
 	if [[ -s $f ]]; then
 		APP_PORT=$(<"$f")
 		return
 	fi
+	# Под замком: первая публикация соседа, начатая в ту же секунду, выбрала бы тот же порт.
+	private_lock "$PORTS_LOCK"
+	exec {lock}>"$PORTS_LOCK"
+	flock "$lock"
 	for ((p = 3100; p < 3300; p++)); do
 		grep -qsx "$p" "$APPS_ROOT"/*/shared/port && continue
 		[[ -n $(ss -H -tln "( sport = :${p} )") ]] && continue
 		APP_PORT=$p
 		echo "$p" >"$f"
+		exec {lock}>&-
 		return
 	done
 	die "не нашли свободный порт в диапазоне 3100–3299"
 }
 
-secrets() {
-	step "Секреты"
-	local db_env=$APP_DIR/shared/db.env user_env=$APP_DIR/shared/user.env panel_env=$APP_DIR/shared/panel.env pw=""
+# app_env — переменные, которые задаёт сам рецепт, и пароль базы, которую он заводит.
+app_env() {
+	local db_env=$APP_DIR/shared/db.env pw=""
 	if ((DB_ENABLED)); then
 		if [[ ! -s $db_env ]]; then
 			printf 'POSTGRES_USER=app\nPOSTGRES_DB=app\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" |
@@ -181,6 +197,13 @@ secrets() {
 	else
 		rm -f "$APP_DIR/shared/defaults.env"
 	fi
+}
+
+secrets() {
+	step "Секреты"
+	local user_env=$APP_DIR/shared/user.env panel_env=$APP_DIR/shared/panel.env
+	# Службам из compose переменные раздаёт их compose.yml.
+	[[ $APP_STACK == compose ]] || app_env
 	[[ -f $user_env ]] || install -m 600 /dev/null "$user_env"
 	# Переменные из дашборда агент расшифровал перед выкаткой; файл заменяется целиком, так
 	# что удалённая в дашборде переменная пропадёт. Выкатка без агента его не трогает.
@@ -192,18 +215,14 @@ secrets() {
 
 	# Обязательные — из airlok.yml и compose.yml проекта. Без них приложение упало бы при
 	# запуске, а узнать об этом лучше до сборки, чем через несколько минут.
-	local name missing=() waiting=()
-	for name in $ENV_NAMES; do
-		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || missing+=("$name")
-	done
-	if ((${#missing[@]})); then
-		die "не заданы обязательные переменные: ${missing[*]}. Посмотрите в airlok.yml или compose.yml проекта, что в них должно быть, задайте их $(env_where "$APP_NAME" "${missing[0]}") и опубликуйте снова"
+	local missing waiting
+	missing=$(missing_env $ENV_NAMES)
+	if [[ -n $missing ]]; then
+		die "не заданы обязательные переменные: ${missing}. Посмотрите в airlok.yml или compose.yml проекта, что в них должно быть, задайте их $(env_where "$APP_NAME" "${missing%% *}") и опубликуйте снова${ENV_BLANK:+. Если не нужны, задайте пустыми: ${ENV_BLANK}}"
 	fi
-	for name in ${ENV_HINTS:-}; do
-		grep -qE "^${name}=['\"]?[^'\"]" "$panel_env" "$user_env" || waiting+=("$name")
-	done
-	if ((${#waiting[@]})); then
-		note "проект ждёт переменные из .env.example: ${waiting[*]} — если приложение без них не запустится, задайте их $(env_where "$APP_NAME" "${waiting[0]}")"
+	waiting=$(missing_env ${ENV_HINTS:-})
+	if [[ -n $waiting ]]; then
+		note "проект ждёт переменные из .env.example: ${waiting} — если приложение без них не запустится, задайте их $(env_where "$APP_NAME" "${waiting%% *}")"
 	fi
 
 	# Переменные сборки: NEXT_PUBLIC_*, VITE_* и отмеченные build: true в airlok.yml — их
@@ -215,49 +234,94 @@ secrets() {
 	fi
 }
 
+# use_release ПАПКА — работать с этим выпуском. Папка и образы называются одинаково: ID, а у следующих сборок того же коммита — ID_ВРЕМЯ.
+# shellcheck disable=SC2034 # IMAGE_TAG читает parts.sh
+use_release() {
+	RELEASE=$1
+	case $APP_STACK in
+	docker) RUN_IMAGE=$(release_image "$(basename "$1")") ;;
+	compose) IMAGE_TAG=$(release_image "$(basename "$1")") ;;
+	esac
+}
+
+# release_id ПАПКА — номер выпуска по имени его папки.
+release_id() {
+	local name
+	name=$(basename "$1")
+	echo "${name%%_*}"
+}
+
 prepare_release() {
 	step "Релиз"
-	local src=$1 id
+	local src=$1 id dir files=() again=0
 	id=${AIRLOK_RELEASE_ID:-$(git -C "$src" rev-parse --short=12 HEAD 2>/dev/null || date +%Y%m%d-%H%M%S)}
 	[[ $id =~ ^[A-Za-z0-9-]+$ ]] || die "некорректный id релиза: ${id}"
-	RELEASE=$APP_DIR/releases/$id
 	RELEASE_ID=$id
-	[[ $APP_STACK == docker ]] && RUN_IMAGE=$(release_image "$id")
-	# Адрес проверки — у каждого релиза свой: при откате проверяется то, что было в его airlok.yml.
-	printf '%s' "$HEALTH_PATH" >"${RELEASE}.health"
+	# compose читает .env проекта, и образцы переменных тоже нужны его службам.
+	local env=(--exclude '.env*')
+	[[ $APP_STACK != compose ]] || env=()
 	# Релиз из GitHub однозначно задан коммитом и переменными сборки (их отпечаток лежит в
 	# .built), поэтому уже собранный можно взять как есть: откат занимает секунды, а не новую сборку.
 	REUSED=0
-	if [[ -n ${AIRLOK_RELEASE_ID:-} && -f ${RELEASE}.built && -d $RELEASE ]]; then
-		if [[ $(<"${RELEASE}.built") == "$BUILD_ENV_SUM" ]] && { [[ $APP_STACK != docker ]] || docker image inspect "$RUN_IMAGE" >/dev/null 2>&1; }; then
+	for dir in "$APP_DIR/releases/$id" "$APP_DIR/releases/${id}"_*; do
+		[[ -n ${AIRLOK_RELEASE_ID:-} && -d $dir && -f ${dir}.built ]] || continue
+		use_release "$dir"
+		if [[ $(<"${dir}.built") == "$BUILD_ENV_SUM" ]] && release_images; then
 			REUSED=1
+			# Адрес проверки — у каждого релиза свой: при откате проверяется то, что было в его airlok.yml.
+			printf '%s' "$HEALTH_PATH" >"${RELEASE}.health"
 			ok "релиз ${id} уже собран, используем его"
 			return
 		fi
-		note "переменные сборки, версия среды или образ сборки изменились с прошлой сборки ${id} — собираем заново"
-	fi
+		again=1
+	done
+	((!again)) || note "переменные сборки, версия среды или образ сборки изменились с прошлой сборки ${id} — собираем заново"
 	drop_unfinished
+	# Прежнюю сборку не трогаем: на ней может работать приложение, и к ней оно вернётся, если новая не удастся.
+	use_release "$APP_DIR/releases/$id"
+	[[ ! -e $RELEASE ]] || use_release "${RELEASE}_$(date +%s)"
 	rm -rf "$RELEASE" "${RELEASE}.built"
 	install -d -m 755 "$RELEASE"
+	printf '%s' "$HEALTH_PATH" >"${RELEASE}.health"
 	# Пока сборка не закончилась, релиз помечен: оборванный убирает drop_build или следующая публикация.
 	touch "${RELEASE}.building"
 	# --safe-links: ссылки за пределы проекта не копируются, если код пришёл не через github-deploy.sh.
 	rsync -a --safe-links --exclude .git --exclude node_modules --exclude .next --exclude .venv --exclude __pycache__ \
-		--exclude '.env*' "$src/" "$RELEASE/"
+		"${env[@]}" "$src/" "$RELEASE/"
+	# rsync оставил папке время исходников, а clean_releases судит по нему, какие выпуски старые.
+	touch "$RELEASE"
 	chown -R "$BUILD_USER:$BUILD_USER" "$RELEASE"
-	if [[ -n $(find "$src" -maxdepth 1 -name '.env*' ! -name '*.example') ]]; then
+	if ((${#env[@]})) && [[ -n $(find "$src" -maxdepth 1 -name '.env*' ! -name '*.example') ]]; then
 		note ".env из проекта не копируется: секреты задаются в ${APP_DIR}/shared/user.env"
 	fi
-	[[ $APP_STACK != docker ]] || git_history
+	case $APP_STACK in
+	docker) git_history "$DOCKER_FILE" ;;
+	compose)
+		parts_same
+		mapfile -t files < <(parts dockerfiles "$WORK")
+		git_history "${files[@]}"
+		;;
+	esac
 	ok "релиз ${id}"
 }
 
-# git_history — .git для Dockerfile, который сам его просит: версию программы он берёт из git. Только этот коммит, без
+# release_images — на месте ли образы, собранные по Dockerfile для этого релиза.
+release_images() {
+	case $APP_STACK in
+	docker) docker image inspect "$RUN_IMAGE" >/dev/null 2>&1 ;;
+	compose) parts_images ;;
+	esac
+}
+
+# git_history DOCKERFILE… — .git для Dockerfile, который сам его просит: версию программы он берёт из git. Только этот коммит, без
 # истории и без адреса репозитория; после сборки убирается.
 git_history() {
-	local file tmp
+	local name file wanted=0 tmp
 	[[ -n ${AIRLOK_GIT_DIR:-} && ${AIRLOK_GIT_SHA:-} =~ ^[0-9a-f]{40,64}$ && -d $AIRLOK_GIT_DIR ]] || return 0
-	file=$(release_path "$DOCKER_FILE") && grep -qE '(^|[^[:alnum:]._])\.git([^[:alnum:]_]|$)|git (describe|rev-parse|log)' "$file" || return 0
+	for name in "$@"; do
+		file=$(release_path "$name") && grep -qE '(^|[^[:alnum:]._])\.git([^[:alnum:]_]|$)|git (describe|rev-parse|log)' "$file" && wanted=1
+	done
+	((wanted)) || return 0
 	tmp=$(mktemp -d)
 	if git init -q --bare "$tmp/git" && git --git-dir="$tmp/git" fetch -q --depth 1 "file://$AIRLOK_GIT_DIR" "$AIRLOK_GIT_SHA" &&
 		git --git-dir="$tmp/git" update-ref --no-deref HEAD "$AIRLOK_GIT_SHA" && git --git-dir="$tmp/git" read-tree HEAD &&
@@ -278,7 +342,10 @@ drop_unfinished() {
 	for mark in "$APP_DIR"/releases/*.building; do
 		[[ -e $mark ]] || continue
 		dir=${mark%.building}
-		[[ -n $current && $(readlink -f "$dir" 2>/dev/null) == "$current" ]] || rm -rf "$dir" "${dir}.built"
+		if [[ -z $current || $(readlink -f "$dir" 2>/dev/null) != "$current" ]]; then
+			rm -rf "$dir" "${dir}.built"
+			[[ ! ${APP_STACK:-} =~ ^(docker|compose)$ ]] || drop_images "$(basename "$dir")"
+		fi
 		rm -f "$mark"
 	done
 	return 0
@@ -290,12 +357,13 @@ drop_build() {
 	docker rm -f "airlok-build-${APP_NAME}" >/dev/null 2>&1 || true
 	[[ -n ${RELEASE:-} && -e ${RELEASE}.building ]] || return 0
 	rm -f "${RELEASE}.Dockerfile" "${RELEASE}.Dockerfile.dockerignore"
-	[[ -L $APP_DIR/current && $(readlink -f "$RELEASE") == "$(readlink -f "$APP_DIR/current")" ]] || rm -rf "$RELEASE" "${RELEASE}.built"
+	if [[ ! -L $APP_DIR/current || $(readlink -f "$RELEASE") != "$(readlink -f "$APP_DIR/current")" ]]; then
+		rm -rf "$RELEASE" "${RELEASE}.built"
+		# Часть служб могла собраться.
+		[[ ! ${APP_STACK:-} =~ ^(docker|compose)$ ]] || drop_images "$(basename "$RELEASE")"
+	fi
 	rm -f "${RELEASE}.building"
 }
-
-# release_image РЕЛИЗ — образ приложения, собранный по его Dockerfile.
-release_image() { echo "airlok-${APP_NAME}:$1"; }
 
 # Образы сборки и запуска: версии только из списка, который проверил detect.py. Образ по
 # Dockerfile появится при сборке.
@@ -306,7 +374,7 @@ images() {
 	# сертификаты для HTTPS и та же glibc, с которой собиралась программа с cgo.
 	go) BUILD_IMAGE=golang:${GO_VERSION}-bookworm RUN_IMAGE=$BUILD_IMAGE ;;
 	static) BUILD_IMAGE=node:${NODE_VERSION}-bookworm-slim RUN_IMAGE=$STATIC_IMAGE ;;
-	docker) BUILD_IMAGE="" RUN_IMAGE="" ;;
+	docker | compose) BUILD_IMAGE="" RUN_IMAGE="" ;;
 	*) BUILD_IMAGE=node:${NODE_VERSION}-bookworm-slim RUN_IMAGE=$BUILD_IMAGE ;;
 	esac
 }
@@ -334,7 +402,7 @@ pull_base() {
 # base_images — свежие базовые образы до сборки. Node.js, Python, nginx и Postgres живут в образе
 # запуска и обновляются при пересоздании контейнера, а Go вшит в собранную программу: для Go
 # идентификатор образа сборки входит в отпечаток релиза, и после обновления Go релиз собирается
-# заново. Образ по Dockerfile обновляет docker build --pull (dockerfile_build).
+# заново. Образ по Dockerfile обновляет docker build --pull (build_image).
 # Имя образа сборки тоже входит в отпечаток: node_modules с нативными модулями и .venv собраны под
 # свою версию среды, а её меняет не только проект, но и обновление агента (правила выбора версии).
 base_images() {
@@ -346,6 +414,13 @@ base_images() {
 	fi
 	if [[ $APP_STACK == go ]] && id=$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE" 2>/dev/null) && [[ -n $id ]]; then
 		BUILD_ENV_SUM=$(printf '%s\n%s' "$BUILD_ENV_SUM" "$id" | sha256sum | cut -d' ' -f1)
+	fi
+	# Сменили папку проекта, а коммит тот же.
+	if [[ -n ${AIRLOK_ROOT_DIR:-} ]]; then
+		BUILD_ENV_SUM=$(printf '%s\n%s' "$BUILD_ENV_SUM" "$AIRLOK_ROOT_DIR" | sha256sum | cut -d' ' -f1)
+	fi
+	if [[ $APP_STACK == compose ]]; then
+		BUILD_ENV_SUM=$({ printf '%s\0' "$BUILD_ENV_SUM" && parts builds "$WORK"; } | sha256sum | cut -d' ' -f1)
 	fi
 	return 0
 }
@@ -390,8 +465,8 @@ HEAP_OUT='JavaScript heap out of memory'
 # own_node_options — проект задаёт предел памяти Node сам: его значение не трогаем. Одного имени NODE_OPTIONS в Dockerfile
 # мало: «ENV NODE_OPTIONS=$NODE_OPTIONS» только принимает чужое.
 own_node_options() {
-	[[ $'\n'$(printf '%s\n' "${BUILD_ENV[@]}")$'\n'$DOCKER_ARGS == *$'\n'NODE_OPTIONS=* ]] && return 0
-	[[ $APP_STACK == docker ]] && grep -qE 'max[-_]old[-_]space[-_]size' "$(release_path "$DOCKER_FILE")" 2>/dev/null
+	[[ $'\n'$(printf '%s\n' "${BUILD_ENV[@]}" "${PART_ARGS[@]}")$'\n'$DOCKER_ARGS == *$'\n'NODE_OPTIONS=* ]] && return 0
+	[[ $APP_STACK =~ ^(docker|compose)$ ]] && grep -qE 'max[-_]old[-_]space[-_]size' "$(release_path "$DOCKER_FILE")" 2>/dev/null
 }
 
 # heap_full ЛОГ — Node остановил сборку на своём пределе: это половина памяти сервера, а о swap он не знает. Памяти ещё
@@ -433,7 +508,7 @@ build_slice() {
 	BUILD_PARENT=()
 	BUILD_DOCKER=$(docker info -f '{{.CgroupDriver}} {{.ServerVersion}}' 2>/dev/null) || return 0
 	[[ $BUILD_DOCKER == "systemd "* ]] || return 0
-	[[ $APP_STACK != docker || $(cat "$SLICE_REFUSED" 2>/dev/null) != "$BUILD_DOCKER" ]] || return 0
+	[[ ! $APP_STACK =~ ^(docker|compose)$ || $(cat "$SLICE_REFUSED" 2>/dev/null) != "$BUILD_DOCKER" ]] || return 0
 	if write_if_changed "/etc/systemd/system/${BUILD_SLICE}" 0644 <<EOF; then
 [Unit]
 Description=Сборки приложений Airlok
@@ -823,16 +898,33 @@ release_path() {
 	printf '%s' "$path"
 }
 
-# build_image ЛОГ [--pull] — сборка образа по Dockerfile проекта. Значения переменных сборки docker берёт из
+# client_safe ИМЯ — можно ли отдать переменную с таким именем программе docker: имена аргументов сборки выбирает проект.
+client_safe() {
+	[[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && { [[ ${1^^} =~ _(TOKEN|PASSWORD|PASS|SECRET|KEY|PAT)$ ]] || [[ ! ${1^^} =~ $CLIENT_ENV ]]; }
+}
+
+# build_image ЛОГ — сборка образа по Dockerfile проекта. Значения переменных сборки docker берёт из
 # окружения: в ps их не видно. Шаги RUN идут в обычном контейнере сборки, а не на самом сервере.
+# Всегда с --pull: без него FROM и COPY --from взяли бы образ самого сервера, который владелец или сосед собрали
+# для себя. Скачанные слои Docker заново не качает.
 build_image() {
-	local args=(--progress plain) pair line
+	local args=(--progress plain) client=("${BUILD_ENV[@]}") pair line
 	docker buildx version >/dev/null 2>&1 || args=()
-	[[ ${2:-} == --pull ]] && args+=(--pull)
+	args+=(--pull)
 	for pair in "${BUILD_ENV[@]}"; do args+=(--build-arg "${pair%%=*}"); done
 	while IFS= read -r line; do
-		[[ -n $line ]] && args+=(--build-arg "$line")
+		# Этим аргументом проект выбрал бы свой сборщик в обход проверки ниже.
+		[[ -n $line && $line != BUILDKIT_SYNTAX=* ]] && args+=(--build-arg "$line")
 	done <<<"$DOCKER_ARGS"
+	for pair in "${PART_ARGS[@]}"; do
+		# Значение человека — через окружение: аргументы команды видны в ps всем пользователям сервера.
+		if [[ " $PART_PRIVATE " == *" ${pair%%=*} "* ]] && client_safe "${pair%%=*}"; then
+			args+=(--build-arg "${pair%%=*}")
+			client+=("$pair")
+		else
+			args+=(--build-arg "$pair")
+		fi
+	done
 	# Кэш RUN --mount=type=cache у BuildKit общий на весь сервер: через него одно приложение подложило бы файлы в
 	# сборку другого. Последним: из двух одинаковых --build-arg действует последний, а прежние называет сам проект.
 	args+=(--build-arg "BUILDKIT_CACHE_MOUNT_NS=${APP_NAME}")
@@ -840,6 +932,7 @@ build_image() {
 	local context file ignore
 	context=$(release_path "$DOCKER_CONTEXT") || die "каталог сборки ${DOCKER_CONTEXT} — ссылка за пределы проекта, так нельзя"
 	file=$(release_path "$DOCKER_FILE") || die "${DOCKER_FILE} — ссылка за пределы проекта, так нельзя"
+	python3 "$RECIPES_DIR/dockerfile.py" frontend "$file" || die "${DOCKER_FILE} просит собирать его своей программой (# syntax=…): так можно только с docker/dockerfile"
 	if ((NODE_HEAP)); then
 		# Переменная попадает в шаг RUN, только если её назвал сам Dockerfile, поэтому собираем по копии с ARG.
 		if python3 "$RECIPES_DIR/dockerfile.py" node-options "$file" "--max-old-space-size=${NODE_HEAP}" >"${RELEASE}.Dockerfile"; then
@@ -847,7 +940,7 @@ build_image() {
 			file=${RELEASE}.Dockerfile
 		fi
 	fi
-	local run=(env "${BUILD_ENV[@]}" docker build "${BUILD_PARENT[@]}" "${args[@]}" -t "$RUN_IMAGE" -f "$file" "$context")
+	local run=(env "${client[@]}" docker build "${BUILD_PARENT[@]}" "${args[@]}" -t "$RUN_IMAGE" -f "$file" "$context")
 	# В фоне — как build_container: остановка не ждёт конца сборки. Клиент docker build, получив
 	# сигнал, отменяет сборку, и BuildKit останавливает шаг RUN.
 	if [[ ${AIRLOK_BUILD_OUTPUT:-} == 1 ]]; then
@@ -866,38 +959,6 @@ build_image() {
 	fi
 	heap_full "$1" || return 1
 	build_image "$@"
-}
-
-# dockerfile_build ЛОГ — сборка по Dockerfile. Базовые образы из FROM Docker сам не обновляет, и сборка
-# идёт с --pull, но, как у pull_base, не чаще раза в BASE_PULL_MINUTES на приложение, а после неудачи —
-# раза в BASE_RETRY_MINUTES: иначе каждая публикация ходила бы в реестр, а при недоступном Docker Hub
-# ждала бы таймаута. Образа из FROM нет на сервере — Docker скачает его и без --pull.
-dockerfile_build() {
-	local log=$1 stamp=$BASE_STAMPS/app-${APP_NAME}.pull
-	if [[ -n $(find "$stamp" -mmin "-${BASE_PULL_MINUTES}" 2>/dev/null) || -n $(find "${stamp}.failed" -mmin "-${BASE_RETRY_MINUTES}" 2>/dev/null) ]]; then
-		build_image "$log"
-		return
-	fi
-	install -d -m 755 "$BASE_STAMPS"
-	if build_image "$log" --pull; then
-		touch "$stamp"
-		rm -f "${stamp}.failed"
-		return 0
-	fi
-	base_unreachable "$log" || return 1
-	touch "${stamp}.failed"
-	note "не удалось обновить базовые образы из ${DOCKER_FILE} — собираю на тех, что уже есть на сервере"
-	build_image "$log"
-}
-
-# base_unreachable ЛОГ — сборка упала, не достучавшись до реестра базового образа, а не на шаге
-# проекта и не из-за опечатки в FROM: отказ Docker Hub (hub_failed) или сетевой сбой чужого реестра.
-base_unreachable() {
-	hub_failed "$1" && return 0
-	local lines
-	lines=$(grep -E 'failed to resolve source metadata for|failed to authorize: failed to fetch|Error response from daemon: (Get|Head) "?https://' "$1" |
-		grep -viE 'pull access denied|manifest unknown|not found|repository does not exist|requested access to the resource is denied|\b401\b|unauthorized') || return 1
-	grep -qiE 'toomanyrequests|\b(429|50[234])\b|timeout|timed out|connection reset|connection refused|no such host|misbehaving|name resolution|deadline exceeded|network is unreachable|EOF' <<<"$lines"
 }
 
 # next_cache — точка монтирования кэша Next.js. Каталог создаёт root, а .next писала сборка:
@@ -927,18 +988,29 @@ build() {
 	fi
 	step "Сборка: ${APP_FRAMEWORK}"
 	stage build "$APP_FRAMEWORK"
-	local log=${RELEASE}.build.log pair names=() line why
+	local log=${RELEASE}.build.log pair names=() line why built
 	for pair in "${BUILD_ENV[@]}"; do names+=("${pair%%=*}"); done
 	((${#names[@]})) && note "переменные сборки: ${names[*]}"
 	private_log "$log"
 	build_limits
 	build_slice
+	if [[ $APP_STACK == compose ]]; then
+		built=1 FAILED=""
+		parts_build || built=0
+		slice_cleanup
+		docker_cache
+		rm -rf "${RELEASE}.Dockerfile" "${RELEASE}.Dockerfile.dockerignore" "$RELEASE/.git"
+		((built)) || die "$FAILED"
+		heap_works
+		close_release
+		return 0
+	fi
 	if [[ $APP_STACK == docker ]]; then
 		while IFS= read -r line; do
 			[[ -n $line ]] && note "внимание: $line"
 		done <<<"$DOCKER_WARNINGS"
-		local built=0
-		dockerfile_build "$log" && built=1
+		built=0
+		build_image "$log" && built=1
 		slice_cleanup
 		# И после неудачи: проект, который не собирается, занимает кэшем не меньше места.
 		docker_cache
@@ -949,14 +1021,11 @@ build() {
 			die "сборка по ${DOCKER_FILE} не удалась, полный лог: ${log}$(hub_hint "$log")"
 		fi
 		heap_works
-		chown -R root:root "$RELEASE"
-		chmod -R u+rwX,go+rX,go-w "$RELEASE"
-		printf '%s' "$BUILD_ENV_SUM" >"${RELEASE}.built"
-		rm -f "${RELEASE}.building"
-		ok "образ ${RUN_IMAGE} собран по ${DOCKER_FILE}"
+		close_release
+		ok "образ собран по ${DOCKER_FILE}"
 		return 0
 	fi
-	local built=1
+	built=1
 	if [[ -n $BUILD_INSTALL || -n $BUILD_CMD ]]; then
 		build_cache
 		build_steps "$log" || built=0
@@ -993,13 +1062,19 @@ build() {
 	[[ $APP_STACK == nextjs ]] && next_cache
 	# Каталог сайта проверяем сразу: без index.html выкатывать нечего.
 	[[ $APP_STACK == static ]] && { static_root >/dev/null || exit 1; }
+	close_release
+	ok "собрано в изолированном контейнере, код передан root и закрыт на запись"
+}
+
+# close_release — сборка закончена: код передаём root и закрываем на запись. Права задаём явно, а не наследуем от
+# исходников: временный каталог из mktemp имеет 700, и приложение не смогло бы прочитать собственный код.
+close_release() {
 	chown -R root:root "$RELEASE"
-	# Права задаём явно, а не наследуем от исходников: временный каталог из mktemp
-	# имеет 700, и приложение не смогло бы прочитать собственный код.
 	chmod -R u+rwX,go+rX,go-w "$RELEASE"
 	printf '%s' "$BUILD_ENV_SUM" >"${RELEASE}.built"
+	# Собрался, но ещё не работал: запаса для отката такой не занимает (clean_releases).
+	touch "${RELEASE}.untried"
 	rm -f "${RELEASE}.building"
-	ok "собрано в изолированном контейнере, код передан root и закрыт на запись"
 }
 
 static_root() {
@@ -1179,6 +1254,8 @@ EOF
 compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_DIR" "$@" </dev/null; }
 
 backup_setup() {
+	# Приложение раньше запускалось иначе, а данные служб из compose эта копия не видит.
+	[[ $APP_STACK != compose ]] || systemctl disable --now "airlok-backup@${APP_NAME}.timer" >/dev/null 2>&1 || true
 	((DB_ENABLED || DATA_ENABLED)) || return 0
 	step "Бэкапы"
 	"$RECIPES_DIR/app-backup.sh" --install
@@ -1230,55 +1307,6 @@ wait_healthy() {
 # собираться иначе, и по её настройкам прежнюю уже не запустить.
 save_compose() { [[ ! -f $APP_DIR/compose.yml ]] || cp -p "$APP_DIR/compose.yml" "$APP_DIR/shared/compose.prev.yml"; }
 restore_compose() { cp -p "$APP_DIR/shared/compose.prev.yml" "$APP_DIR/compose.yml"; }
-
-# writable_dirs — служебные папки образа, куда программы пишут при работе: nginx и Apache без них не запускаются, а
-# контейнер закрыт на запись. Они пустые и живут в памяти до перезапуска.
-writable_dirs() {
-	local tmp probe=airlok-probe-$APP_NAME dir
-	tmp=$(mktemp -d)
-	docker rm -f "$probe" >/dev/null 2>&1 || true
-	# Команда не выполняется: контейнер только создаётся. Но у образа без своей команды Docker требует любую.
-	if docker create --name "$probe" --network none "$RUN_IMAGE" true >/dev/null 2>&1; then
-		for dir in /run /var/run /var/cache /var/log /var/lib/nginx /var/lib/php; do
-			# Содержимое нужно только ради имён: большую папку до конца не читаем.
-			docker cp "$probe:$dir" - 2>/dev/null | head -c 100M >"$tmp/${dir//\//_}" || true
-		done
-		docker rm -f "$probe" >/dev/null 2>&1 || true
-	fi
-	WRITABLE_DIRS=$(python3 "$RECIPES_DIR/container.py" writable "$tmp") || WRITABLE_DIRS=/run
-	rm -rf "$tmp"
-}
-
-# known_port — порт, который приложение слушало на самом деле, хотя рецепт ждал другой (find_port). Ожидание
-# изменилось — запомненное больше не подходит.
-known_port() {
-	local expected="" port=""
-	EXPECTED_PORT=$LISTEN_PORT
-	read -r expected port 2>/dev/null <"$APP_DIR/shared/listen" || true
-	[[ $expected != "$LISTEN_PORT" || ! $port =~ ^[0-9]+$ ]] || LISTEN_PORT=$port
-}
-
-# find_port — приложение не отвечает на ожидаемом порту: смотрим, какой оно слушает, и переключаемся на него. Ошибка —
-# переключаться не на что. LOCAL_PORT — порт, который приложение открыло только для себя, на 127.0.0.1.
-find_port() {
-	local pid ip port scope ports=()
-	read -r pid ip < <(docker inspect -f '{{.State.Pid}} {{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(compose ps -aq app)" 2>/dev/null) || return 1
-	ip=${ip%% *}
-	[[ $pid =~ ^[1-9][0-9]*$ && -n $ip ]] || return 1
-	LOCAL_PORT=""
-	while read -r port scope; do
-		[[ $port != "$LISTEN_PORT" || $scope != any ]] || return 1
-		if [[ $scope == any ]]; then ports+=("$port"); else LOCAL_PORT=$port; fi
-	done < <(python3 "$RECIPES_DIR/container.py" ports "$pid")
-	for port in "${ports[@]}"; do
-		[[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${ip}:${port}/") != 000 ]] || continue
-		note "приложение слушает порт ${port}, а не ${LISTEN_PORT}: переключаемся на него"
-		printf '%s %s\n' "$EXPECTED_PORT" "$port" >"$APP_DIR/shared/listen"
-		LISTEN_PORT=$port
-		return 0
-	done
-	return 1
-}
 
 # listen_port — порт приложения внутри контейнера. Образ из Dockerfile сам решает, где слушать.
 listen_port() {
@@ -1340,6 +1368,10 @@ cron_setup() {
 }
 
 deploy() {
+	if [[ $APP_STACK == compose ]]; then
+		parts_deploy
+		return
+	fi
 	step "Запуск"
 	stage start
 	# Дальше копия базы, миграции и смена контейнера: оборванные посередине, они оставили бы сайт
@@ -1386,7 +1418,7 @@ deploy() {
 			[[ $APP_STACK == static ]] && static_conf --checked
 			restore_compose
 			compose up -d --force-recreate --no-deps app >>"$log" 2>&1 || true
-			ROLLED_BACK=$(basename "$prev")
+			ROLLED_BACK=$(release_id "$prev")
 			((crashed)) && die "новая версия падает при запуске (${reason:-причина ${where}}), вернули предыдущую (${ROLLED_BACK})"
 			die "новая версия не запустилась${reason:+ (${reason})}, вернули предыдущую (${ROLLED_BACK})"
 		fi
@@ -1402,19 +1434,81 @@ deploy() {
 		[[ -z ${LOCAL_PORT:-} ]] || die "приложение слушает порт ${LOCAL_PORT} только на 127.0.0.1 внутри контейнера, и снаружи его не видно: запускайте его на 0.0.0.0"
 		die "приложение не ответило за 2 минуты: оно должно слушать порт из переменной PORT на 0.0.0.0"
 	fi
-	ln -sfn "$RELEASE" "$APP_DIR/current"
+	release_works
 	if [[ $APP_KIND == worker ]]; then
 		ok "фоновое приложение работает"
 	else
 		ok "приложение отвечает на 127.0.0.1:${APP_PORT}"
+		unknown_host
 	fi
+	clean_releases
+}
 
-	local old
-	for old in $(ls -1dt "$APP_DIR"/releases/*/ | tail -n +$((KEEP_RELEASES + 1))); do
-		[[ ${old%/} == "$(readlink -f "$APP_DIR/current")" ]] && continue
-		rm -rf "$old" "${old%/}.build.log" "${old%/}.built" "${old%/}.health"
-		docker image rm "$(release_image "$(basename "$old")")" >/dev/null 2>&1 || true
-	done
+# unknown_host — предупредить, если сайт отвечает на проверку, а посетителю, который пришёл по домену, отказывает: Django, Vite и другие пускают
+# только на адреса из своего списка.
+unknown_host() {
+	local plain named path
+	[[ $APP_KIND == web && -n ${APP_DOMAIN:-} ]] || return 0
+	path=http://127.0.0.1:${APP_PORT}$(release_health "$RELEASE")
+	plain=$(curl -s --max-time 5 -w '\n%{http_code}' "$path" | tr -d '\0' | tail -c 20000) || return 0
+	named=$(curl -s --max-time 5 -w '\n%{http_code}' -H "Host: $APP_DOMAIN" -H 'X-Forwarded-Proto: https' "$path" | tr -d '\0' | tail -c 20000) || return 0
+	# Django без DEBUG отвечает так на любой чужой адрес, и на 127.0.0.1 тоже.
+	[[ ${plain##*$'\n'} == [23]?? && ${named##*$'\n'} == 40[03] || $plain != *"Invalid Host header"* && $named == *"Invalid Host header"* ||
+		${named##*$'\n'} == 400 && ($named == *"<h1>Bad Request (400)</h1>"* || $named == *DisallowedHost*) ]] || return 0
+	note "внимание: сайт не принимает адрес https://${APP_DOMAIN}, и посетители увидят ошибку. Добавьте его в разрешённые: ALLOWED_HOSTS у Django, allowedHosts у Vite, webpack и Angular"
+}
+
+# release_works — новая версия работает: с этой минуты приложение на ней. По built_as узнаем способ запуска, когда приложение уберут, оставив данные.
+release_works() {
+	ln -sfn "$RELEASE" "$APP_DIR/current"
+	rm -f "${RELEASE}.untried"
+	case $APP_STACK in
+	compose) rm -f "$APP_DIR/shared/built_as" ;;
+	docker) echo docker >"$APP_DIR/shared/built_as" ;;
+	*) echo files >"$APP_DIR/shared/built_as" ;;
+	esac
+}
+
+# clean_releases — убрать давние релизы вместе с их образами: храним последние KEEP_RELEASES коммитов, у каждого — последнюю сборку. Из тех, что ни
+# разу не заработали, оставляем только один: его готовую сборку возьмёт повторная публикация. От неудачных сборок остаются логи, и их храним столько же.
+clean_releases() {
+	local dir file id used keep current="" works=0 untried=0 failed=" " seen=" "
+	[[ -d $APP_DIR/releases ]] || return 0
+	[[ ! -L $APP_DIR/current ]] || current=$(readlink -f "$APP_DIR/current")
+	# Смену версии могли оборвать, и тогда контейнеры работают не на current.
+	used=$(cat "$APP_DIR/compose.yml" "$APP_DIR/shared/compose.prev.yml" 2>/dev/null) || true
+	while IFS= read -r dir; do
+		[[ ! -e ${dir}.building ]] || continue
+		id=$(basename "$dir") keep=0
+		[[ $dir != "$current" && ! $used =~ (/releases/|airlok-$APP_NAME:)$id([^A-Za-z0-9_-]|$) ]] || keep=1
+		if [[ $dir == "$current" || ! -e ${dir}.untried ]]; then
+			id=$(release_id "$dir")
+			if [[ $seen != *" $id "* ]]; then
+				seen+="$id "
+				((++works > KEEP_RELEASES)) || keep=1
+			fi
+		else
+			((++untried > 1)) || keep=1
+		fi
+		((!keep)) || continue
+		rm -rf "$dir" "$dir".build.log "$dir".*.build.log "$dir".{built,health,untried,parts.json}
+		drop_images "$(basename "$dir")"
+	done < <(find "$APP_DIR/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+	while IFS= read -r file; do
+		id=${file%%.*}
+		[[ ! -d $APP_DIR/releases/$id ]] || continue
+		[[ $failed == *" $id "* ]] || failed+="$id "
+		(($(wc -w <<<"$failed") <= KEEP_RELEASES)) || rm -f "$APP_DIR/releases/$file"
+	done < <(find "$APP_DIR/releases" -mindepth 1 -maxdepth 1 -type f -printf '%T@ %f\n' | sort -rn | cut -d' ' -f2-)
+}
+
+# drop_images РЕЛИЗ — образы релиза; у приложения из compose их несколько, РЕЛИЗ.СЛУЖБА.
+drop_images() {
+	local tag
+	while IFS= read -r tag; do
+		[[ $tag == "$1" || $tag == "$1".* ]] || continue
+		docker image rm "airlok-${APP_NAME}:$tag" >/dev/null 2>&1 || true
+	done < <(docker images --format '{{.Tag}}' "airlok-${APP_NAME}" 2>/dev/null)
 }
 
 # docker_cache — кэш сборок по Dockerfile, общий на сервер: не старше недели и не больше десятой части диска, от 2 до 10 ГБ.
@@ -1677,12 +1771,7 @@ ensure_domain_free() {
 # и app своими, а чужой том ИМЯ_pgdata подключил бы как базу приложения. Проверяем на каждой
 # публикации: чужой проект мог появиться и после первой.
 ensure_project_free() {
-	local foreign
-	foreign=$(foreign_containers "$APP_NAME" "$APP_DIR") || die "Docker не ответил, какие контейнеры уже есть на сервере — причина выше"
-	if [[ -n $foreign ]]; then
-		foreign=$(awk -F'\t' '{printf "%s%s (%s)", sep, $2, ($3 == "" ? "папка неизвестна" : "из " $3); sep = ", "}' <<<"$foreign")
-		die "на сервере уже есть проект Docker Compose ${APP_NAME}, запущенный не Airlok: ${foreign}. Создайте приложение под другим именем или уберите тот проект сами — его контейнеры Airlok не трогает"
-	fi
+	refuse_foreign
 	if ((DB_ENABLED)) && [[ ! -s $APP_DIR/shared/db.env ]] && docker volume inspect "${APP_NAME}_pgdata" >/dev/null 2>&1; then
 		die "на сервере уже есть том Docker ${APP_NAME}_pgdata, который создал не Airlok: в нём могут быть чужие данные. Создайте приложение под другим именем или удалите том сами, если он точно не нужен: docker volume rm ${APP_NAME}_pgdata"
 	fi
@@ -1705,7 +1794,12 @@ deploy_finished() {
 	local what="версия ${version}${AIRLOK_RELEASE_TITLE:+ «${AIRLOK_RELEASE_TITLE}»}" status domain="" outcome=failed
 	((code == 0)) && outcome=success
 	((${INTERRUPTED:-0})) && outcome=interrupted
-	((code == 0)) || drop_build
+	if ((code)); then
+		drop_build
+		own_back
+		clean_releases || true
+	fi
+	rm -rf "${WORK:-/nonexistent}"
 	if ((code == 0)); then
 		status=success
 		domain=$APP_DOMAIN
@@ -1715,7 +1809,7 @@ deploy_finished() {
 		notify "⚠️ ${APP_NAME}: ${what} не поднялась, вернули предыдущую (${ROLLED_BACK}). Сайт работает на ней. Логи: ${APP_DIR}/shared/deploy.log"
 	elif [[ -L $APP_DIR/current ]]; then
 		status=failed
-		notify "❌ ${APP_NAME}: публикация ${what} не удалась: ${DIE_MSG:-неизвестная ошибка}. Сайт остался на прежней версии."
+		notify "❌ ${APP_NAME}: публикация ${what} не удалась: ${DIE_MSG:-неизвестная ошибка}.$([[ -n ${BACK_TROUBLE:-} ]] || echo " Сайт остался на прежней версии.")"
 	else
 		status=failed
 		notify "❌ ${APP_NAME}: первая публикация не удалась: ${DIE_MSG:-неизвестная ошибка}."
@@ -1816,6 +1910,58 @@ save_panel_domain() {
 	fi
 }
 
+# has_data — остались ли данные, которые хранит сам Airlok: база, постоянная папка, загрузки.
+has_data() {
+	local volumes
+	[[ -z $(find "$APP_DIR/shared/data" "$APP_DIR/shared/uploads" -mindepth 1 -print -quit 2>/dev/null) ]] || return 0
+	[[ -s $APP_DIR/shared/db.env ]] || return 1
+	# Пароль записан ещё до сборки, а сама база могла и не появиться.
+	volumes=$(docker volume ls -q 2>/dev/null) || return 0
+	[[ $'\n'$volumes$'\n' == *$'\n'"${APP_NAME}_pgdata"$'\n'* ]]
+}
+
+# app_lives — удачной публикации не было, но контейнер приложения работает и не падает: оно заработало уже после неё, и в базе могут быть данные.
+app_lives() {
+	local id pid ip running restarting restarts created started port scope ports=()
+	id=$(docker ps -q --filter "label=com.docker.compose.project=$APP_NAME" --filter "label=com.docker.compose.project.working_dir=$APP_DIR" \
+		--filter label=com.docker.compose.service=app 2>/dev/null) || return 1
+	[[ -n $id ]] || return 1
+	read -r pid running restarting restarts created started ip < <(docker inspect -f '{{.State.Pid}} {{.State.Running}} {{.State.Restarting}} {{.RestartCount}} {{.Created}} {{.State.StartedAt}} {{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$id" 2>/dev/null) || return 1
+	# Сервер могли только что перезагрузить, поэтому без перезапусков считаем от создания контейнера.
+	[[ $restarts != 0 ]] || started=$created
+	[[ $running == true && $restarting == false ]] && (($(date +%s) - $(date -d "$started" +%s) > 300)) || return 1
+	# Сайт, который отвечает снаружи ошибкой, данных не накопил. А бот портов не открывает, отдаёт на них метрики или держит порт только для себя:
+	# публикация ждала от него сайта, но работать он мог.
+	mapfile -t ports < <(python3 "$RECIPES_DIR/container.py" ports "$pid")
+	((${#ports[@]})) || return 0
+	while read -r port scope; do
+		[[ $scope == any ]] && ! health_ok "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${ip%% *}:${port}/")" "" || return 0
+	done < <(printf '%s\n' "${ports[@]}")
+	return 1
+}
+
+# built_as — как приложение запущено сейчас: compose, docker (по Dockerfile), files (по файлам проекта); пусто — ещё никак. Приложение, которое
+# убирали, оставив данные, тоже чем-то было (shared/built_as): база рецепта и тома служб друг другу не подходят.
+built_as() {
+	local way=docker
+	[[ ! -f $APP_DIR/compose.yml ]] || grep -q '^    image: airlok-' "$APP_DIR/compose.yml" || way=files
+	if has_parts; then
+		echo compose
+	elif [[ -L $APP_DIR/current ]]; then
+		echo "$way"
+	elif has_data && [[ $(cat "$APP_DIR/shared/built_as" 2>/dev/null) =~ ^(docker|files)$ ]]; then
+		echo "${BASH_REMATCH[1]}"
+	elif [[ ${AIRLOK_MOVED:-} == 1 ]]; then
+		# Следом дашборд перенесёт сюда базу и файлы, а положить их умеем только туда, где их держит сам Airlok.
+		echo docker
+	elif [[ -f $APP_DIR/compose.yml ]]; then
+		# Публиковали, но данных у него нет или оно ни разу не заработало: способ можно сменить.
+		! has_data || ! app_lives || echo "$way"
+	elif has_data; then
+		echo docker
+	fi
+}
+
 main() {
 	need_root
 	local src=${1:-}
@@ -1836,9 +1982,9 @@ main() {
 	# Публикация идёт своей службой systemd: остановка агента её не обрывает посреди смены версии.
 	detach "$PUBLISH_UNIT" job_finishing "$RECIPES_DIR/app-deploy.sh" "$src" || true
 	local name=$APP_NAME
-	if [[ -f $APP_DIR/compose.yml ]] && ! grep -q '^    image: airlok-' "$APP_DIR/compose.yml"; then
-		export AIRLOK_KEEP_BUILD=1
-	fi
+	AIRLOK_BUILT_AS=$(built_as)
+	export AIRLOK_BUILT_AS
+	parts_work
 	load_manifest "$src"
 	APP_NAME=$name
 	panel_domain
@@ -1879,14 +2025,16 @@ main() {
 	secrets
 	base_images
 	prepare_release "$src"
+	[[ $APP_STACK != compose ]] || parts_secrets
 	build
+	[[ $APP_STACK != compose ]] || parts_pull
 	backup_setup
 	deploy
 	save_source
 	cron_setup
 	if [[ $APP_KIND == worker ]]; then
 		uploads_private
-		printf '\n%sГотово:%s фоновое приложение %s работает, логи: docker compose -f %s/compose.yml logs app\n' "$C_B" "$C_0" "$APP_NAME" "$APP_DIR"
+		printf '\n%sГотово:%s фоновое приложение %s работает, логи: docker compose -f %s/compose.yml logs\n' "$C_B" "$C_0" "$APP_NAME" "$APP_DIR"
 		return
 	fi
 	nginx_lock

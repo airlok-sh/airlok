@@ -227,7 +227,7 @@ class Follower:
                 if ns <= self.after[stream]:
                     continue
                 self.after[stream] = ns
-            if self.service != "app":
+            if self.service:
                 text = "[%s] %s" % (self.service, text)
             self.buf.add(self.app, ts, stream, text)
 
@@ -275,13 +275,25 @@ def container_env(cid):
 def parse_ps(out):
     """Разовые контейнеры (docker compose run) пропускаются: их вывод приходит через очередь файлов.
     Контейнеры проекта с именем приложения, но не из его папки, человек поднял сам: их вывод не берём."""
-    found = {}
+    found, known = {}, {}
     for row in out.splitlines():
         parts = row.split("\t")
         if (len(parts) == 5 and parts[3] != "True" and CONTAINER.match(parts[0]) and NAME.match(parts[1])
                 and parts[4] == os.path.join(APPS_ROOT, parts[1])):
-            found[parts[0]] = (parts[1], parts[2] or "app")
+            found[parts[0]] = (parts[1], "" if parts[2] in ("", site_service(parts[1], known)) else parts[2])
     return found
+
+
+def site_service(app, known):
+    """Служба, строки которой идут без пометки: само приложение или, если оно из compose, его сайт."""
+    if app not in known:
+        try:
+            with open(os.path.join(APPS_ROOT, app, "shared", "parts.json"), encoding="utf-8") as f:
+                site = json.load(f)["site"]
+            known[app] = site["service"] if site else None
+        except (OSError, ValueError, KeyError, TypeError):
+            known[app] = "app"
+    return known[app]
 
 
 def spool(app, entries, spool_dir=SPOOL_DIR):

@@ -23,8 +23,8 @@
           "description": "Только для своего сервера: домен сайта, например shop.example.ru. Домен, подключённый в дашборде, главнее. На хостинге домены задаются в дашборде."
         },
         "stack": {
-          "enum": ["static", "nextjs", "node", "python", "go", "php", "docker"],
-          "description": "Стек, если он определился по файлам не так. docker — сборка по Dockerfile. php (Laravel, Symfony, обычный PHP) — только на хостинге."
+          "enum": ["static", "nextjs", "node", "python", "go", "php", "docker", "compose"],
+          "description": "Стек, если он определился по файлам не так. docker — сборка по Dockerfile. compose — запуск всех служб из compose.yml, только на своём сервере. php (Laravel, Symfony, обычный PHP) — только на хостинге."
         },
         "type": {
           "enum": ["web", "worker"],
@@ -48,7 +48,8 @@
       "properties": {
         "command": { "$ref": "#/definitions/command", "description": "Команда запуска, например uvicorn app.main:app --host 0.0.0.0 --port 8080." },
         "release": { "$ref": "#/definitions/command", "description": "Выполняется один раз перед каждой новой версией: миграции базы, например alembic upgrade head." },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Порт приложения из Dockerfile; у остальных стеков приложение слушает порт из PORT." },
+        "service": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "maxLength": 64, "description": "Только для своего сервера: служба из compose.yml, которую открывают в браузере, если она определилась не так." },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Порт приложения из Dockerfile или compose.yml; у остальных стеков приложение слушает порт из PORT." },
         "health": {
           "type": "string",
           "pattern": "^/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,199}$",

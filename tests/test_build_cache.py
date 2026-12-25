@@ -227,7 +227,7 @@ def server_tools():
 
 
 MODULES_FUNCS = "".join(func(n) for n in ("cache_limit", "deps_sum", "modules_outputs", "plain_path", "modules_key", "modules_drop",
-                                          "modules_copy", "modules_save", "modules_restore", "build_steps", "next_cache_script", "build")) + HEAP_FUNCS
+                                          "modules_copy", "modules_save", "modules_restore", "build_steps", "next_cache_script", "close_release", "build")) + HEAP_FUNCS
 MODULES_CONSTS = "\n".join(const(n) for n in ("DEPS_FILES", "MODULES_REV", "MODULES_MAX_MINUTES"))
 # Контейнер сборки — sh в папке релиза; запуски — в calls через \\0: скрипт сборки Next.js многострочный.
 # docker отвечает только на image inspect, install соблюдает только -m.
@@ -700,7 +700,7 @@ class ComposeDatabaseTest(unittest.TestCase):
             script = ('source "$1"; eval "$2"; write_if_changed() { cat >"$1"; }; step() { :; }; ok() { :; }; APP_DIR=$3 DOCKER_DB_NAMES=$4 DOCKER_DB_ENV=$5\n'
                       'DB_ENABLED=1 UPLOADS_ENABLED=0 DATA_ENABLED=0 CONTAINER_PORT=3000 LISTEN_PORT=3000 APP_PORT=3100 DOCKER_DEFAULTS="" ENV_NAMES="" APP_NAME=shop '
                       'APP_STACK=docker APP_KIND=web RUN_CMD="" RUN_IMAGE=x APP_UID=1 APP_GID=1 MEMORY_MB=512 PG_IMAGE=postgres:16\n' + call)
-            out = subprocess.run(["bash", "-c", script, "bash", LIB, func("secrets") + func("write_compose"), tmp, names, env], capture_output=True, text=True)
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, func("secrets") + func("app_env") + func("write_compose"), tmp, names, env], capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
             return out.stdout
 

@@ -125,7 +125,7 @@ class FollowerReadTest(unittest.TestCase):
     def follower(self, after=0):
         # Без docker: читаем подготовленный вывод так же, как вывод docker logs.
         f = logs.Follower.__new__(logs.Follower)
-        f.app, f.cid, f.service, f.buf = "blog", "c1", "app", logs.Buffer(Clock())
+        f.app, f.cid, f.service, f.buf = "blog", "c1", "", logs.Buffer(Clock())
         f.after = {"stdout": after, "stderr": after}
         f.lock = threading.Lock()
         return f
@@ -243,13 +243,13 @@ class ReconcileTest(unittest.TestCase):
     def test_oneoff_containers_are_skipped(self):
         out = ("a" * 12 + "\tshop\tapp\tFalse\t/srv/apps/shop\n" + "b" * 12 + "\tshop\tapp\tTrue\t/srv/apps/shop\n"
                + "c" * 12 + "\tshop\tdb\t\t/srv/apps/shop\n" + "d" * 12 + "\t../x\tapp\tFalse\t/srv/apps/../x\n")
-        self.assertEqual(logs.parse_ps(out), {"a" * 12: ("shop", "app"), "c" * 12: ("shop", "db")},
+        self.assertEqual(logs.parse_ps(out), {"a" * 12: ("shop", ""), "c" * 12: ("shop", "db")},
                          "вывод задач и команды перед запуском приходит через очередь файлов")
 
     def test_foreign_project_is_skipped(self):
         out = ("a" * 12 + "\tshop\tapp\tFalse\t/srv/apps/shop\n" + "b" * 12 + "\tshop\tdb\tFalse\t/home/u/shop\n"
                + "c" * 12 + "\tshop\tbot\tFalse\t\n" + "d" * 12 + "\tshop\tapp\tFalse\n")
-        self.assertEqual(logs.parse_ps(out), {"a" * 12: ("shop", "app")},
+        self.assertEqual(logs.parse_ps(out), {"a" * 12: ("shop", "")},
                          "проект с тем же именем из другой папки человек поднял сам — его вывод не наш")
 
     def test_spool(self):

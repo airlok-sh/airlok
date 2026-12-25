@@ -152,25 +152,144 @@ tls_listen() {
 	fi
 }
 
-# app_tail ЛОГ показывает последние строки упавшего приложения (compose задаёт сам рецепт) и печатает,
+# app_tail ЛОГ [СЛУЖБА…] показывает последние строки упавшего приложения (compose задаёт сам рецепт) и печатает,
 # где их искать. В строгом режиме они остаются только в файле на сервере: вывод рецепта уходит
 # в дашборд, а в выводе приложений бывают адреса баз с паролями.
 app_tail() {
+	local services=("${@:2}")
+	((${#services[@]})) || services=(app)
 	if strict_mode; then
 		private_log "$1"
-		compose logs --tail 30 app >>"$1" 2>&1 || true
+		compose logs --tail 30 "${services[@]}" >>"$1" 2>&1 || true
 		note "строгий режим: последние строки приложения — в $1, на сервере" >&2
 		echo "в $1 на сервере"
 		return
 	fi
-	compose logs --tail 30 app >&2 || true
+	compose logs --tail 30 "${services[@]}" >&2 || true
 	echo "в логе выше"
 }
 
-# app_reason — частые причины неудачного запуска словами. В строгом режиме вывод приложения остаётся на сервере.
+# app_reason [СЛУЖБА] — частые причины неудачного запуска словами; со службой — для приложения из compose. В строгом режиме вывод приложения
+# остаётся на сервере.
 app_reason() {
-	strict_mode || compose logs --no-log-prefix --tail 200 app 2>/dev/null | python3 "$RECIPES_DIR/container.py" why || true
+	strict_mode || compose logs --no-log-prefix --tail 200 "${1:-app}" 2>/dev/null | python3 "$RECIPES_DIR/container.py" why ${1:+compose} || true
 }
+
+# missing_env ИМЯ… — какие из этих переменных не заданы ни в дашборде, ни на сервере или заданы пустыми.
+missing_env() {
+	local name missing=()
+	for name in "$@"; do
+		grep -qsE "^${name}=['\"]?[^'\"]" "$APP_DIR/shared/panel.env" "$APP_DIR/shared/user.env" || missing+=("$name")
+	done
+	echo "${missing[*]}"
+}
+
+# release_image РЕЛИЗ — образ приложения, собранный по его Dockerfile.
+release_image() { echo "airlok-${APP_NAME}:$1"; }
+
+# drop_pulled [all] — убрать готовые образы, которые скачало приложение из compose (shared/pulled), если они больше не нужны ни
+# ему, ни соседям; all — приложение удаляют. Занятые контейнерами Docker не отдаст.
+drop_pulled() {
+	local list=$APP_DIR/shared/pulled ref used file name
+	[[ -f $list ]] || return 0
+	used=$(for file in "$APPS_ROOT"/*/shared/parts{,.prev}.json; do
+		[[ ${1:-} == all && $file == "$APP_DIR/"* || ! -f $file ]] || cat "$file"
+	done
+	# Сосед публикуется прямо сейчас: образ он уже скачал, а в parts.json ещё не записал.
+	for file in "$APPS_ROOT"/*/shared/pulled; do
+		name=${file%/shared/pulled} name=${name##*/}
+		[[ $file == "$list" || ! -f $file ]] || ! app_busy "$name" || sed 's/.*/"&"/' "$file"
+	done)
+	while IFS= read -r ref; do
+		if [[ $used == *"\"$ref\""* ]]; then
+			echo "$ref"
+		elif own_tags "$ref" "$list"; then
+			docker image rm "$ref" >/dev/null 2>&1 || true
+		fi
+	done < <(sort -u "$list") | write_if_changed "$list" 0600 || true
+}
+
+# own_tags ОБРАЗ СПИСОК — все ли имена образа из списка: вместе с точной версией Docker убрал бы и имя, которое было у владельца.
+own_tags() {
+	local tag
+	while IFS= read -r tag; do
+		[[ -z $tag ]] || grep -qxE "(docker\.io/)?(library/)?${tag//./\\.}" <(sed -E 's#^([^:]*(:[0-9]+/[^:]*)?)$#\1:latest#' "$2") || return 1
+	done < <(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$1" 2>/dev/null)
+}
+
+# probe_create АРГУМЕНТЫ… — контейнер airlok-probe-ИМЯ, чтобы заглянуть в образ: он только создаётся, но у образа без своей
+# команды Docker требует любую. Метки образа пишет автор проекта, а контейнер их перенимает: без своих Docker Compose
+# принял бы его за службу соседнего приложения.
+probe_create() {
+	docker create --name "airlok-probe-$APP_NAME" --network none --label com.docker.compose.project=airlok-probe --label com.docker.compose.service=probe \
+		--label com.docker.compose.oneoff=True --label com.docker.compose.project.working_dir=/ "$@" true >/dev/null
+}
+
+# image_users — /etc/passwd образа, на котором создан пробный контейнер.
+image_users() { docker cp "airlok-probe-$APP_NAME:/etc/passwd" - 2>/dev/null | tar -xO 2>/dev/null | head -c 1M | tr -d '\0'; }
+
+# writable_dirs — служебные папки образа, куда программы пишут при работе: nginx и Apache без них не запускаются, а
+# контейнер закрыт на запись. Они пустые и живут в памяти до перезапуска. HAS_TEMPLATES — nginx собирает себе настройки из шаблонов,
+# IMAGE_USERS — его пользователи.
+writable_dirs() {
+	local tmp probe=airlok-probe-$APP_NAME dir
+	HAS_TEMPLATES=0 IMAGE_USERS=""
+	tmp=$(mktemp -d)
+	docker rm -fv "$probe" >/dev/null 2>&1 || true
+	if probe_create "$RUN_IMAGE" 2>/dev/null; then
+		for dir in /run /var/run /var/cache /var/log /var/lib/nginx /var/lib/php; do
+			# Содержимое нужно только ради имён: большую папку до конца не читаем.
+			docker cp "$probe:$dir" - 2>/dev/null | head -c 100M >"$tmp/${dir//\//_}" || true
+		done
+		! docker cp "$probe:/etc/nginx/templates" - >/dev/null 2>&1 || HAS_TEMPLATES=1
+		IMAGE_USERS=$(image_users) || true
+		docker rm -fv "$probe" >/dev/null 2>&1 || true
+	fi
+	WRITABLE_DIRS=$(python3 "$RECIPES_DIR/container.py" writable "$tmp") || WRITABLE_DIRS=/run
+	rm -rf "$tmp"
+}
+
+# known_port — порт, который приложение слушало на самом деле, хотя рецепт ждал другой (find_port). Ожидание
+# изменилось — запомненное больше не подходит.
+known_port() {
+	local expected="" port=""
+	EXPECTED_PORT=$LISTEN_PORT PORT_SURE=""
+	read -r expected port PORT_SURE 2>/dev/null <"$APP_DIR/shared/listen" || true
+	[[ $expected != "$LISTEN_PORT" || ! $port =~ ^[0-9]+$ ]] || LISTEN_PORT=$port
+}
+
+# find_port [1] — приложение не отвечает на ожидаемом порту: смотрим, какой оно слушает, и переключаемся на него. Ошибка —
+# переключаться не на что. Порт со страницей лучше порта с ошибкой, а с единицей другой и не берём. LOCAL_PORT — порт, который приложение
+# открыло только для себя, на 127.0.0.1.
+find_port() {
+	local pid ip port scope ports=() code found=""
+	read -r pid ip < <(docker inspect -f '{{.State.Pid}} {{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(compose ps -aq "${SITE_SERVICE:-app}")" 2>/dev/null) || return 1
+	ip=${ip%% *}
+	[[ $pid =~ ^[1-9][0-9]*$ && -n $ip ]] || return 1
+	LOCAL_PORT=""
+	while read -r port scope; do
+		[[ $port != "$LISTEN_PORT" || $scope != any ]] || return 1
+		[[ " ${SIDE_PORTS:-} " != *" $port "* ]] || continue
+		if [[ $scope == any ]]; then ports+=("$port"); else LOCAL_PORT=$port; fi
+	done < <(python3 "$RECIPES_DIR/container.py" ports "$pid")
+	for port in "${ports[@]}"; do
+		code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${ip}:${port}/") || true
+		# Метрики отвечают на любой адрес, но сайтом не бывают.
+		[[ $code != 000 && $(curl -s --max-time 5 "http://${ip}:${port}/" | head -c 2000 | tr -d '\0') != *"# HELP "* ]] || continue
+		if [[ $code == [23]?? ]]; then
+			found=$port
+			break
+		fi
+		((${1:-0})) || found=${found:-$port}
+	done
+	[[ -n $found ]] || return 1
+	note "приложение слушает порт ${found}, а не ${LISTEN_PORT}: переключаемся на него"
+	printf '%s %s\n' "$EXPECTED_PORT" "$found" >"$APP_DIR/shared/listen"
+	LISTEN_PORT=$found
+}
+
+# Копия и перенос данных умеют только базу и папки, которые завёл сам Airlok.
+PARTS_NO_COPY="приложение запущено из compose, а данные таких приложений Airlok пока не копирует и не переносит: они в томах Docker на этом сервере"
 
 # conf_set ФАЙЛ КЛЮЧ ЗНАЧЕНИЕ — заменить или добавить KEY=value, остальное не трогать.
 # Значение проверяет вызывающий: переводов строк и мусора в файле быть не должно.
@@ -674,6 +793,15 @@ foreign_containers() {
 	local out
 	out=$(project_containers "$1") || return 1
 	awk -F'\t' -v dir="$2" 'NF && $3 != dir' <<<"$out"
+}
+
+# refuse_foreign — отказ, если в проекте Docker Compose с именем приложения есть контейнеры, которые человек поднял сам.
+refuse_foreign() {
+	local foreign
+	foreign=$(foreign_containers "$APP_NAME" "$APP_DIR") || die "Docker не ответил, какие контейнеры уже есть на сервере — причина выше"
+	[[ -n $foreign ]] || return 0
+	foreign=$(awk -F'\t' '{printf "%s%s (%s)", sep, $2, ($3 == "" ? "папка неизвестна" : "из " $3); sep = ", "}' <<<"$foreign")
+	die "на сервере уже есть проект Docker Compose ${APP_NAME}, запущенный не Airlok: ${foreign}. Создайте приложение под другим именем или уберите тот проект сами — его контейнеры Airlok не трогает"
 }
 
 # own_containers ИМЯ КАТАЛОГ — id своих контейнеров проекта, в том числе разовых контейнеров задач.

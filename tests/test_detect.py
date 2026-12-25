@@ -258,7 +258,7 @@ class DetectTest(unittest.TestCase):
             detect(project({"go.mod": "module x\n\ngo 1.28\n", "main.go": "package main\n"}))
 
     def test_unknown_project_says_why(self):
-        for name, want in (("pom.xml", "только по Dockerfile"), ("compose.yml", "только готовые образы"), ("README.md", "не удалось понять")):
+        for name, want in (("pom.xml", "только по Dockerfile"), ("compose.yml", "только готовые образы.*app\\.stack: compose"), ("README.md", "не удалось понять")):
             with self.assertRaisesRegex(DetectError, want):
                 detect(project({name: "services: {db: {image: mysql}}\n"}))
         with self.assertRaisesRegex(DetectError, "на PHP .* только по Dockerfile"):
@@ -334,8 +334,9 @@ class DockerfileTest(unittest.TestCase):
     GO = {"go.mod": "module x\n", "main.go": "package main\n"}
 
     def setUp(self):
-        os.environ.pop("AIRLOK_KEEP_BUILD", None)
-        self.addCleanup(os.environ.pop, "AIRLOK_KEEP_BUILD", None)
+        # Приложение, которое уже работает по Dockerfile: новые из compose запускаются целиком (test_parts.py).
+        os.environ["AIRLOK_BUILT_AS"] = "docker"
+        self.addCleanup(os.environ.pop, "AIRLOK_BUILT_AS", None)
 
     def test_dockerfile_wins_over_files(self):
         values = parse(None, project({**self.GO, "Dockerfile": "FROM scratch\n"}))
@@ -347,7 +348,7 @@ class DockerfileTest(unittest.TestCase):
         self.assertEqual(values["APP_STACK"], "go")
 
     def test_running_app_keeps_its_build(self):
-        os.environ["AIRLOK_KEEP_BUILD"] = "1"
+        os.environ["AIRLOK_BUILT_AS"] = "files"
         root = project({**self.GO, "Dockerfile": "FROM scratch\n"})
         self.assertEqual(parse(None, root)["APP_STACK"], "go", "Dockerfile мог лежать в проекте давно и не быть рабочим")
         values = parse({"version": 1, "build": {"dockerfile": "Dockerfile"}}, root)
@@ -454,6 +455,35 @@ services:
         same = "services:\n  migrate: {build: .}\n  web: {build: ., ports: ['8000:8000']}\n"
         values = parse(None, project({"compose.yml": same, "Dockerfile": "FROM scratch\n"}))
         self.assertEqual(values["DOCKER_PORT"], 8000, "одна сборка у двух сервисов: берём сервис с портом")
+
+    def test_base_built_by_the_project(self):
+        """Свою базу за приложение не принимаем, а чего в чистой базе не будет, говорим."""
+        app = {"package.json": '{"scripts": {"start": "node server.js"}, "dependencies": {"express": "4"}}', "server.js": ""}
+        for image in ("mysql:8", "redis:7", "pgvector/pgvector:pg16"):
+            self.assertEqual(parse(None, project({**app, "compose.yml": "services:\n  db: {build: ./db}\n", "db/Dockerfile": f"FROM {image}\n"}))["APP_STACK"], "node", image)
+        compose = "services:\n  web: {build: .}\n  db: {build: ./db}\n"
+        for text, said in (("FROM postgres:16\nCOPY init.sql /docker-entrypoint-initdb.d/\n", "вместо сервиса db из compose.yml будет чистая база Airlok, без таблиц"), ("FROM redis:7\n", "сервис db (redis:7) из compose.yml Airlok не запускает"),
+                           ("FROM pgvector/pgvector:pg16\n", "сервис db (pgvector/pgvector:pg16) из compose.yml Airlok не запускает"), ("FROM postgres:16\n", "")):
+            values = parse({"version": 1, "app": {"stack": "docker"}}, project({"compose.yml": compose, "Dockerfile": "FROM scratch\n", "db/Dockerfile": text}))
+            self.assertIn(said, values["DOCKER_WARNINGS"])
+            self.assertEqual("Airlok" in values["DOCKER_WARNINGS"], bool(said), text)
+            self.assertEqual(values["DB_ENABLED"], int("postgres:" in text), text)
+
+    def test_services_that_are_not_bases(self):
+        docker = {"version": 1, "app": {"stack": "docker"}}
+        compose = "services:\n  app: {build: .}\n  db: {image: 'postgres:16'}\n  backup: {build: ./backup}\n"
+        for text, command in (("FROM postgres:16\nCOPY b.sh /\nCMD [\"/b.sh\"]\n", ""), ("FROM postgres:16\nCOPY b.sh /\n", ", command: /b.sh")):
+            files = {"compose.yml": compose.replace("./backup}", "./backup" + command + "}"), "Dockerfile": "FROM scratch\n", "backup/Dockerfile": text}
+            self.assertNotIn("backup", parse(docker, project(files))["DOCKER_WARNINGS"], "служба копий — не база")
+        own = "services:\n  donats: {build: ., image: 'donats:latest'}\n  redis: {image: 'redis:7'}\n"
+        warning = parse(docker, project({"compose.yml": own, "Dockerfile": "FROM scratch\n"}))["DOCKER_WARNINGS"]
+        self.assertTrue("сервис redis" in warning and "donats" not in warning, warning)
+
+    def test_tables_the_project_adds(self):
+        compose = "services:\n  web: {build: .}\n  db: {image: 'postgres:16', volumes: ['./init.sql:/docker-entrypoint-initdb.d/init.sql:ro']}\n"
+        values = parse({"version": 1, "app": {"stack": "docker"}}, project({"compose.yml": compose, "Dockerfile": "FROM scratch\n", "init.sql": ""}))
+        self.assertEqual(values["DB_ENABLED"], 1)
+        self.assertIn("вместо сервиса db из compose.yml будет чистая база Airlok", values["DOCKER_WARNINGS"])
 
     def test_compose_outside_project(self):
         for build in ("../x", "/etc", "https://github.com/a/b.git"):

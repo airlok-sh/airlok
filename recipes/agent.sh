@@ -400,7 +400,11 @@ if domain and not DOMAIN.fullmatch(domain):
     emit("bad", cid, "некорректный домен")
 # Нет поля — у дашборда нет ключа сервера или он старый: файл переменных не трогаем.
 has_env = save_env(d.get("env"))
-emit("ok", cid, "deploy", app, repo, sha, ref, root, " ".join(title.split())[:200], token, domain, has_env, git_auth)
+# Приложение переезжает: после публикации дашборд перенесёт его данные (app-data.sh import).
+moved = d.get("moved", False)
+if not isinstance(moved, bool):
+    emit("bad", cid, "поле moved должно быть true или false")
+emit("ok", cid, "deploy", app, repo, sha, ref, root, " ".join(title.split())[:200], token, domain, has_env, git_auth, "1" if moved else "0")
 '
 
 # Тело запроса к дашборду в JSON: режим progress — хвост лога и этапы идущей выкатки,
@@ -768,7 +772,7 @@ open_env() {
 }
 
 run_deploy() {
-	local id=$1 app=$2 repo=$3 sha=$4 ref=$5 root=$6 title=$7 token=$8 domain=$9 has_env=${10} git_auth=${11:-}
+	local id=$1 app=$2 repo=$3 sha=$4 ref=$5 root=$6 title=$7 token=$8 domain=$9 has_env=${10} git_auth=${11:-} moved=${12:-0}
 	local MASK_APP=$app log=$CMD_LOG stages=$STATE_DIR/command.stages subject=$STATE_DIR/command.title public=0 rc message="" streamer panel=""
 	[[ -z $token ]] && public=1
 	echo "команда ${id}: публикация ${repo}${root:+/${root}} ${sha:0:12} «${title}» как ${app}${domain:+ на ${domain}}"
@@ -789,7 +793,7 @@ run_deploy() {
 	# Токен — только в окружении дочернего процесса: в аргументах его было бы видно в ps.
 	AIRLOK_JOB_ID=$id AIRLOK_GITHUB_TOKEN=$token AIRLOK_GITHUB_PUBLIC=$public AIRLOK_GIT_AUTH=$git_auth AIRLOK_FETCH_REF=$ref \
 		AIRLOK_ROOT_DIR=$root AIRLOK_APP_NAME=$app AIRLOK_STAGE_FILE=$stages AIRLOK_BUILD_OUTPUT=1 \
-		AIRLOK_PANEL_ENV=$panel AIRLOK_APP_DOMAIN=$domain AIRLOK_TITLE_FILE=$subject \
+		AIRLOK_PANEL_ENV=$panel AIRLOK_APP_DOMAIN=$domain AIRLOK_TITLE_FILE=$subject AIRLOK_MOVED=$moved \
 		timeout --kill-after=60 "$DEPLOY_TIMEOUT" "$RECIPES_DIR/github-deploy.sh" deploy "$repo" "$sha" \
 		</dev/null >"$log" 2>&1 &
 	recipe_wait $!

@@ -1107,7 +1107,7 @@ class PrivateLogTest(unittest.TestCase):
 
     def test_recipe_closes_logs_before_writing(self):
         source = self.source("app-deploy.sh")
-        for name, first in (("deploy", "compose up"), ("build", "dockerfile_build")):
+        for name, first in (("deploy", "compose up"), ("build", "build_image")):
             func = re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.S | re.M).group(0)
             self.assertLess(func.index('private_log "$log"'), func.index(first), name)
 
@@ -1420,10 +1420,10 @@ class HandleTest(unittest.TestCase):
     def test_strict_ignores_env_from_dashboard(self):
         env = [{"name": "DATABASE_URL", "value": "v1:QUJD"}]
         strict.write_policy(strict.Policy(), self.policy)
-        self.assertRegex(self.handle(self.deploy(env=env)), r"RUN deploy .* 1\s*$")
+        self.assertRegex(self.handle(self.deploy(env=env)), r"RUN deploy .* 1  0\s*$")
         self.enable("owner/shop")
         out = self.handle(self.deploy(env=env))
-        self.assertRegex(out, r"RUN deploy .* 0\s*$", "значения могли бы увести данные приложения")
+        self.assertRegex(out, r"RUN deploy .* 0  0\s*$", "значения могли бы увести данные приложения")
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "env.json")))
         out = self.handle({"kind": "restart", "restart": {"app": "shop", "env": env}})
         self.assertRegex(out, rf"RUN restart {CID} shop 0\s*$")

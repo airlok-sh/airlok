@@ -5,9 +5,11 @@
 а это root на сервере. Поэтому разбираем его сами и собираем свой compose.yml только из известных полей. Файлы при
 разборе открываются только внутри проекта, ничего не запускается и не скачивается.
 
-    composefile.py КАТАЛОГ [СЛУЖБА_САЙТА] <ПЕРЕМЕННЫЕ.json — план в JSON; отказ — код 1 и причины, каждая на своей строке
+    composefile.py КАТАЛОГ <ЗАПРОС.json — план в JSON; отказ — код 1 и причины, каждая на своей строке
 
-Вызывать так, а не через read(): пределы памяти и времени стоят на процесс. Переменные — то, что уже задал человек; пусто — ничего.
+В запросе (пустой — тоже запрос): values — переменные, которые уже задал человек; site — какую службу он выбрал сайтом; kept — тома, которые у
+приложения уже есть; project — имя репозитория; optional — если compose в проекте только для разработки, а само приложение запускается без него, вместо плана
+ответить {"lost": [что при этом не запустится]}. Вызывать так, а не через read(): пределы памяти и времени стоят на процесс.
 """
 import hashlib
 import json
@@ -16,13 +18,15 @@ import posixpath
 import re
 import resource
 import shlex
+import signal
 import sys
 import unicodedata
 
 import yaml
 
-from dockerfile import (COMPOSE_FILES, SERVICE_IMAGES, SERVICE_NAME, DockerfileError, compose_port, inside, instructions, is_file,
-                        service_source, valid_port)
+from detect import DetectError, guess_stack, is_bot, load_package, nested_code, other_language
+from dockerfile import (ADMIN_TOOLS, COMPOSE_FILES, DATABASES, SERVICE_NAME, DockerfileError, adds_files, compose_port, inside, instructions, is_admin, is_file,
+                        is_postgres, last_base, own_base, prebuilt, service_source, valid_port)
 
 OVERRIDE_FILES = ("compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml")
 MAX_FILE = 256 << 10
@@ -51,12 +55,17 @@ URL_WITH_PASSWORD = re.compile(r"://[^/\s]*@")
 
 # Папки того, кто запускает compose. Пути дальше разбираются как обычные относительные и домашние.
 SHELL_VARS = {"PWD": ".", "HOME": "~"}
+# Эти имена занял сам Airlok, и задать их человек не может. Значение берём, только если его нет ни у человека, ни в проекте.
+PROVIDED = {"HOST": "0.0.0.0", "HOSTNAME": "0.0.0.0", "NODE_ENV": "production", "PORT": "8080"}
 
 IMAGE = re.compile(r"^[a-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 # Образы приложений на этом сервере: по такому имени или по началу номера образа чужой проект получил бы код соседа.
 LOCAL_IMAGE = re.compile(r"^(?:(?:index\.)?docker\.io/)?(?:library/)?airlok-|^(?:sha256:)?[0-9a-f]+$")
+# Реестр самого сервера или его внутренней сети: снаружи его не видно, поэтому и пароля на нём обычно нет.
+INNER_REGISTRY = re.compile(r"^(?:localhost|[^./:]+(?=:)|[^/:]+\.(?:local|localhost|internal|lan|home|corp)|127\.[0-9.]+|10\.[0-9.]+|192\.168\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+|"
+                            r"169\.254\.[0-9.]+|0\.0\.0\.0)(?::[0-9]+)?/", re.I)
 USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?$")
-SIGNAL = re.compile(r"^(?:SIG)?[A-Z0-9+]{2,10}$")
+SIGNALS = {s.name.removeprefix("SIG") for s in signal.Signals} | {str(number) for number in range(1, 65)}
 DURATION = re.compile(r"(?:[0-9]{1,9}(?:\.[0-9]{1,9})?(?:us|ms|s|m|h|d|w)){1,6}")
 SIZE = re.compile(r"([0-9]{1,15}(?:\.[0-9]{1,9})?)\s*([kmgt]?)i?b?", re.I)
 # В пути двоеточие для Docker отделяет папку от параметров, а U+0085 и U+2028 для YAML — перевод строки: «a\x85b» он прочёл бы как «a b».
@@ -65,12 +74,12 @@ YAML_BREAKS = re.compile("[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]")
 CONDITIONS = ("service_started", "service_healthy", "service_completed_successfully")
 
 # Права, которые Docker и так даёт контейнерам. Больше не даём никому, а готовым образам оставляем только нужные, чтобы
-# сменить владельца своих файлов, уйти из root и занять порт 80.
+# сменить владельца своих файлов, уйти из root (Redis 8 при этом ещё и отказывается от прав, на что нужно SETPCAP) и занять порт 80.
 DEFAULT_CAPS = {"AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP",
                 "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"}
 # Просят для скорости; без них программы обычно работают.
 OPTIONAL_CAPS = {"IPC_LOCK", "SYS_NICE", "SYS_RESOURCE"}
-IMAGE_CAPS = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID"]
+IMAGE_CAPS = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "NET_BIND_SERVICE", "SETGID", "SETPCAP", "SETUID"]
 
 # Поле → чего просит проект. Любое непустое значение — отказ.
 FORBIDDEN = {
@@ -112,12 +121,35 @@ EMPTY_FILES = {".gitkeep", ".keep", ".gitignore", ".dockerignore", "README.md", 
 DEPENDENCIES = re.compile(r"/(?:node_modules|\.venv|venv|vendor|\.next|\.nuxt)$")
 CODE_FILES = re.compile(r"\.(?:c|cc|conf|cpp|cs|css|ex|exs|go|html?|java|jsx?|kt|lua|mjs|php|pl|py|rb|rs|scala|sh|sql|svelte|tsx?|vue)$", re.I)
 
-DATABASES = SERVICE_IMAGES + ("postgres", "postgis", "memcached", "zookeeper", "etcd", "nats", "mssql", "azure-sql", "cassandra", "influxdb")
-ADMIN_TOOLS = ("adminer", "pgadmin", "phpmyadmin", "mongo-express", "redis-commander", "redisinsight", "mailhog", "mailpit", "maildev", "mailcatcher")
-SITE_NAME = re.compile(r"(?:^|[-_.])(?:web|www|front|frontend|client|ui|nginx|proxy|gateway|site|portal|dashboard|control-center|grafana|kibana)(?:$|[-_.\d])")
-INNER_NAME = re.compile(r"(?:^|[-_.])(?:api|backend|worker|broker|queue|jobs?|scheduler|cron|migrat\w*|connect|registry|exporter)(?:$|[-_.\d])")
-# HTTPS внутри проекта, SSH и отладчики: страницу человек увидит не на них.
-SIDE_PORTS = {22, 443, 2345, 4443, 5005, 5858, 8443, 9229, 9230}
+# Тоже базы, но отвечают они по HTTP, и без приложения рядом сайтом бывают сами.
+STORES = ("arangodb", "chroma", "couchdb", "meilisearch", "milvus", "neo4j", "opensearch", "qdrant", "surrealdb", "typesense", "weaviate")
+# Помощники приложения: рядом с кодом человека сайт — не они, а его приложение.
+HELPERS = re.compile(r"(?:^|[/-])(?:alertmanager|alloy|browserless|cadvisor|clamav|consul|exporter|filebeat|fluent-?bit|fluentd|flower|flyway|gotenberg|grafana|imgproxy|jaeger|keycloak|kibana|"
+                     r"liquibase|localstack|logstash|loki|metabase|minio|ollama|otel|prometheus|redoc|selenium|swagger-ui|tempo|temporalio|tika|vault|zipkin)(?=[-:@/]|$)")
+PROXIES = re.compile(r"(?:^|[/-])(?:nginx|caddy|httpd|haproxy|traefik|openresty)(?=[-:@]|$)")
+# Образы, в которых запускают код из папки проекта.
+RUNTIMES = re.compile(r"(?:^|[/-])(?:node|bun|deno|python|php|ruby|golang|rust|elixir|perl|openjdk|eclipse-temurin|amazoncorretto|maven|gradle|composer|frankenphp|"
+                      r"tomcat|nginx|httpd|caddy|openresty)(?=[-:@]|$)")
+# Так запускают разработку: зависимости ставятся на ходу, код перечитывается с диска. Второе на сервере тоже работает, только медленнее.
+DEV_COMMAND = re.compile(r"\b(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?(?:i|ci|install|dev|develop|watch|start:dev|start-watch)\b|\b(?:pip3?|composer|bundle)\s+install\b|"
+                         r"\b(?:next|nuxt|vite|astro|ng)\s+(?:dev|serve)\b|\b(?:ts-node-dev|air)\b|\bgo\s+run\b")
+RELOAD_COMMAND = re.compile(r"\b(?:nodemon|runserver)\b|--(?:reload|watch|debug)\b")
+# Команда ставит зависимости в саму папку проекта.
+INSTALL_HERE = re.compile(r"\b(?:npm|pnpm|bun)\s+(?:i|ci|install)\b(?![^&;|\"']*\s(?:-g|--global)\b)|\byarn(?:\s+install)?\s*(?:$|[&;|\"'])|\bcomposer\s+install\b")
+# Образы, которые без команды ничего не запускают.
+BARE_IMAGES = re.compile(r"(?:^|/)(?:python|node|ruby|golang|rust|elixir|openjdk|eclipse-temurin|alpine|debian|ubuntu|busybox|bun|deno)(?=[:@]|$)")
+SITE_NAME = re.compile(r"(?:^|[-_.])(?:web|www|front|frontend|client|ui|nginx|proxy|gateway|site|portal|dashboard|control-center|grafana|kibana|react|vue|next|nextjs|nuxt|angular|"
+                       r"svelte|sveltekit|streamlit)(?:$|[-_.\d])")
+INNER_NAME = re.compile(r"(?:^|[-_.])(?:api|backend|worker|broker|queue|jobs?|scheduler|cron|migrat\w*|connect|registry|exporter|celery|beat|flower|bot|parser|scraper|ml|"
+                        r"socket|websocket|ws)(?:$|[-_.\d])")
+# Так называют и весь сайт, и его серверную часть.
+SERVER_NAME = re.compile(r"(?:^|[-_.])(?:server|django|flask|fastapi|express|laravel)(?:$|[-_.\d])")
+# Панель рядом с сайтом — не он сам.
+PANEL_NAME = re.compile(r"(?:^|[-_.])(?:admin|dashboard|control-center|grafana|kibana)(?:$|[-_.\d])")
+# HTTPS внутри проекта, SSH, gRPC и отладчики: страницу человек увидит не на них.
+SIDE_PORTS = {22, 443, 2345, 4443, 5005, 5858, 8443, 9229, 9230, 50051}
+# Порты баз и очередей: страниц на них не бывает, как бы ни назывался образ.
+DATA_PORTS = {1433, 2181, 3306, 5432, 5672, 6379, 9042, 9092, 11211, 27017}
 
 
 class ComposeError(Exception):
@@ -194,7 +226,7 @@ class Report:
     """Что нашлось при разборе: причины отказа и предупреждения, без повторов. secrets — значения, которым в тексте не место."""
 
     def __init__(self, secrets=()):
-        self.problems, self.notes, self.secrets = [], [], secrets
+        self.problems, self.notes, self.secrets = [], [], list(secrets)
 
     def problem(self, text):
         self.add(self.problems, text)
@@ -212,26 +244,48 @@ class Report:
             texts.append(text)
 
 
+def private(values, everything=False):
+    """Что из значений переменных не показывать в сообщениях: целиком и по частям, на которые их режет разбор. everything — не только секреты:
+    человек мог назвать переменную как угодно."""
+    found = set()
+    for name, value in values.items():
+        secret = bool(SECRET_NAME.search(name))
+        pieces = {value, plain(value), *re.split(r"[:=\s]+", value)}
+        if URL_WITH_PASSWORD.search(value):
+            found |= {value, value.partition("://")[2].rpartition("@")[0].partition(":")[2]}
+        found |= {piece for piece in pieces if len(piece) > (3 if secret else 11 if everything else MAX_VALUE)}
+    return sorted((text for text in found if len(text) > 3), key=len, reverse=True)
+
+
 class Variables:
     """Значения ${ИМЯ} и список тех, о которых надо спросить человека. values — что он уже задал, defaults — из .env проекта."""
 
     def __init__(self, values, defaults):
-        self.values, self.defaults, self.used = values, defaults, {}
+        self.values, self.defaults, self.used, self.taken = values, defaults, {}, set()
+
+    def given(self, name):
+        """Что задал человек, или None. Помним, что его значение пригодилось."""
+        if name in self.values:
+            self.taken.add(name)
+        return self.values.get(name)
 
     def get(self, name, fallback=None, required=False):
         """Значение или None, если его нигде нет. fallback — значение по умолчанию из самого compose.yml."""
-        known = self.values.get(name)
+        known = self.given(name)
         default = self.defaults.get(name)
         if default is not None and is_placeholder(default):
             default = None
+        if default is None and not fallback:
+            default = PROVIDED.get(name)
         value = known if known is not None else default if default is not None else fallback
         seen = self.seen(name)
         seen["default"] = seen["default"] or (default if default is not None else fallback) or ""
         seen["missing"] = seen["missing"] or value is None or (required and not value)
+        seen["required"] = seen["required"] or required
         return value
 
     def seen(self, name):
-        return self.used.setdefault(name, {"name": name, "default": "", "missing": False, "hint": False, "secret": bool(SECRET_NAME.search(name))})
+        return self.used.setdefault(name, {"name": name, "default": "", "missing": False, "required": False, "hint": False, "secret": bool(SECRET_NAME.search(name))})
 
     def from_file(self, name, text):
         """Значение из env_file. Пустое автор мог оставить нарочно: службе оно не мешает, но человеку подскажем."""
@@ -244,8 +298,8 @@ class Variables:
 class Files:
     """Файлы проекта. Каждый открываем один раз, сколько бы раз на него ни сослались, и только внутри проекта."""
 
-    def __init__(self, root):
-        self.root, self.known, self.left = os.path.realpath(root), {}, MAX_READ
+    def __init__(self, root, kept=()):
+        self.root, self.known, self.left, self.kept = os.path.realpath(root), {}, MAX_READ, set(kept)
 
     def once(self, kind, name, find):
         if (kind, name) not in self.known:
@@ -480,20 +534,42 @@ def words(value):
     return value or []
 
 
-def environment(value, variables):
-    """Переменные службы. KEY без значения compose берёт из окружения — значит, его должен задать человек."""
+def entries(value):
+    """Пары из записи словарём или списком «KEY=value»; None — значения нет."""
     if isinstance(value, dict):
-        items = list(value.items())
-    else:
-        items = [(key, text if sep else None) for key, sep, text in (text_of(item).partition("=") for item in as_list(value))]
-    found = {}
-    for key, text in items:
+        return list(value.items())
+    return [(key, text if sep else None) for key, sep, text in (text_of(item).partition("=") for item in as_list(value))]
+
+
+def environment(value, variables, raw=None):
+    """Переменные службы. KEY без значения compose берёт из окружения — значит, его должен задать человек. То, что он задал под тем же
+    именем, важнее записанного в файле: иначе переменная из дашборда молча не действовала бы. raw — та же запись до подстановки."""
+    found, written = {}, dict(entries(raw))
+    for key, text in entries(value):
         if not ENV_KEY.fullmatch(key):
             raise Unclear(f"имя переменной «{key}» недопустимо")
-        text = variables.get(key) if text is None and VAR_NAME.fullmatch(key) else text
+        if text is None and VAR_NAME.fullmatch(key):
+            text = variables.get(key)
+        own = variables.given(key)
+        # «SERVER_NAME: ${SERVER_NAME}, php:80»: значение человека в строке уже есть, остальное — от автора.
+        if own is not None and not re.search(rf"\$\{{?{re.escape(key)}(?![A-Za-z0-9_])", str(written.get(key))):
+            text = own
         if text is not None:
             found[key] = text_of(text)
     return found
+
+
+def build_args(value, variables):
+    """Аргументы сборки и имена тех, в которых есть значения человека. Без значения и без ответа человека аргумент не передаём: сработает
+    умолчание из Dockerfile."""
+    found = {}
+    for key, text in entries(value):
+        own = variables.given(key)
+        text = own if own is not None else variables.defaults.get(key) if text is None else text
+        # Этот аргумент заменил бы сборщик Docker чужой программой.
+        if text is not None and key != "BUILDKIT_SYNTAX":
+            found[key] = text_of(text)
+    return {"args": found, "private": sorted(key for key, text in found.items() if any(value in text for value in variables.values.values() if len(value) > 3))}
 
 
 def published(service, say):
@@ -515,6 +591,10 @@ def published(service, say):
     return found
 
 
+# Проверки запускает сам Docker, вне пределов приложения: слишком частые заняли бы процессор всего сервера.
+OFTEN = {"interval": 5, "start_interval": 1}
+
+
 def healthcheck(value, say):
     if not value:
         return None
@@ -527,8 +607,9 @@ def healthcheck(value, say):
         if check["test"][0] not in ("CMD", "CMD-SHELL"):
             say.problem("healthcheck.test не разобрать: список начинается с CMD или CMD-SHELL")
     for key in ("interval", "timeout", "start_period", "start_interval"):
-        if 0 < seconds(value.get(key)) <= 86400:
-            check[key] = text_of(value[key])
+        every = seconds(value.get(key))
+        if 0 < every <= 86400:
+            check[key] = text_of(value[key]) if every >= OFTEN.get(key, 0) else f"{OFTEN[key]}s"
     if re.fullmatch(r"[0-9]{1,4}", text_of(value.get("retries"))):
         check["retries"] = int(value["retries"])
     return check or None
@@ -586,7 +667,10 @@ def bind(files, source, target, read_only, build, say):
         return project
     inner = files.inner(path) if os.path.isdir(full) else []
     if not inner:
-        return volume
+        return {**volume, "empty": True}
+    if not read_only and volume["name"] in files.kept:
+        # Приложение уже хранит здесь своё: файл, который в этой папке появился в проекте, не повод подменить данные кодом.
+        return {**volume, "seed": path}
     whole = build is not None and (not path or build["context"] == path or build["context"].startswith(path + "/"))
     if whole and files.copies_code(build["dockerfile"]):
         say.note("код берём из собранного образа, а не из папки проекта, как при разработке")
@@ -597,6 +681,29 @@ def bind(files, source, target, read_only, build, say):
         return project
     say.note(f"папка {path} — данные приложения: при первой публикации скопируем её из проекта, дальше её меняет только приложение")
     return {**volume, "seed": path}
+
+
+def installs_here(files, service, found):
+    """Ставит ли служба зависимости в подключённую папку проекта: записать туда она не сможет."""
+    command = " ".join(text_of(word) for key in ("entrypoint", "command") for word in as_list(service.get(key)))
+    install = INSTALL_HERE.search(command)
+    if install is None:
+        return False
+    folder = text_of(service.get("working_dir"))
+    for target in re.findall(r"\bcd\s+([^\s&;|\"']+)", command[:install.start()]):
+        folder = posixpath.join(folder, target)
+    folder = posixpath.normpath(folder) + "/" if folder.startswith("/") else ""
+    # Где работает команда, не сказано — значит, скорее всего, в папке с кодом.
+    return any(m["type"] == "project" and (not folder or folder.startswith(m["target"].rstrip("/") + "/")) and any(
+        files.text(posixpath.join(m["source"], name)) is not None for name in ("package.json", "composer.json")) for m in found)
+
+
+def runs_dev_server(files, service, build):
+    command = " ".join(text_of(word) for key in ("entrypoint", "command") for word in as_list(service.get(key)))
+    if not command and build and build["dockerfile"] is not None:
+        # В CMD слова бывают и списком: ["npm", "run", "dev"].
+        command = "\n".join(re.sub(r"[\[\]\",]+", " ", body) for name, body, _ in instructions((files.text(build["dockerfile"]) or "").splitlines(keepends=True)) if name in ("CMD", "ENTRYPOINT"))
+    return DEV_COMMAND.search(command) is not None
 
 
 def mounts(files, name, service, build, volumes, say):
@@ -638,7 +745,7 @@ def mounts(files, name, service, build, volumes, say):
             say.problem(volumes[source])
         else:
             # Том автора «dir-data» не должен совпасть с томом, который мы завели вместо папки ./data.
-            own = volume_name("vol", source) if source.startswith(("dir-", "anon-", "vol-")) else source
+            own = volume_name("vol", source) if source.startswith(("dir-", "anon-", "vol-", "deps-")) else source
             found.append({"type": "volume", "name": own, "target": clean, "read_only": read_only})
     for item in as_list(service.get("tmpfs")):
         path, _, options = text_of(item).partition(":")
@@ -647,8 +754,10 @@ def mounts(files, name, service, build, volumes, say):
             found.append({"type": "tmpfs", "target": clean_path(path), "size_mb": megabytes(size)})
         else:
             say.problem(f"tmpfs «{path}»: нужен полный путь внутри контейнера")
-    # Код из папки проекта не подключили — и зависимости в образе прятать не от чего.
-    covered = tuple(mount["target"].rstrip("/") + "/" for mount in skipped)
+    if build is None and installs_here(files, service, found):
+        say.problem("команда ставит зависимости в папку проекта, а у службы она только для чтения: добавьте Dockerfile, в котором они ставятся при сборке, и build вместо image")
+    # Код из папки проекта не подключили — и зависимости в образе прятать не от чего. Но сервер разработки, например Vite, пишет прямо в них.
+    covered = () if runs_dev_server(files, service, build) else tuple(mount["target"].rstrip("/") + "/" for mount in skipped)
     return [mount for mount in found if not (mount["type"] == "anonymous" and covered and mount["target"].startswith(covered))]
 
 
@@ -768,10 +877,34 @@ def resources(service, part):
 
 
 def restart_of(service):
-    """«no» в YAML — это False. Без указания служба должна подниматься и после перезагрузки сервера."""
+    """Перезапуск, как его описал автор; "" — не сказано. «no» в YAML — это False."""
     value = service.get("restart")
     text = "no" if value is False else text_of(value)
-    return text if text == "no" or re.fullmatch(r"on-failure(:\d{1,3})?", text) else "unless-stopped"
+    policy = service["deploy"].get("restart_policy") if isinstance(service.get("deploy"), dict) else None
+    if isinstance(policy, dict):
+        tries = text_of(policy.get("max_attempts"))
+        text = {"none": "no", "on-failure": "on-failure" + (f":{tries}" if re.fullmatch(r"[1-9]\d{0,2}", tries) else "")}.get(text_of(policy.get("condition")), "always")
+    return text if text in ("", "no") or re.fullmatch(r"on-failure(:\d{1,3})?", text) else "unless-stopped"
+
+
+def set_restarts(services, site):
+    """Кого поднимать снова. У Docker без указания — никого, но приложение должно пережить и сбой, и перезагрузку сервера. Разовая служба
+    (миграции, начальные данные) при этом не должна ходить по кругу: закончила с кодом 0 — больше не запускаем."""
+    awaited = {name for s in services.values() for name, condition in s["depends_on"].items() if condition == CONDITIONS[2]}
+    for name, service in services.items():
+        policy = service["restart"]
+        service["once"] = name in awaited or policy == "no"
+        if site and name == site["service"]:
+            service["once"] = False
+            policy = policy if policy not in ("", "no") else "unless-stopped"
+        elif name in awaited:
+            # База в новом томе отвечает не сразу, и первые попытки часто мимо. Девять — почти минута: паузу между ними Docker удваивает.
+            policy = policy if policy == "no" or policy.startswith("on-failure:") else "on-failure:9"
+        elif not policy:
+            health = service["healthcheck"] or {}
+            serves = service["ports"] or service["port"] or health and not health.get("disable") or is_database(service)
+            policy = "unless-stopped" if serves else "on-failure"
+        service["restart"] = policy
 
 
 def depends(value, names):
@@ -797,7 +930,8 @@ def aliases(service, names):
 
 
 def env_files(files, value, variables, say):
-    """Переменные из env_file. Настоящего файла в репозитории обычно нет: берём образец, а пустые и «change-me» спросим."""
+    """Переменные из env_file. Настоящего файла в репозитории обычно нет: берём образец, а пустые и «change-me» спросим. Вместо такого
+    файла у человека — переменные приложения, поэтому служба получает их все."""
     found, done = {}, set()
     for item in as_list(value):
         path = text_of(item.get("path") if isinstance(item, dict) else item)
@@ -809,15 +943,18 @@ def env_files(files, value, variables, say):
             continue
         done.add(files.real(clean))
         values, example = files.env(clean)
+        own = {key: variables.given(key) for key in variables.values} if values is None or example else {}
         if values is None:
-            if not isinstance(item, dict) or is_set(item.get("required", True)):
+            if not own and (not isinstance(item, dict) or is_set(item.get("required", True))):
                 say.note(f"файла {clean} в проекте нет: переменные из него задайте сами")
+            found.update(own)
             continue
         for key, text in values.items():
             if VAR_NAME.fullmatch(key) and (example or is_placeholder(text) or key in variables.values):
                 text = variables.from_file(key, text)
             if text is not None:
                 found[key] = text
+        found.update(own)
     return found
 
 
@@ -835,7 +972,8 @@ def service_of(files, compose, name, raw, context):
     if service.get("build") is not None:
         try:
             source = service_source(files.root, compose, name, service)
-            build = {"context": files.real(source["context"]), "dockerfile": files.real(source["dockerfile"]), "target": source["target"], "args": source["args"]}
+            build = {"context": files.real(source["context"]), "dockerfile": files.real(source["dockerfile"]), "target": source["target"],
+                     **build_args(service["build"].get("args") if isinstance(service["build"], dict) else None, variables)}
             if None in build.values():
                 raise Unclear("папка сборки или Dockerfile — вне проекта")
             if build["target"] and not SERVICE_NAME.fullmatch(build["target"]) or not all(ENV_KEY.fullmatch(key) for key in build["args"]):
@@ -845,16 +983,20 @@ def service_of(files, compose, name, raw, context):
     image = text_of(service.get("image"))
     if service.get("build") is None and (not IMAGE.fullmatch(image) or LOCAL_IMAGE.match(image)):
         say.problem(f"образ «{image}» недопустим" if image else "нет ни image, ни build: запускать нечего")
+    elif service.get("build") is None and INNER_REGISTRY.match(image):
+        say.problem(f"образ {image} лежит в реестре этого сервера или его сети: чужому проекту он недоступен. Соберите его из кода (build) или положите в публичный реестр")
     for host in as_list(service.get("extra_hosts") if not isinstance(service.get("extra_hosts"), dict) else list(service["extra_hosts"])):
         say.note(f"имя {re.split('[:=]', text_of(host))[0]} из extra_hosts не подключаем")
-    env = {**env_files(files, service.get("env_file"), variables, say), **environment(service.get("environment"), variables)}
+    env = {**env_files(files, service.get("env_file"), variables, say), **environment(service.get("environment"), variables, raw.get("environment"))}
+    ask_password(image or base_image(files, build), env, raw.get("environment"), variables)
+    ask_redis_password(service.get("command"), raw.get("command"), variables)
     user = text_of(service.get("user"))
     if user and not USER.fullmatch(user):
         say.problem(f"пользователь «{user}» недопустим")
     health = healthcheck(service.get("healthcheck"), say)
     grace = min(int(seconds(service.get("stop_grace_period"))), 120)
     result = {
-        "build": build, "image": "" if service.get("build") is not None else image,
+        "build": build, "image": "" if service.get("build") is not None else image, "base": base_image(files, build),
         "command": words(service.get("command")), "entrypoint": words(service.get("entrypoint")), "environment": env,
         "depends_on": depends(service.get("depends_on"), context["names"]), "aliases": aliases(service, context["names"]),
         "mounts": mounts(files, name, service, build, context["volumes"], say),
@@ -867,7 +1009,7 @@ def service_of(files, compose, name, raw, context):
         "offline": text_of(service.get("network_mode")) == "none", "memory_mb": megabytes(service.get("mem_limit")) or megabytes(resources(service, "limits").get("memory")),
         "shm_mb": min(megabytes(service.get("shm_size")), 1024),
         "hostname": text_of(service.get("hostname")) if SERVICE_NAME.fullmatch(text_of(service.get("hostname"))) else "",
-        "stop_signal": text_of(service.get("stop_signal")) if SIGNAL.fullmatch(text_of(service.get("stop_signal"))) else "",
+        "stop_signal": text_of(service.get("stop_signal")) if text_of(service.get("stop_signal")).removeprefix("SIG") in SIGNALS else "",
         "stop_grace_period": f"{grace}s" if grace else "",
         "nofile": nofile(service.get("ulimits"), say),
     }
@@ -880,6 +1022,40 @@ def service_of(files, compose, name, raw, context):
             if alias and SERVICE_NAME.fullmatch(alias):
                 context["links"].append((target, alias))
     return result
+
+
+# Без пароля такая база не запустится или не заведёт пользователя: чем его задают, чем разрешают пустой и с каким именем он нужен (пусто — всегда).
+MYSQL = ("mysql", "mariadb", "percona")
+BASE_PASSWORDS = ((("postgres", "postgis", "pgvector", "timescale"), ("POSTGRES_PASSWORD",), ("POSTGRES_HOST_AUTH_METHOD",), ()),
+                  (MYSQL, ("MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"),
+                   ("MYSQL_ALLOW_EMPTY_PASSWORD", "MYSQL_RANDOM_ROOT_PASSWORD", "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD", "MARIADB_RANDOM_ROOT_PASSWORD"), ()),
+                  (MYSQL, ("MYSQL_PASSWORD", "MARIADB_PASSWORD"), ("MARIADB_PASSWORD_HASH",), ("MYSQL_USER", "MARIADB_USER")),
+                  (("mongo",), ("MONGO_INITDB_ROOT_PASSWORD",), (), ("MONGO_INITDB_ROOT_USERNAME",)))
+
+
+def ask_password(image, env, raw, variables):
+    """В образце .env пароль базы часто оставляют пустым: его спросим."""
+    for words_, names, instead, users in BASE_PASSWORDS:
+        if not any(word in image.lower() for word in words_) or is_admin(image) or any(env.get(name) for name in (*names, *(f"{n}_FILE" for n in names), *instead)):
+            continue
+        if users and not any(env.get(name) for name in users):
+            continue
+        name = next((name for name in names if name in env), "")
+        written = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)(?::?-)?\}?", text_of(dict(entries(raw)).get(name) or f"${{{name}}}"))
+        if name and written:
+            variables.seen(written[1]).update(missing=True, required=True)
+
+
+def ask_redis_password(command, raw, variables):
+    """redis-server --requirepass ${REDIS_PASSWORD}: с пустым значением и без кавычек Redis не запустится."""
+    written = re.search(r"--requirepass\s+\$\{?([A-Za-z_][A-Za-z0-9_]*)", raw) if isinstance(raw, str) and isinstance(command, str) else None
+    if written and re.search(r"--requirepass\s*(?:$|--)", command):
+        variables.seen(written[1]).update(missing=True, required=True)
+
+
+def base_image(files, build):
+    """На чём собран последний этап Dockerfile; "" — не из него или не узнать."""
+    return last_base(files.text(build["dockerfile"]) or "") if build and build["dockerfile"] is not None else ""
 
 
 def label_names(service):
@@ -904,9 +1080,9 @@ def copies(service):
     return text_of(service.get("scale") if replicas is None else replicas)
 
 
-def skipped(service):
-    """Почему службу не запускаем вовсе; "" — запускаем."""
-    if as_list(service.get("profiles")):
+def skipped(service, profiles):
+    """Почему службу не запускаем вовсе; "" — запускаем. profiles — что автор включил сам (COMPOSE_PROFILES)."""
+    if as_list(service.get("profiles")) and not profiles & {"*", *map(text_of, as_list(service["profiles"]))}:
         return "включается только по запросу (profiles)"
     if copies(service) == "0":
         return "выключена автором (0 копий)"
@@ -916,35 +1092,82 @@ def skipped(service):
     return ""
 
 
-def site_score(name, service, order):
-    """Чем больше, тем вероятнее, что люди открывают именно эту службу."""
+def is_database(service):
+    """База или очередь: готовая или собранная из такого же образа."""
+    image = (service["image"] or service["base"]).lower()
+    return not is_admin(image) and any(word in image for word in DATABASES)
+
+
+def keeps_data(image):
+    """Образ базы, очереди или поиска: файлы у каждой его версии свои."""
+    return not is_admin(image) and any(word in image.lower() for word in (*DATABASES, *STORES))
+
+
+def is_helper(image):
+    return HELPERS.search(image) is not None or any(word in image for word in STORES)
+
+
+def site_label(name):
+    """Что говорит имя службы: 2 — сайт, 0 — внутренняя часть, 1 — ничего."""
+    return 2 if SITE_NAME.search(name.lower()) else 0 if INNER_NAME.search(name.lower()) else 1
+
+
+def site_score(name, services, order):
+    """Чем больше, тем вероятнее, что люди открывают именно эту службу. Первое — годится ли она в сайты вообще."""
+    service = services[name]
     image = service["image"].lower()
-    base = any(word in image for word in DATABASES)
-    label = 2 if SITE_NAME.search(name.lower()) else 0 if INNER_NAME.search(name.lower()) else 1
+    built = {other for other, s in services.items() if s["build"] and not is_database(s)}
+    helper, admin, label = is_helper(image), is_admin(image), site_label(name)
+    if label == 1 and SERVER_NAME.search(name.lower()) and any(
+            site_label(other) == 2 and services[other]["ports"] and not PANEL_NAME.search(other.lower()) for other in built):
+        label = 0  # рядом свой frontend, значит, это его серверная часть
+    # Готовый nginx перед приложением — его вход, а сам по себе — просто ещё одна служба. Из кода могли собрать и одну внутреннюю часть.
+    front = label == 2 and all(site_label(other) == 0 or SERVER_NAME.search(other.lower()) for other in built)
+    own = 2 if PROXIES.search(image) and built & set(service["depends_on"]) else 1 if name in built or PROXIES.search(image) or front else 0
     hosts = {host for host, _ in service["ports"]}
-    return (not base, service["traefik"], bool(service["ports"]), not any(tool in image for tool in ADMIN_TOOLS), label, 80 in hosts, -order)
+    # Своё приложение часто называет порт только соседям (expose), и чужой образ с открытым портом рядом с ним — не сайт.
+    shown = bool(service["ports"]) and (own > 0 or not built)
+    # 80-й порт сервера автор отдаёт тому, что открывают первым, но имя «frontend» говорит больше, чем порт у «backend».
+    rank = ((2, 4, 5) if 80 in hosts else (0, 1, 3))[label]
+    waited = name in built and any(name in services[other]["depends_on"] and services[other]["ports"] for other in built)
+    return (not is_database(service) and not (built and (helper or admin)), not helper, service["traefik"], shown, not admin, own, rank, not waited,
+            not SERVER_NAME.search(name.lower()), -order)
 
 
 def site_port(service):
-    """Порт страницы: сначала тот, что автор открыл на 80, отладочные и HTTPS — в последнюю очередь."""
+    """Порт страницы: сначала тот, что автор открыл на 80, отладочные и HTTPS — в последнюю очередь; 0 — такого нет."""
     if service["traefik"] and service["port"]:
         return service["port"]
-    ports = sorted(enumerate(service["ports"]), key=lambda item: (item[1][1] in SIDE_PORTS, item[1][0] != 80, item[0]))
-    return ports[0][1][1] if ports else service["port"]
+    ports = sorted(((i, host, port) for i, (host, port) in enumerate(service["ports"]) if port not in DATA_PORTS), key=lambda p: (p[2] in SIDE_PORTS, p[1] != 80, p[0]))
+    return ports[0][2] if ports else service["port"] if service["port"] not in DATA_PORTS else 0
 
 
-def find_site(services, wanted, report):
+def is_worker(files, build):
+    """Собранная служба, которой порт никто не назвал, — бот или другая программа без сайта."""
+    try:
+        return not any(name == "EXPOSE" for name, _, _ in instructions((files.text(build["dockerfile"]) or "").splitlines(keepends=True))) and is_bot(files.path(build["context"]))
+    except (DetectError, OSError, *PARSE_ERRORS):
+        return False
+
+
+def find_site(files, services, wanted, report):
     """(сайт {service, port} или None, остальные службы с портами). Порт 0 — узнаем из собранного образа."""
-    scored = sorted(((site_score(name, s, i), name) for i, (name, s) in enumerate(services.items()) if site_port(s)), reverse=True)
+    scored = sorted(((site_score(name, services, i), name) for i, (name, s) in enumerate(services.items()) if site_port(s)), reverse=True)
     names = [name for score, name in scored if score[0]]
     if wanted:
         if wanted not in services:
             report.problem(f"службы {wanted} в файле нет")
             return None, []
         return {"service": wanted, "port": site_port(services[wanted])}, [n for n in names if n != wanted]
-    built = [name for name, s in services.items() if s["build"]]
-    if not names and len(built) == 1:
-        return {"service": built[0], "port": 0}, []
+    built = [name for name, s in services.items() if s["build"] and not is_database(s)]
+    if not names and built and len({json.dumps(services[name]["build"], sort_keys=True) for name in built}) == 1:
+        # Сайт и фоновые службы часто собирают из одного Dockerfile и различают командой.
+        name = min(built, key=lambda n: (bool(INNER_NAME.search(n.lower())), services[n]["command"] is not None, built.index(n)))
+        return (None, []) if is_worker(files, services[name]["build"]) else ({"service": name, "port": 0}, [])
+    if not names and built:
+        report.note(f"ни у одной службы не назван порт, поэтому сайта у приложения не будет. Если он есть, укажите его службу в airlok.yml: app.stack: compose и run.service ({', '.join(built)})")
+    if len(names) > 1:
+        report.note(f"сайтом выбрали службу {names[0]}. Если это не она, укажите в airlok.yml app.stack: compose и run.service: {', '.join(names[1:])}")
     return ({"service": names[0], "port": site_port(services[names[0]])}, names[1:]) if names else (None, [])
 
 
@@ -975,8 +1198,19 @@ def waiting_in_circle(services):
     return sorted(left)
 
 
-def shared_folders(services):
-    """Папка, в которую пишет хоть одна служба, — том для всех: иначе nginx отдавал бы файлы из кода и не видел загруженных."""
+def shared_folders(services, kept, report):
+    """Папка, в которую пишет хоть одна служба, — том для всех: иначе nginx отдавал бы файлы из кода и не видел загруженных. А пустая, в которую
+    не пишет никто, — забытая: обычно её собирают на своём компьютере и в git не кладут."""
+    page = "/usr/share/nginx/html"
+    written = {m["folder"] for s in services.values() for m in s["mounts"] if m.get("folder") and not m["read_only"] and not m["target"].startswith(page)}
+    for name, service in services.items():
+        for m in service["mounts"]:
+            if m.pop("empty", False) and m["folder"] not in written and m["name"] not in kept:
+                if m["target"].startswith(page):
+                    # Docker положил бы сюда страницу из образа, и вместо сайта открывалось бы «Welcome to nginx!».
+                    report.problem(f"{name}: папка сайта {m['folder']} в проекте пустая или её нет: добавьте в проект собранные файлы или Dockerfile, который их собирает")
+                else:
+                    report.note(f"{name}: папка {m['folder']} в проекте пустая или её нет, а пишет в неё только автор: файлы добавьте в проект")
     volumes = {m["folder"]: m for s in services.values() for m in s["mounts"] if m.get("folder")}
     for service in services.values():
         mounted = []
@@ -995,14 +1229,186 @@ def split_folders(services):
             if inner.startswith(outer.rstrip("/") + "/") and (outer in data or inner in data))
 
 
-def read(root, values=None, site=""):
+def has_code(root):
+    """Есть ли в проекте приложение, которое Airlok запустит и без compose: по Dockerfile или по файлам."""
+    try:
+        return is_file(root, "Dockerfile") or bool(guess_stack(root, load_package(root), any(
+            is_file(root, name) for name in ("requirements.txt", "pyproject.toml", "Pipfile")))[0])
+    except DetectError:
+        return True
+
+
+def around(image):
+    """Окружение приложения, а не оно само: база, её панель, почтовая заглушка, хранилище."""
+    return is_helper(image) or is_admin(image) or any(word in image for word in DATABASES)
+
+
+def folders_of(files, service):
+    """Подключения службы до разбора: (откуда, куда, папка проекта). None — это том или папка вне проекта."""
+    for item in as_list(service.get("volumes")):
+        source, target = (item.get("source"), item.get("target")) if isinstance(item, dict) else split_volume(text_of(item))[:2]
+        source = re.sub(r"^\$(?:PWD\b|\{PWD\})", ".", text_of(source))
+        yield source, text_of(target), files.real(posixpath.normpath(source).removeprefix(".")) if source.startswith(".") and not source.startswith("..") else None
+
+
+def is_code(files, folder):
+    return any(CODE_FILES.search(name) for name in files.inner(folder))
+
+
+def named(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def own_image(files, image, project):
+    """Образ самого проекта: у программ, которые ставят на свой сервер, в compose обычно он, а рядом лежат исходники."""
+    try:
+        package = text_of(json.loads(files.text("package.json") or "{}").get("name"))
+    except PARSE_ERRORS:
+        package = ""
+    base = named(image.partition("@")[0].rpartition("/")[2].partition(":")[0])
+    return any(name and (base == name or len(name) > 4 and base.startswith(name)) for name in (named(project), named(package.rpartition("/")[2])))
+
+
+def dockerfile_of(files, service):
+    """(текст Dockerfile службы или None, его этап)."""
+    build = service["build"] if isinstance(service["build"], dict) else {"context": service["build"]}
+    path = files.real(posixpath.normpath(posixpath.join(text_of(build.get("context")) or ".", text_of(build.get("dockerfile")) or "Dockerfile")))
+    return files.text(path) if path is not None else None, text_of(build.get("target")).lower()
+
+
+def image_of(files, service):
+    """Готовый образ службы или тот, на котором проект собирает свою базу; "" — из кода собирается приложение."""
+    return text_of(service.get("image")).lower() if service.get("build") is None else own_base(dockerfile_of(files, service)[0] or "")
+
+
+def builds_app(files, service):
+    return service.get("build") is not None and not image_of(files, service)
+
+
+def runs_project(files, services, project):
+    """Есть ли среди служб само приложение. Базы, почтовые заглушки и хранилища рядом с кодом — это окружение для разработки."""
+    for service in services.values():
+        image = text_of(service.get("image")).lower()
+        if builds_app(files, service) or service.get("build") is None and not around(image) and own_image(files, image, project):
+            return True
+        if RUNTIMES.search(image) and not around(image) and any(
+                folder is not None and not target.startswith(CONFIG_TARGETS) and is_code(files, folder) for _, target, folder in folders_of(files, service)):
+            return True
+    return False
+
+
+def starts_itself(files, service):
+    """Запустится ли образ без команды из compose. Своей у Dockerfile может не быть: тогда она записана только там."""
+    text, target = dockerfile_of(files, service)
+    if text is None:
+        return True
+    stages, last = {}, ""
+    for name, body, _ in instructions(text.splitlines(keepends=True)):
+        words = [word.lower() for word in body.split()[1:] if not word.startswith("--")]
+        if name == "FROM" and words:
+            if last and last == target:
+                break
+            last, before = words[2] if len(words) > 2 else f"#{len(stages)}", stages.get(words[0], not BARE_IMAGES.search(words[0]))
+            stages[last] = before
+        elif last and (name == "CMD" or name == "ENTRYPOINT" and not re.search(r"\.sh\b", body)):
+            stages[last] = True
+    return stages.get(last, True)
+
+
+def data_of(files, service):
+    """Тома и папки службы, в которых данные, а не код, настройки или зависимости. Папки, которой в проекте нет, — тоже: Docker её завёл бы."""
+    return [source for source, target, folder in folders_of(files, service) if source and not DEPENDENCIES.search(target) and (
+        folder and not os.path.isfile(files.path(folder)) and not is_code(files, folder) if folder is not None else not source.startswith("/"))]
+
+
+def replaced(files, service):
+    """Обойдётся ли приложение без этой службы: простой Postgres Airlok заводит сам, а панель к базе на сервере не нужна. Расширений и таблиц, с которыми базу
+    заводит проект, в чистой базе не было бы."""
+    image = image_of(files, service)
+    if service.get("build") is None and is_admin(image):
+        return True
+    return is_postgres({"image": image}) and "postgis" not in image and not (service.get("build") is not None and adds_files(dockerfile_of(files, service)[0]))
+
+
+def for_development(files, services):
+    """Одно приложение, запущенное как у разработчика, и рядом, может быть, Postgres: такое Airlok публикует по Dockerfile или по файлам, а
+    команда разработки на сервере чаще не работает. Другие службы сам он не запустит — тогда берём compose как есть."""
+    own = [service for service in services.values() if not replaced(files, service)]
+    if len(own) != 1:
+        return False
+    if own[0].get("build") is None:
+        return RUNTIMES.search(text_of(own[0].get("image")).lower()) is not None and has_code(files.root)
+    command = " ".join(text_of(word) for key in ("entrypoint", "command") for word in as_list(own[0].get(key)))
+    if DEV_COMMAND.search(command):
+        return starts_itself(files, own[0])
+    # Тома compose без него не подключить, а такая команда работает и на сервере.
+    return RELOAD_COMMAND.search(command) is not None and starts_itself(files, own[0]) and not data_of(files, own[0])
+
+
+def left_out(files, compose, services):
+    """Что из compose не запустится, если публиковать одно приложение. Когда его собирают по Dockerfile, о базах скажет dockerfile.py."""
+    images = {name: image_of(files, service) for name, service in services.items()}
+    others = [name for name, image in images.items() if image and not around(image) and not RUNTIMES.search(image)]
+    bases = [name for name, image in images.items() if keeps_data(image)] if all(images.values()) and not prebuilt(files.root, services) else []
+    data = dict.fromkeys(source for name, service in services.items() if not around(images[name]) for source in data_of(files, service))
+    parts = [f"{title} {', '.join(found)}" for title, found in (("служб", others + bases), ("папок и томов с данными", list(data))) if found]
+    if not parts:
+        return []
+    if not all(map(around, images.values())):
+        tips = ["Чтобы запустить его целиком, укажите в airlok.yml app.stack: compose"]
+    else:
+        # Самого приложения в файле нет: целиком он запустил бы одни базы.
+        rest = [name for name in bases if not is_postgres({"image": images[name]})]
+        tips = ["Базу Postgres даст сам Airlok: укажите в airlok.yml capabilities.database.enabled: true"] * (len(rest) < len(bases))
+        tips += [f"Для {', '.join(rest)} подключите внешний сервис и задайте его адрес в переменных приложения"] * bool(rest)
+    return [". ".join([f"{compose} не запускаем: похоже, он нужен для разработки. Без него не будет {' и '.join(parts)}", *tips])]
+
+
+def with_builds(root, services, report):
+    """Службы, которые автор описал готовым образом, хотя образ собирается из этого же проекта, — со сборкой: публикуем код человека, а не то,
+    что под этим именем лежит в реестре."""
+    built = {service["image"]: service["build"] for service in services.values() if service.get("build") is not None and isinstance(service.get("image"), str)}
+    if not any(service.get("build") is not None for service in services.values()):
+        name = prebuilt(root, services)
+        if name:
+            built = {services[name]["image"]: "."}
+            report.note(f"образ {services[name]['image']} собираем из кода проекта, а не скачиваем готовый")
+    return {name: {**service, "build": built[service["image"]]} if service.get("build") is None and isinstance(service.get("image"), str) and service["image"] in built
+            else service for name, service in services.items()}
+
+
+def missing_files(specs, used, kind, variables, report):
+    """Файлы секретов, которых в репозитории нет: их содержимое спросим у человека переменной."""
+    found = {}
+    for name in sorted(used):
+        spec = specs[name]
+        if "missing" in spec:
+            key = re.sub(r"^(?=[0-9])", "FILE_", re.sub(r"[^A-Z0-9]+", "_", name.upper()))
+            spec = {"content": variables.get(key, required=True) or ""}
+            report.note(f"{kind} {name}: файла в проекте нет, его содержимое берём из переменной {key}")
+        found[name] = spec
+    return found
+
+
+def give_rest(services, site, variables, report):
+    """Переменные человека, которых в compose.yml никто не назвал: их ждёт код проекта, поэтому отдаём его службам."""
+    rest = {name: value for name, value in variables.values.items() if name not in variables.taken}
+    names = [name for name, service in services.items() if service["build"]] or [site["service"] if site else ""]
+    if rest and names[0]:
+        for name in names:
+            services[name]["environment"] = {**rest, **services[name]["environment"]}
+        report.note(f"переменные {', '.join(sorted(rest))} в файле не названы: передали их службам {', '.join(names)}")
+
+
+def read(root, values=None, site="", optional=False, kept=(), project="", lost=None):
     """План запуска или None, если compose в проекте нет. values — переменные, которые уже задал человек, site — какую службу
-    он выбрал сайтом."""
-    files, values = Files(root), values or {}
+    он выбрал сайтом, kept — тома, которые у приложения уже есть, project — имя репозитория. optional — None и тогда, когда compose описывает не само
+    приложение, а то, что нужно ему при разработке; что при этом не запустится, допишем в lost."""
+    files, values = Files(root, kept), values or {}
     compose, document = load(files)
     if compose is None:
         return None
-    report = Report([value for name, value in values.items() if len(value) > 3 and (SECRET_NAME.search(name) or URL_WITH_PASSWORD.search(value))])
+    report = Report(private(values, everything=True))
     if document.get("include"):
         report.problem("файл собран из нескольких (include): такое пока не разбираем")
     extra = next((name for name in OVERRIDE_FILES if is_file(files.root, name)), "")
@@ -1018,20 +1424,35 @@ def read(root, values=None, site=""):
         if not SERVICE_NAME.fullmatch(name) or not isinstance(service, dict):
             raise ComposeError([f"службу «{name[:40]}» не разобрать"])
     try:
-        reasons = {name: skipped(service) for name, service in raw.items()}
+        variables = Variables(values, files.env(".env")[0] or {})
+        report.secrets += private(variables.defaults)
+        profiles = set(re.split(r"[\s,]+", values.get("COMPOSE_PROFILES", variables.defaults.get("COMPOSE_PROFILES", "")))) - {""}
+        reasons = {name: skipped(service, profiles) for name, service in raw.items()}
     except PARSE_ERRORS as e:
         raise ComposeError([f"{compose}: {broken(e)}"]) from e
     for name, reason in reasons.items():
         if reason:
             report.note(f"{name}: {reason}")
     kept = {name: service for name, service in raw.items() if not reasons[name]}
+    try:
+        if optional and (for_development(files, kept) or not runs_project(files, kept, project) and not prebuilt(files.root, kept) and (
+                has_code(files.root) or (other_language(files.root) or nested_code(files.root, {
+                    folder for service in kept.values() for _, _, folder in folders_of(files, service) if folder})) and all(
+                    service.get("build") is not None or around(text_of(service.get("image")).lower()) for service in kept.values()))):
+            if lost is not None:
+                lost += left_out(files, compose, kept)
+            return None
+        kept = with_builds(files.root, kept, report)
+        for name, service in kept.items():
+            if service.get("build") is None and is_file(files.root, "Dockerfile") and not around(text_of(service.get("image")).lower()) and own_image(
+                    files, text_of(service.get("image")).lower(), project):
+                report.note(f"{name}: запускаем готовый образ {text_of(service['image'])}, а код из репозитория не собираем, и правки в нём на сайт не попадут. "
+                            "Чтобы собирать из кода, добавьте службе build: .")
+    except PARSE_ERRORS as e:
+        raise ComposeError([f"{compose}: {broken(e)}"]) from e
     if not kept:
         raise ComposeError([f"в {compose} нечего запускать: {name}: {reason}" for name, reason in reasons.items()])
 
-    try:
-        variables = Variables(values, files.env(".env")[0] or {})
-    except Unclear as e:
-        raise ComposeError([str(e)]) from e
     context = {"variables": variables, "report": report, "budget": [MAX_NODES], "names": set(raw), "links": []}
     services = {}
     try:
@@ -1061,29 +1482,35 @@ def read(root, values=None, site=""):
     circle = waiting_in_circle(services)
     if circle:
         raise ComposeError([f"службы ждут друг друга по кругу: {', '.join(circle)}"])
-    shared_folders(services)
+    shared_folders(services, files.kept, report)
     for text in split_folders(services):
         report.note(text)
-    # Разовая служба вроде миграций должна закончиться, а не подниматься снова и снова.
-    for name in {name for s in services.values() for name, condition in s["depends_on"].items() if condition == CONDITIONS[2]}:
-        services[name]["restart"] = "no"
-    found, others = find_site(services, site, report)
+    found, others = find_site(files, services, site, report)
     if report.problems:
         raise ComposeError(report.problems)
+    set_restarts(services, found)
     closed = [f"{name}:{target}" for name, s in services.items() for _, target in s["ports"]
               if not found or (name, target) != (found["service"], found["port"])]
     if not found:
-        report.note("в файле нет службы, которую открывают в браузере: только базы и вспомогательные")
+        ready = [name for name, s in services.items() if not s["build"] and not around(s["image"].lower())]
+        report.note("службы, которую открывают в браузере, в файле нет: приложение будет фоновым, без сайта" + (
+            f". Если сайт — одна из служб {', '.join(ready)}, укажите в airlok.yml app.stack: compose, run.service и run.port" if ready else ""))
     elif closed:
         report.note(f"наружу открыт только сайт; остальные порты доступны внутри проекта по имени службы: {', '.join(dict.fromkeys(closed))}")
-    used = {ref["name"] for s in services.values() for ref in s["secrets"]}
+    secrets, configs = (missing_files(context[key], {ref["name"] for s in services.values() for ref in s[key]}, kind, variables, report)
+                        for key, kind in (("secrets", "секрет"), ("configs", "файл настроек")))
+    give_rest(services, found, variables, report)
     return {
         "file": compose, "services": services, "site": found, "site_options": others,
         "volumes": sorted({m["name"] for s in services.values() for m in s["mounts"] if m["type"] == "volume"}),
-        "secrets": {name: spec for name, spec in context["secrets"].items() if name in used},
-        "configs": {name: spec for name, spec in context["configs"].items() if any(ref["name"] == name for s in services.values() for ref in s["configs"])},
+        "secrets": secrets, "configs": configs,
         "variables": sorted(variables.used.values(), key=lambda v: (not v["missing"], v["name"])), "notes": shorten(report.notes, MAX_NOTES),
     }
+
+
+def fresh_volume(service, target, build):
+    """Том для папки, которую каждая сборка берёт из образа заново: у сборки он свой."""
+    return f"{volume_name('deps', service + target)}-{build}"
 
 
 def literal(value):
@@ -1095,17 +1522,42 @@ def literal(value):
     return [literal(v) for v in value] if isinstance(value, list) else value
 
 
+def at_home(env, home, mounts):
+    """Выбрать собранной службе HOME и подключить туда то, что автор подключил в домашнюю папку образа. Своей домашней папки у нашего пользователя нет,
+    а кэши программы пишут в неё, поэтому это /tmp; но данные из ~/.n8n должны попасть в том, а не в память."""
+    path = home["path"].rstrip("/")
+    if f"{path}/.local/bin" in home["search"]:
+        # pip install --user: программу Python нашёл бы по PATH, а её пакеты — нет.
+        env.setdefault("PYTHONUSERBASE", f"{path}/.local")
+    if "HOME" in env or not path:
+        env.setdefault("HOME", "/tmp")
+        return []
+    if any(m["type"] == "volume" and not m["read_only"] and (path == m["target"] or path.startswith(m["target"] + "/")) for m in mounts):
+        env["HOME"] = path
+        return []
+    env["HOME"] = "/tmp"
+    found = [{**m, "target": "/tmp" + m["target"][len(path):]} for m in mounts if m["target"].startswith(path + "/")]
+    # Папку по дороге к тому, например ~/.cache, Docker создал бы от root, и рядом с томом программа ничего не записала бы.
+    above = {m["target"][:i] for m in found for i in range(len("/tmp/"), len(m["target"])) if m["target"][i] == "/"}
+    return [{"type": "tmpfs", "target": folder, "size_mb": 64} for folder in sorted(above - {m["target"] for m in found})] + found
+
+
 def render(plan, app):
-    """compose.yml приложения из плана. app: name, release (папка с кодом), uid, gid, port (на 127.0.0.1), site_port, memory_mb (больше
-    одна служба не получит, сколько бы ни просил автор), images (служба → собранный образ), files (secrets/имя и configs/имя, которых нет в
-    проекте, → путь к созданному файлу). JSON — тоже YAML, и кавычки в нём не ошибутся."""
+    """compose.yml приложения из плана. app: name, release (папка с кодом), build (метка сборки), uid, gid, port (на 127.0.0.1), site_port, memory_mb
+    (больше одна служба не получит, сколько бы ни просил автор), slice (группа процессов с общим пределом), images (служба → образ), writable
+    (собранная служба → служебные папки образа, которым нужна запись), homes (она же → домашняя папка образа и его PATH), files (secrets/имя и configs/имя, которых нет в проекте, → путь к
+    созданному файлу). JSON — тоже YAML, и кавычки в нём не ошибутся."""
     def in_release(path):
         return posixpath.join(app["release"], path) if path else app["release"]
 
-    services = {}
+    services, fresh = {}, []
+    # Эти тома отдаёт нашему пользователю parts.sh. Docker при первом запуске ещё раз положил бы в пустой том папку из образа и вернул бы её владельца.
+    ready = {m["name"] for s in plan["services"].values() if s["build"] for m in s["mounts"] if m["type"] == "volume" and not m["read_only"]}
     for name, s in plan["services"].items():
         own = s["build"] is not None
-        out = {"image": app["images"][name] if own else s["image"], "restart": s["restart"], "security_opt": ["no-new-privileges:true"], "cap_drop": ["ALL"],
+        # Имя из compose, ПРОЕКТ-СЛУЖБА-1, совпало бы у службы api-web приложения shop и службы web приложения shop-api. В именах приложений
+        # подчёркивания нет.
+        out = {"image": app["images"][name], "container_name": f"{app['name']}_{name}", "restart": s["restart"], "security_opt": ["no-new-privileges:true"], "cap_drop": ["ALL"],
                "pids_limit": 200 if own else 1000, "mem_limit": f"{min(max(s['memory_mb'], MIN_MEMORY_MB) if s['memory_mb'] else app['memory_mb'], app['memory_mb'])}m"}
         if own:
             out.update(user=f"{app['uid']}:{app['gid']}", read_only=True)
@@ -1115,34 +1567,49 @@ def render(plan, app):
                 out["user"] = s["user"]
             if s["read_only"]:
                 out["read_only"] = True
-        for key in ("command", "entrypoint", "healthcheck", "working_dir", "hostname", "stop_signal", "stop_grace_period"):
+        for key in ("command", "entrypoint", "healthcheck", "working_dir", "stop_signal", "stop_grace_period"):
             if s[key] not in (None, ""):
                 out[key] = s[key]
+        # Без имени Docker взял бы номер контейнера, а он меняется: RabbitMQ хранит очереди в папке со своим именем и начал бы с пустой.
+        out["hostname"] = s["hostname"] or name
+        if app["slice"]:
+            out["cgroup_parent"] = app["slice"]
         for key in ("init", "tty", "stdin_open"):
             if s[key]:
                 out[key] = True
         env = dict(s["environment"])
         site = plan["site"] and plan["site"]["service"] == name
+        mounted = s["mounts"]
+        if own:
+            home = app.get("homes", {}).get(name) or {"path": "", "search": []}
+            mounted = mounted + at_home(env, home, mounted)
         if site and own:
             env.setdefault("PORT", str(app["site_port"]))
         if env:
             out["environment"] = env
         if s["depends_on"]:
             out["depends_on"] = {target: {"condition": condition} for target, condition in s["depends_on"].items()}
-        volumes, tmpfs = [], [m for m in s["mounts"] if m["type"] == "tmpfs"]
-        for m in s["mounts"]:
+        volumes, tmpfs = [], [m for m in mounted if m["type"] == "tmpfs"]
+        for m in mounted:
             if m["type"] == "volume":
-                volumes.append({"type": "volume", "source": m["name"], "target": m["target"], "read_only": m["read_only"]})
+                volumes.append({"type": "volume", "source": m["name"], "target": m["target"], "read_only": m["read_only"],
+                                **({"volume": {"nocopy": True}} if m["name"] in ready else {})})
             elif m["type"] == "anonymous":
-                volumes.append({"type": "volume", "target": m["target"]})
+                fresh.append(fresh_volume(name, m["target"], app["build"]))
+                volumes.append({"type": "volume", "source": fresh[-1], "target": m["target"], "read_only": False, "volume": {"nocopy": True}})
             elif m["type"] == "project":
                 volumes.append({"type": "bind", "source": in_release(m["source"]), "target": m["target"], "read_only": True, "bind": {"create_host_path": False}})
         if volumes:
             out["volumes"] = volumes
-        if own and not any(m["target"] == "/tmp" for m in s["mounts"]):
+        if own and not any(m["target"] == "/tmp" for m in mounted):
             tmpfs.append({"target": "/tmp", "size_mb": 64})
-        if tmpfs:
-            out["tmpfs"] = [f"{m['target']}:size={min(m['size_mb'] or 64, 512)}m,nosuid,nodev" for m in tmpfs]
+        taken = {m["target"] for m in mounted}
+        folders = [path for path in app["writable"].get(name, []) if path not in taken]
+        if tmpfs or folders:
+            # Иначе у папки в памяти были бы права той, что лежит в образе, а она обычно root: у автора и служба работала от root.
+            mine = f"mode=0755,uid={app['uid']},gid={app['gid']}"
+            out["tmpfs"] = [f"{m['target']}:size={min(m['size_mb'] or 64, 512)}m,nosuid,nodev" + (f",{mine}" if own and m["target"] != "/tmp" else "") for m in tmpfs]
+            out["tmpfs"] += [f"{path}:size=32m,noexec,nosuid,nodev,{mine}" for path in folders]
         for kind in ("secrets", "configs"):
             if s[kind]:
                 out[kind] = [{"source": ref["name"], "target": ref["target"]} for ref in s[kind]]
@@ -1158,8 +1625,8 @@ def render(plan, app):
             out["ports"] = [f"127.0.0.1:{app['port']}:{app['site_port']}"]
         services[name] = out
     document = {"name": app["name"], "services": services}
-    if plan["volumes"]:
-        document["volumes"] = {name: {} for name in plan["volumes"]}
+    if plan["volumes"] or fresh:
+        document["volumes"] = {name: {} for name in [*plan["volumes"], *fresh]}
     for kind in ("secrets", "configs"):
         if plan[kind]:
             document[kind] = {name: {"file": in_release(spec["file"]) if "file" in spec else app["files"][f"{kind}/{name}"]} for name, spec in plan[kind].items()}
@@ -1168,18 +1635,19 @@ def render(plan, app):
 
 
 def main():
-    if len(sys.argv) not in (2, 3):
-        sys.exit("использование: composefile.py КАТАЛОГ [СЛУЖБА_САЙТА] <ПЕРЕМЕННЫЕ.json")
-    values = json.loads(sys.stdin.read() or "{}")
+    if len(sys.argv) != 2:
+        sys.exit("использование: composefile.py КАТАЛОГ <ЗАПРОС.json")
+    request = json.loads(sys.stdin.read() or "{}")
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_SECONDS, CPU_SECONDS))
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY_BYTES, MEMORY_BYTES))
+    lost = []
     try:
-        plan = read(sys.argv[1], values, sys.argv[2] if len(sys.argv) == 3 else "")
+        plan = read(sys.argv[1], request.get("values"), request.get("site", ""), request.get("optional", False), request.get("kept", ()), request.get("project", ""), lost)
     except ComposeError as e:
         sys.exit(str(e))
     except MemoryError:
         sys.exit("файл не разобрать: на него не хватает памяти")
-    print(json.dumps(plan, ensure_ascii=False, indent=2))
+    print(json.dumps(plan or {"lost": lost}, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

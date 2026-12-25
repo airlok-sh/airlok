@@ -5,6 +5,8 @@
 #
 #   app-remove.sh ИМЯ [--with-data]
 #
+# У приложения из compose данные — в томах его служб, ИМЯ_ТОМ: их помнит shared/parts.json.
+#
 # --with-data удаляет и данные, без возврата. Сбор логов останавливается сам: контейнеров
 # больше нет, а дашборд перестаёт называть приложение. Приложения на сервере нет — не ошибка:
 # агент повторяет команду, если не дождался ответа дашборда.
@@ -29,6 +31,10 @@ stop_jobs() {
 
 # last_backup — свежий дамп перед остановкой: забрать данные из файла проще, чем из тома.
 last_backup() {
+	if [[ -f $APP_DIR/shared/parts.json ]]; then
+		note "копии данных приложений из compose пока не снимаются, тома остаются на диске"
+		return
+	fi
 	[[ -f $APP_DIR/compose.yml && -n $(compose ps -q --status running db 2>/dev/null) ]] || return 0
 	if "$RECIPES_DIR/app-backup.sh" "$NAME"; then
 		ok "свежий дамп базы в ${APP_DIR}/shared/backups"
@@ -41,7 +47,7 @@ last_backup() {
 # контейнеры, которые человек поднял сам (foreign_containers в lib.sh). Тогда compose down не зовём — он
 # остановил бы и их, а сеть и том проекта общие с ними.
 stop_containers() {
-	local down=(down) ids=() foreign
+	local down=(down) ids=() foreign tag kept
 	((WITH_DATA)) && down+=(--volumes)
 	foreign=$(foreign_containers "$NAME" "$APP_DIR" | awk -F'\t' '{printf "%s%s", sep, $2; sep = ", "}') || die "Docker не ответил, какие контейнеры есть у приложения — причина выше"
 	if [[ -n $foreign ]]; then
@@ -53,19 +59,56 @@ stop_containers() {
 	mapfile -t ids < <(own_containers "$NAME" "$APP_DIR")
 	((${#ids[@]} == 0)) || docker rm -f "${ids[@]}" >/dev/null || die "не удалось удалить контейнеры приложения"
 	[[ -n $foreign ]] || docker network rm "${NAME}_default" >/dev/null 2>&1 || true
-	# Образы, собранные по Dockerfile проекта: без приложения они только занимают диск.
-	mapfile -t ids < <(docker images -q "airlok-${NAME}" | sort -u)
-	((${#ids[@]} == 0)) || docker image rm -f "${ids[@]}" >/dev/null 2>&1 || true
+	# Образы, собранные по Dockerfile проекта: без приложения они только занимают диск. По имени, а не по номеру: у соседа,
+	# собранного из того же кода, номер бывает тем же.
+	while IFS= read -r tag; do
+		docker image rm "airlok-${NAME}:$tag" >/dev/null 2>&1 || true
+	done < <(docker images --format '{{.Tag}}' "airlok-${NAME}" 2>/dev/null)
+	docker rm -fv "airlok-probe-$NAME" >/dev/null 2>&1 || true
+	drop_pulled all
+	# Папки зависимостей — не данные: следующая публикация возьмёт их из образа заново.
+	while IFS= read -r tag; do
+		docker volume rm "$tag" >/dev/null 2>&1 || true
+	done < <(docker volume ls -q --filter "label=com.docker.compose.project=$NAME" --filter label=airlok.fresh)
+	((!WITH_DATA)) || [[ -n $foreign || (! -f $APP_DIR/shared/parts.json && ! -f $APP_DIR/shared/volumes.new) ]] || drop_volumes
 	# Том ИМЯ_pgdata наш, только если Airlok заводил приложению базу (shared/db.env): app-deploy.sh
 	# не публикует приложение с базой поверх чужого тома.
 	if ((WITH_DATA)); then
 		if [[ -n $foreign ]]; then
-			note "том ${NAME}_pgdata оставлен: проект ${NAME} использует и другой Docker Compose"
+			kept=$(part_volumes | paste -sd ' ' -)
+			note "данные в Docker (${kept:-том ${NAME}_pgdata}) оставлены: проект ${NAME} использует и другой Docker Compose"
 		elif [[ -s $APP_DIR/shared/db.env ]] && docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1; then
 			docker volume rm "${NAME}_pgdata" >/dev/null || die "не удалось удалить том базы"
 		fi
 	fi
 	ok "контейнеры остановлены и удалены"
+}
+
+# part_volumes — тома служб приложения из compose, которые есть на сервере. В volumes.new — те, что завела оборванная публикация.
+part_volumes() {
+	local name shared=$APP_DIR/shared
+	while IFS= read -r name; do
+		[[ $name != "${NAME}_"* ]] || ! docker volume inspect "$name" >/dev/null 2>&1 || echo "$name"
+	done < <({
+		[[ ! -f $shared/parts.json ]] || python3 "$RECIPES_DIR/parts.py" get "$shared/parts.json" volumes | sed "s/^/${NAME}_/"
+		[[ ! -f $shared/volumes.new ]] || cat "$shared/volumes.new"
+	} | sort -u)
+}
+
+# drop_volumes — compose down удаляет только тома из последнего compose.yml, а его могло уже не быть, если приложение убирали раньше.
+drop_volumes() {
+	local names=()
+	mapfile -t names < <(part_volumes)
+	((${#names[@]} == 0)) || docker volume rm "${names[@]}" >/dev/null || die "не удалось удалить тома приложения — причина выше"
+}
+
+# remove_slice — группа процессов приложения из compose с его пределом памяти.
+remove_slice() {
+	local name=airlokapps-${NAME//-/_}.slice
+	[[ -e /etc/systemd/system/$name ]] || return 0
+	systemctl stop "$name" >/dev/null 2>&1 || true
+	rm -f "/etc/systemd/system/$name"
+	systemctl daemon-reload
 }
 
 remove_site() {
@@ -122,6 +165,13 @@ remove_git_cache() {
 remove_files() {
 	local unit dir
 	if ! ((WITH_DATA)); then
+		# Оборванная публикация уже запускала свои службы, и данные в её томах настоящие: раз обещали их оставить, они больше не «новые».
+		# Том, которого нет и в parts.json, она только завела: его уберёт следующая.
+		if [[ -f $APP_DIR/shared/parts.json && -f $APP_DIR/shared/volumes.new ]]; then
+			grep -vxF -f <(python3 "$RECIPES_DIR/parts.py" get "$APP_DIR/shared/parts.json" volumes | sed "s/^/${NAME}_/") "$APP_DIR/shared/volumes.new" |
+				write_if_changed "$APP_DIR/shared/volumes.new" 0600 || true
+			[[ -s $APP_DIR/shared/volumes.new ]] || rm -f "$APP_DIR/shared/volumes.new"
+		fi
 		for dir in compose.yml current releases; do app_rm "$APP_DIR/$dir"; done
 		return
 	fi
@@ -171,6 +221,7 @@ main() {
 	stop_jobs
 	((WITH_DATA)) || last_backup
 	stop_containers
+	remove_slice
 	remove_site
 	remove_git_cache
 	remove_files
@@ -178,8 +229,7 @@ main() {
 	# Кэш сборки — не данные: без приложения он только занимает диск.
 	rm -rf --one-file-system "/var/lib/airlok/cache/${NAME}" "/var/lib/airlok/cache/${NAME}.used" "/var/lib/airlok/cache/${NAME}.deps" \
 		"/var/lib/airlok/cache/${NAME}.modules" "/var/lib/airlok/cache/${NAME}.modules.key" "/var/lib/airlok/cache/${NAME}.modules.tmp" \
-		"/var/lib/airlok/images/app-${NAME}.pull" "/var/lib/airlok/images/app-${NAME}.pull.failed" \
-		"/var/lib/airlok/images/app-${NAME}.heap"
+		"/var/lib/airlok/images/app-${NAME}".*
 
 	# Замок держим мы сами, а следующей публикации под этим именем файл создастся заново.
 	rm -f "/run/airlok-deploy-${NAME}.lock" "/run/airlok-deploy-${NAME}.owner"
@@ -189,7 +239,12 @@ main() {
 		printf '\n%sГотово:%s приложение %s убрано с сервера вместе с данными\n' "$C_B" "$C_0" "$NAME"
 		return
 	fi
-	docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1 && kept="том базы ${NAME}_pgdata и "
+	if [[ -f $APP_DIR/shared/parts.json ]]; then
+		kept=$(part_volumes | paste -sd ' ' -)
+		kept=${kept:+тома Docker $kept и }
+	elif docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1; then
+		kept="том базы ${NAME}_pgdata и "
+	fi
 	if [[ -d $APP_DIR/shared ]]; then
 		kept+="${APP_DIR}/shared"
 	else

@@ -31,7 +31,7 @@ class BaseImagesTest(unittest.TestCase):
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             src = f.read()
         self.funcs = "\n".join(re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0)
-                               for name in ("pull_base", "base_images", "base_unreachable"))
+                               for name in ("pull_base", "base_images"))
         self.consts = "\n".join(re.search(r"^%s=.*$" % name, src, re.M).group(0)
                                 for name in ("PG_IMAGE", "BASE_PULL_MINUTES", "BASE_RETRY_MINUTES"))
         self.tmp = tempfile.TemporaryDirectory()
@@ -135,88 +135,48 @@ class BaseImagesTest(unittest.TestCase):
         self.assertEqual(self.calls(), [], "базу из FROM обновляет docker build --pull")
         self.assertEqual(out.stdout.strip(), "[]", "отпечаток релиза по Dockerfile не меняется")
 
-    def test_base_unreachable(self):
-        logs = {
-            "ERROR: failed to solve: node:22: failed to resolve source metadata for docker.io/library/node:22: "
-            "failed to authorize: failed to fetch anonymous token: unexpected status: 429 Too Many Requests": True,
-            'Error response from daemon: Get "https://registry-1.docker.io/v2/": net/http: TLS handshake timeout': True,
-            'ERROR: failed to solve: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1': False,
-            "npm ERR! network request to https://registry.npmjs.org/x failed, reason: connect ETIMEDOUT": False,
-            # Опечатка в FROM: реестр ответил, образа нет — без --pull сборка не поможет.
-            "ERROR: failed to solve: nodee:22: failed to resolve source metadata for docker.io/library/nodee:22: "
-            "pull access denied, repository does not exist or may require authorization": False,
-            "ERROR: failed to solve: node:99: failed to resolve source metadata for docker.io/library/node:99: "
-            "docker.io/library/node:99: not found": False,
-            "ERROR: failed to solve: ghcr.io/acme/base:1: failed to resolve source metadata for ghcr.io/acme/base:1: "
-            "failed to authorize: failed to fetch oauth token: unexpected status: 401 Unauthorized": False,
-            "ERROR: failed to solve: ghcr.io/acme/base:1: failed to resolve source metadata for ghcr.io/acme/base:1: "
-            'failed to do request: Head "https://ghcr.io/v2/acme/base/manifests/1": dial tcp: lookup ghcr.io: no such host': True,
-        }
-        for text, want in logs.items():
-            path = os.path.join(self.tmp.name, "build.log")
-            with open(path, "w") as f:
-                f.write(text + "\n")
-            out = self.run_func(f"base_unreachable {path!r}")
-            self.assertEqual(out.returncode == 0, want, text)
 
-
-class DockerfilePullTest(unittest.TestCase):
-    """Сборка по Dockerfile: --pull не чаще раза в сутки на приложение, после неудачи — раза в час."""
-
+class DockerfileTest(unittest.TestCase):
     def setUp(self):
-        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
-            src = f.read()
-        self.funcs = "\n".join(re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0)
-                               for name in ("dockerfile_build", "base_unreachable"))
-        self.consts = "\n".join(re.search(r"^%s=.*$" % name, src, re.M).group(0) for name in ("BASE_PULL_MINUTES", "BASE_RETRY_MINUTES"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
-        self.stamp = os.path.join(self.tmp, "stamps", "app-shop.pull")
-        self.log = os.path.join(self.tmp, "build.log")
-
-    def build(self, pull_log=None, build_fails=False):
-        """build_image пишет аргументы в calls; с --pull падает с pull_log в логе, если он задан."""
-        stub = ('build_image() { echo "${2:-}" >>"$T/calls"; '
-                'if [[ ${2:-} == --pull && -n $PULL_LOG ]]; then echo "$PULL_LOG" >"$1"; return 1; fi; '
-                '[[ -z $BUILD_FAILS ]]; }')
-        script = f'source "$1"; eval "$2"; eval "$3"; {stub}; BASE_STAMPS=$T/stamps; APP_NAME=shop; DOCKER_FILE=Dockerfile; dockerfile_build "$4"'
-        env = {**os.environ, "T": self.tmp, "PULL_LOG": pull_log or "", "BUILD_FAILS": "1" if build_fails else ""}
-        out = subprocess.run(["bash", "-c", script, "bash", LIB, self.consts, self.funcs, self.log], env=env, capture_output=True, text=True)
-        path = os.path.join(self.tmp, "calls")
-        calls = []
-        if os.path.exists(path):
-            with open(path) as f:
-                calls = f.read().splitlines()
-            os.remove(path)
-        return out, calls
-
-    def age(self, path, minutes):
-        t = time.time() - minutes * 60
-        os.utime(path, (t, t))
-
-    def test_pull_once_a_day(self):
-        out, calls = self.build()
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(calls, ["--pull"])
-        self.assertTrue(os.path.exists(self.stamp))
-        self.assertEqual(self.build()[1], [""], "базу уже проверяли сегодня — без похода в реестр")
-        self.age(self.stamp, 1441)
-        self.assertEqual(self.build()[1], ["--pull"], "сутки прошли — снова с --pull")
 
     @unittest.skipUnless(subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0, "нужен bash 4+, как на сервере")
     def test_build_cache_is_not_shared(self):
         with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
             func = 'NODE_HEAP=0\nbuild_wait() { wait "$1"; }\n' + re.search(r"^build_image\(\) \{\n.*?^\}\n", f.read(), re.M | re.S).group(0)
         # Проект называет в аргументах сборки чужой кэш: действует последний из одинаковых --build-arg.
-        script = ('source "$1"; eval "$2"; release_path() { echo "$1"; }; docker() { [[ $1 == buildx ]] || printf "%s\\n" "$@"; }; env() { "$@"; }\n'
-                  'BUILD_ENV=() BUILD_PARENT=() DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile RUN_IMAGE=x APP_NAME=blog\n'
+        script = ('source "$1"; eval "$2"; release_path() { echo "$1"; }; docker() { [[ $1 == buildx ]] || printf "%s\\n" "$@"; }; env() { "$@"; }; python3() { :; }\n'
+                  'PART_ARGS=() BUILD_ENV=() BUILD_PARENT=() DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile RUN_IMAGE=x APP_NAME=blog\n'
                   'DOCKER_ARGS=BUILDKIT_CACHE_MOUNT_NS=shop; build_image "$3"')
         log = os.path.join(self.tmp, "build.log")
         subprocess.run(["bash", "-c", script, "bash", LIB, func, log], check=True, capture_output=True)
         with open(log) as f:
-            args = [line for line in f.read().splitlines() if line.startswith("BUILDKIT_")]
-        self.assertEqual(args, ["BUILDKIT_CACHE_MOUNT_NS=shop", "BUILDKIT_CACHE_MOUNT_NS=blog"])
+            args = f.read().splitlines()
+        self.assertEqual([arg for arg in args if arg.startswith("BUILDKIT_")], ["BUILDKIT_CACHE_MOUNT_NS=shop", "BUILDKIT_CACHE_MOUNT_NS=blog"])
+        self.assertIn("--pull", args, "иначе FROM взял бы образ, который владелец собрал на сервере для себя")
+
+    @unittest.skipUnless(subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0, "нужен bash 4+, как на сервере")
+    def test_values_of_the_person_are_not_in_arguments(self):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            src = f.read()
+        funcs = re.search(r"^CLIENT_ENV=.*$", src, re.M)[0] + "\nNODE_HEAP=0\nbuild_wait() { wait \"$1\"; }\n" + "".join(
+            re.search(r"^%s\(\) \{\n.*?^\}\n" % name, src, re.M | re.S)[0] for name in ("client_safe", "build_image"))
+        pairs = ["NPM_TOKEN=sekret-1", "GIT_TOKEN=sekret-2", "LDAP_HOST=sekret-3", "MODE=production", "GIT_SSH_COMMAND=v ps", "LD_PRELOAD=v ps", "https_proxy=v ps", "PATH=v ps", "DOCKER_HOST=v ps"]
+        script = ('source "$1"; eval "$2"; release_path() { echo "$1"; }; python3() { :; }\n'
+                  'docker() { [[ $1 == buildx ]] || { printf "%s\\n" "$@"; echo "окружение: ${NPM_TOKEN:-} ${GIT_TOKEN:-} ${LDAP_HOST:-} ${GIT_SSH_COMMAND:-} ${LD_PRELOAD:-}"; }; }\n'
+                  'env() { local -x "${@:1:$(($(printf "%s\\n" "$@" | grep -nx docker | cut -d: -f1) - 1))}"; docker "${@:$(($(printf "%s\\n" "$@" | grep -nx docker | cut -d: -f1) + 1))}"; }\n'
+                  'BUILD_ENV=() BUILD_PARENT=() DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile DOCKER_ARGS="" RUN_IMAGE=x APP_NAME=blog PART_ARGS=("${@:4}")\n'
+                  'PART_PRIVATE=$(for pair in "${PART_ARGS[@]}"; do [[ $pair == MODE=* ]] || echo "${pair%%=*}"; done | paste -sd" " -); build_image "$3"')
+        log = os.path.join(self.tmp, "build.log")
+        subprocess.run(["bash", "-c", script, "bash", LIB, funcs, log, *pairs], check=True, capture_output=True)
+        with open(log) as f:
+            args, _, env = f.read().partition("окружение: ")
+        self.assertNotIn("sekret", args)
+        self.assertEqual(env.split(), ["sekret-1", "sekret-2", "sekret-3"])
+        self.assertIn("\nMODE=production\n", args)
+        self.assertEqual(args.count("v ps"), 5, "то, что понимает сам Docker, в его окружение не попадает")
 
     @unittest.skipUnless(subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] >= 4))"], capture_output=True).returncode == 0, "нужен bash 4+, как на сервере")
     def test_node_gets_more_memory(self):
@@ -231,7 +191,7 @@ class DockerfilePullTest(unittest.TestCase):
         script = ('source "$1"; eval "$2"; release_path() { [[ -e $P/$1 ]] && echo "$P/$1"; }; env() { "$@"; }\n'
                   'docker() { [[ $1 == buildx ]] && return; echo run >>"$P/runs"; local f; f=$(sed "s/.* -f //; s/ .*//" <<<"$*"); echo "$*"; cat "$f"; '
                   'grep -q "^ARG NODE_OPTIONS=--max-old-space-size=1536" "$f" || { echo "JavaScript heap out of memory"; return 1; }; }\n'
-                  'BUILD_ENV=() BUILD_PARENT=() DOCKER_ARGS="" DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile APP_STACK=docker RUN_IMAGE=x APP_NAME=blog '
+                  'PART_ARGS=() BUILD_ENV=() BUILD_PARENT=() DOCKER_ARGS="" DOCKER_TARGET="" DOCKER_CONTEXT=. DOCKER_FILE=Dockerfile APP_STACK=docker RUN_IMAGE=x APP_NAME=blog '
                   'RELEASE=$P/release NODE_HEAP=0 HEAP_MAX=1536 BUILD_STALLED=0 BUILD_CGROUP=$P; build_image "$3"')
         log = os.path.join(self.tmp, "build.log")
         accepts = "FROM node:22\nRUN npm run build\nFROM node:22\nARG NODE_OPTIONS\nENV NODE_OPTIONS=$NODE_OPTIONS\n"
@@ -245,36 +205,6 @@ class DockerfilePullTest(unittest.TestCase):
             os.remove(os.path.join(project, "runs"))
             with open(log) as f:
                 self.assertEqual("FROM node:22\nARG NODE_OPTIONS=--max" in f.read(), code == 0)
-
-    def test_registry_down(self):
-        down = ('ERROR: failed to solve: node:22: failed to resolve source metadata for docker.io/library/node:22: '
-                'failed to authorize: failed to fetch anonymous token: unexpected status: 429 Too Many Requests')
-        out, calls = self.build(pull_log=down)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(calls, ["--pull", ""], "собирается на образах, что уже есть")
-        self.assertIn("не удалось обновить базовые образы", out.stdout)
-        self.assertTrue(os.path.exists(self.stamp + ".failed"))
-        self.assertFalse(os.path.exists(self.stamp))
-        self.assertEqual(self.build(pull_log=down)[1], [""], "после неудачи час не ходит в реестр")
-        self.age(self.stamp + ".failed", 61)
-        out, calls = self.build()
-        self.assertEqual(calls, ["--pull"])
-        self.assertTrue(os.path.exists(self.stamp))
-        self.assertFalse(os.path.exists(self.stamp + ".failed"))
-
-    def test_project_error(self):
-        out, calls = self.build(pull_log='ERROR: failed to solve: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1')
-        self.assertNotEqual(out.returncode, 0)
-        self.assertEqual(calls, ["--pull"], "ошибку в проекте повтор не исправит")
-        self.assertFalse(os.path.exists(self.stamp))
-        self.assertFalse(os.path.exists(self.stamp + ".failed"))
-        self.assertEqual(self.build()[1], ["--pull"], "образы так и не проверены — следующая сборка проверит")
-
-    def test_build_fails_without_pull(self):
-        self.build()
-        out, calls = self.build(build_fails=True)
-        self.assertNotEqual(out.returncode, 0)
-        self.assertEqual(calls, [""])
 
 
 if __name__ == "__main__":

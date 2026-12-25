@@ -8,6 +8,7 @@
 # shared/panel.env, как при выкатке. Переменные, встроенные в код при сборке, так не меняются.
 
 source "$(dirname "$0")/lib.sh"
+source "$RECIPES_DIR/parts.sh"
 
 # crashing — контейнер приложения остановился, перезапускается или уже перезапускался.
 crashing() {
@@ -39,6 +40,7 @@ wait_started() {
 
 # restart_finished КОД — итог для агента, если тот перезапустился, пока шёл перезапуск приложения.
 restart_finished() {
+	rm -rf "${WORK:-/nonexistent}"
 	if (($1 == 0)); then
 		job_outcome "$RESTART_UNIT" success
 	else
@@ -69,6 +71,11 @@ main() {
 	fi
 
 	step "Перезапуск ${name}"
+	if has_parts; then
+		parts_restart "$name"
+		printf '\n%sГотово:%s приложение %s перезапущено\n' "$C_B" "$C_0" "$name"
+		return
+	fi
 	compose up -d --force-recreate --no-deps app || die "контейнер приложения не создался"
 	# После переноса данных приложение остановлено целиком, вместе с задачами по расписанию:
 	# «Запустить снова» в дашборде — это перезапуск, и он поднимает всё остальное тоже.

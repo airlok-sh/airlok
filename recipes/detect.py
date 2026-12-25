@@ -99,6 +99,7 @@ STATIC_BUILDERS = [
 ]
 # Боты на long polling: без веб-фреймворка такое приложение — фоновое.
 NODE_BOTS = ["telegraf", "grammy", "node-telegram-bot-api", "discord.js", "vk-io"]
+PYTHON_WEB = ("streamlit", "django", "fastapi", "starlette", "litestar", "flask", "gradio")
 PYTHON_BOTS = ["aiogram", "python-telegram-bot", "pytelegrambotapi", "telethon", "pyrogram", "discord.py", "vkbottle"]
 GO_BOTS = ["github.com/go-telegram-bot-api/telegram-bot-api", "gopkg.in/telebot", "gopkg.in/tucnak/telebot", "github.com/go-telegram/bot",
            "github.com/mymmrac/telego", "github.com/PaulSonOfLars/gotgbot", "github.com/NicoNex/echotron", "github.com/bwmarrin/discordgo",
@@ -338,13 +339,24 @@ def apply_js(plan, deps):
     plan["warnings"] = plan["warnings"] + deps["warnings"]
 
 
-def unknown_project(root):
-    for language, files in (("Java или Kotlin", ("pom.xml", "build.gradle", "build.gradle.kts")), ("PHP", ("composer.json", "index.php"))):
+def other_language(root):
+    """Язык проекта, который без Dockerfile не собрать; "" — таких не видно."""
+    for language, files in (("Java или Kotlin", ("pom.xml", "build.gradle", "build.gradle.kts")), ("PHP", ("composer.json", "index.php")), ("Rust", ("Cargo.toml",)),
+                            ("Ruby", ("Gemfile",)), ("Elixir", ("mix.exs",)), ("Dart", ("pubspec.yaml",))):
         if any(exists(root, f) for f in files):
-            return f"проект на {language} Airlok собирает только по Dockerfile: добавьте его в корень проекта"
+            return language
+    return ".NET" if any(name.endswith((".sln", ".csproj", ".fsproj")) for name in os.listdir(root)) else ""
+
+
+def unknown_project(root):
+    language = other_language(root)
+    if language:
+        return f"проект на {language} Airlok собирает только по Dockerfile: добавьте его в корень проекта"
     compose = next((f for f in ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml") if exists(root, f)), "")
     if compose:
-        return (f"в {compose} только готовые образы, а кода приложения в папке нет: такие проекты Airlok пока не запускает. "
+        # Способ запуска уже работающее приложение не меняет.
+        way = "создайте новое приложение под другим именем и укажите" if os.environ.get("AIRLOK_BUILT_AS") in ("docker", "files") else "укажите"
+        return (f"в {compose} только готовые образы, а кода приложения в папке нет. Чтобы запустить их, {way} в airlok.yml app.stack: compose. "
                 "Если код лежит в другой папке репозитория, укажите её как каталог проекта")
     return ("не удалось понять, что это за проект: нет package.json, requirements.txt, pyproject.toml, "
             "go.mod, index.html или main.py. Укажите стек в airlok.yml (app.stack: static, nextjs, node, python или go) "
@@ -546,6 +558,17 @@ def plan_node(root, pkg, build_command, run_command, plan):
     return plan
 
 
+def is_bot(root):
+    """Библиотека бота в зависимостях есть, а веб-сервера нет: сайта у такой программы не бывает, где бы ни лежал её код."""
+    pkg, mod = load_package(root), read_text(root, "go.mod")
+    deps = "\n".join(read_text(root, f) for f in ("requirements.txt", "pyproject.toml", "Pipfile")).lower()
+    if pkg is not None and (js_app(root, pkg)[0] or any(pkg.has(dep) for dep, _ in NODE_SERVERS)):
+        return False
+    if any(python_dep(deps, name) for name in PYTHON_WEB) or any(go_dep(mod, dep) for dep, _ in GO_SERVERS):
+        return False
+    return pkg is not None and any(map(pkg.has, NODE_BOTS)) or any(python_dep(deps, name) for name in PYTHON_BOTS) or any(go_dep(mod, dep) for dep in GO_BOTS)
+
+
 def python_dep(deps, name):
     """Есть ли пакет: имя в начале строки requirements.txt или в кавычках в pyproject.toml."""
     return re.search(r"(^|[\"'\s])" + re.escape(name) + r"($|[\s\"'\[=<>~!;,])", deps, re.M) is not None
@@ -646,7 +669,7 @@ def plan_python(root, deps, run_command, plan):
         return python_dep(deps, name)
 
     start, extra = run_command, []
-    web = any(has(p) for p in ("streamlit", "django", "fastapi", "starlette", "litestar", "flask", "gradio"))
+    web = any(map(has, PYTHON_WEB))
     bot = next((b for b in PYTHON_BOTS if has(b)), "")
     if not plan["kind"]:
         plan["kind"] = "worker" if bot and not web else "web"
@@ -913,6 +936,23 @@ def subprojects(root):
         return []
     return [n for n in names if SEGMENT.match(n) and not n.startswith(".") and n != "node_modules"
             and os.path.isdir(os.path.join(root, n)) and any(exists(root, os.path.join(n, m)) for m in markers)]
+
+
+CODE_MARKERS = {"package.json", "requirements.txt", "pyproject.toml", "go.mod", "index.html", "pom.xml", "build.gradle", "build.gradle.kts", "composer.json",
+                "Cargo.toml", "Gemfile", "mix.exs"}
+
+
+NOT_CODE = {"node_modules", "docs", "doc", "examples", "example", "themes", "tests", "test"}
+
+
+def nested_code(root, skip=()):
+    """Есть ли код в подпапках, не глубже третьей: backend/, apps/web/, services/api/v1/. skip — папки, про которые известно, что это не он."""
+    for folder, dirs, names in os.walk(root):
+        depth = 0 if folder == root else os.path.relpath(folder, root).count(os.sep) + 1
+        dirs[:] = [d for d in dirs if depth < 3 and not d.startswith(".") and d not in NOT_CODE and os.path.relpath(os.path.join(folder, d), root) not in skip]
+        if depth and any(name in CODE_MARKERS or name.endswith(".csproj") for name in names):
+            return True
+    return False
 
 
 def static_output(root, output, built):

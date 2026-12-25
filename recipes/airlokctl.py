@@ -183,6 +183,8 @@ def read_value(name):
     """Значение переменной: в терминале — без показа, иначе из stdin. Аргументом его увидели бы в ps и в истории."""
     if sys.stdin.isatty():
         data = read_hidden(f"Значение {name} (на экране не появится): ")
+        if not data:
+            raise CtlError("ввод прерван, ничего не изменилось")
     else:
         data = sys.stdin.buffer.read(MAX_VALUE + 3)
     data = data.removesuffix(b"\n").removesuffix(b"\r")
@@ -956,7 +958,9 @@ def cmd_env(args, as_json):
     if action not in ("set", "unset") or not name:
         raise CtlError("нужно env list ИМЯ, env set ИМЯ ПЕРЕМЕННАЯ или env unset ИМЯ ПЕРЕМЕННАЯ")
     name = name[0]
-    if not envkey.valid_name(name):
+    # Приложению из compose служебные имена не нужны: DATABASE_URL и остальные ему задаёт человек.
+    own = published(app) and not os.path.exists(os.path.join(shared, "parts.json"))
+    if not (envkey.valid_name(name) if own else envkey.NAME.fullmatch(name)):
         raise CtlError(f"{name[:64]}: такое имя нельзя. Имя — латиница, цифры и «_»; DATABASE_URL, PORT и другие служебные задаёт сам Airlok")
     if action == "unset":
         if not write_env(user, name, None):
@@ -965,7 +969,8 @@ def cmd_env(args, as_json):
         return offer_restart(app, name)
     say(f"{app}, репозиторий {strict.bound_repo(app) or 'не записан'}.")
     value = read_value(name)
-    if not value:
+    # Пустым значением отвечают на необязательные переменные из compose: без ответа публикация его ждёт.
+    if not value and not (interactive() and yes(f"Значение пустое. Так и записать: {name} без значения?")):
         raise CtlError("значение пустое, ничего не изменилось")
     write_env(user, name, value)
     say(f"Готово: {name} у {app} задана, символов: {len(value)}.")
@@ -1028,7 +1033,10 @@ def cmd_logs(args, as_json):
     app = need_app(plain([a for a in args if a != "--follow"], 1)[0])
     if not published(app):
         raise CtlError(f"{app} сейчас не опубликовано, логов нет")
-    command = compose(app, "logs", "--no-color", "--no-log-prefix", "--tail", str(lines), *(["--follow"] if follow else []), "app")
+    # У приложения из compose служб несколько: показываем все, с именем службы в начале строки.
+    one = not os.path.exists(strict.shared_file(app, "parts.json"))
+    command = compose(app, "logs", "--no-color", *(["--no-log-prefix"] if one else []), "--tail", str(lines), *(["--follow"] if follow else []),
+                      *(["app"] if one else []))
     if not as_json:
         return run(*command)
     if follow:
@@ -1092,6 +1100,8 @@ def cmd_backup(args, as_json):
 
 
 def make_backup(app):
+    if os.path.exists(strict.shared_file(app, "parts.json")):
+        raise CtlError(f"{app} запущено из compose, а данные таких приложений Airlok пока не копирует: они в томах Docker на этом сервере")
     if not published(app) or not os.path.exists(BACKUP):
         raise CtlError(f"у {app} нечего копировать: нет ни базы, ни папки /data")
     before = {name for _, name, _ in backups(app)}

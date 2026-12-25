@@ -216,6 +216,8 @@ main() {
 	*) die "использование: airlok-backup ИМЯ [--nightly|--before-deploy]" ;;
 	esac
 	[[ -f $APP_DIR/compose.yml ]] || die "приложение ${NAME} на этом сервере ещё не публиковали"
+	# «Копировать нечего» было бы неправдой: данные есть, но лежат в томах служб.
+	[[ ! -f $APP_DIR/shared/parts.json ]] || die "$PARTS_NO_COPY"
 
 	if ! app_lock "$NAME" copy "$wait"; then
 		missed_night "$(app_lock_reason "$NAME")"

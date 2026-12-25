@@ -6,6 +6,7 @@ airlok.yml, единственный собираемый сервис compose.y
 
     dockerfile.py guess-port         — порт по настройкам образа: docker image inspect .Config в stdin
     dockerfile.py node-options ФАЙЛ  — тот же Dockerfile с ARG NODE_OPTIONS в стадиях, где работает Node
+    dockerfile.py frontend ФАЙЛ      — ошибка, если Dockerfile просит собирать себя чужой программой
 """
 import json
 import os
@@ -18,6 +19,9 @@ import yaml
 COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 # Службы, которых Airlok не запускает: приложению придётся без них или с внешними.
 SERVICE_IMAGES = ("mysql", "mariadb", "mongo", "redis", "valkey", "rabbitmq", "elasticsearch", "clickhouse", "kafka")
+DATABASES = SERVICE_IMAGES + ("postgres", "postgis", "pgvector", "timescale", "percona", "keydb", "dragonfly", "cockroach", "scylla", "memcached", "zookeeper", "etcd", "nats",
+                              "mssql", "azure-sql", "cassandra", "influxdb")
+ADMIN_TOOLS = ("adminer", "pgadmin", "phpmyadmin", "mongo-express", "redis-commander", "redisinsight", "kafka-ui", "postgrest", "mailhog", "mailpit", "maildev", "mailcatcher")
 DEFAULT_PORT = 8080
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 REQUIRED_VAR = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?\?")
@@ -43,6 +47,9 @@ POSTGRES_OWN = {"POSTGRES_USER": "app", "POSTGRES_PASSWORD": "{password}", "POST
 NODE_TOOL = re.compile(r"\b(node|npm|npx|yarn|pnpm|corepack)\b")
 HEREDOC = re.compile(r"<<-?\s*[\"']?([A-Za-z_]\w*)")
 ESCAPE = re.compile(r"^#\s*escape\s*=", re.I)
+# Своя программа сборки ходит в BuildKit напрямую: ей доступны образы сервера и кэш соседних приложений.
+SYNTAX = re.compile(r"^\s*(?:#|//)\s*syntax\s*=\s*(\S*)", re.I | re.M)
+OFFICIAL_SYNTAX = re.compile(r"(?:docker\.io/)?docker/dockerfile(?:-upstream)?(?::[\w.-]+)?(?:@sha256:[0-9a-f]{64})?")
 
 
 class DockerfileError(Exception):
@@ -197,7 +204,40 @@ def postgres(services):
 
 def is_postgres(service):
     image = str(service.get("image") or "").lower()
-    return "postgres" in image or "postgis" in image
+    return "postgrest" not in image and ("postgres" in image or "postgis" in image)
+
+
+def last_base(text):
+    """Образ, на котором собран последний этап Dockerfile."""
+    found, names = "", {}
+    for name, body, _ in instructions(text.splitlines(keepends=True)):
+        words = [word for word in body.split()[1:] if not word.startswith("--")]
+        if name == "FROM" and words:
+            found = names.get(words[0].lower(), words[0])
+            if len(words) > 2:
+                names[words[2].lower()] = found
+    return found
+
+
+def is_admin(image):
+    return any(tool in image.lower() for tool in ADMIN_TOOLS)
+
+
+def own_base(text):
+    """Образ базы или очереди, на котором проект собирает свою: с расширением, настройками или начальными данными. "" — это приложение."""
+    base = last_base(text).lower()
+    return base if any(word in base for word in DATABASES) and not is_admin(base) else ""
+
+
+def runs_base(service, text):
+    """Запускает ли служба саму базу, а не свою программу на её образе."""
+    said = [str(service[key]) for key in ("entrypoint", "command") if service.get(key)] or re.findall(r"^\s*(?:CMD|ENTRYPOINT)\b(.*)", text, re.I | re.M)
+    return not said or any(re.search(r"\b(?:postgres|docker-entrypoint\.sh)\b(?!:)|^[\s\['\"]*-", line) for line in said)
+
+
+def adds_files(text):
+    """Кладёт или ставит ли Dockerfile что-то поверх своей основы."""
+    return any(name in ("ADD", "COPY", "RUN") for name, _, _ in instructions(text.splitlines(keepends=True)))
 
 
 def app_db_env(root, service, base):
@@ -232,11 +272,19 @@ def from_compose(root):
         return None
     if not isinstance(services, dict):
         return None
-    chosen, builds = None, {}
+    chosen, builds, clean = None, {}, []
     for name in sorted(services):
         service = services[name] if isinstance(services[name], dict) else {}
         src = service_source(root, compose, name, service)
         if src is None:
+            continue
+        with open(os.path.join(root, *src["dockerfile"].split("/")), encoding="utf-8", errors="replace") as f:
+            text = f.read(256 << 10)
+        base = own_base(text)
+        if base:
+            services = {**services, name: {**service, "image": base}}
+            if is_postgres({"image": base}) and adds_files(text) and runs_base(service, text):
+                clean.append(name)
             continue
         key = (src["context"], src["dockerfile"], src["target"])
         builds.setdefault(key, []).append(name)
@@ -252,16 +300,23 @@ def from_compose(root):
         chosen = service_source(root, compose, name, {**services[name], "build": "."})
     if len(builds) > 1:
         names = ", ".join(sorted(v[0] for v in builds.values()))
-        raise DockerfileError(f"в {compose} несколько собираемых сервисов ({names}). Выберите каталог одного из них "
-                              "как каталог проекта или укажите build.dockerfile в airlok.yml")
+        # Приложение, которое уже работает, способ не меняет: данные у способов лежат по-разному.
+        whole = ("или укажите в airlok.yml build.dockerfile. Чтобы запустить все, создайте новое приложение под другим именем" if os.environ.get("AIRLOK_BUILT_AS")
+                 else "укажите в airlok.yml build.dockerfile или app.stack: compose — тогда запустим все")
+        raise DockerfileError(f"в {compose} несколько собираемых сервисов ({names}). Выберите каталог одного из них как каталог проекта, {whole}")
+    own = {chosen["service"], *(name for names in builds.values() for name in names)}
     for name in sorted(services):
         service = services[name] if isinstance(services[name], dict) else {}
         image = str(service.get("image") or "")
         if is_postgres(service):
             chosen["database"] = True
-        elif any(s in image.lower() for s in SERVICE_IMAGES):
+            volumes = service.get("volumes")
+            if isinstance(volumes, list) and any("/docker-entrypoint-initdb.d" in str(item) for item in volumes):
+                clean.append(name)
+        elif name not in own and any(s in image.lower() for s in DATABASES) and not is_admin(image):
             chosen["warnings"].append(f"сервис {name} ({image}) из {compose} Airlok не запускает: приложению придётся "
                                       "обойтись без него или подключиться к внешнему")
+    chosen["warnings"] += [f"вместо сервиса {name} из {compose} будет чистая база Airlok, без таблиц, данных и расширений, которые добавляет в неё проект" for name in dict.fromkeys(clean)]
     base = postgres(services)
     if base is not None:
         chosen["db_env"] = app_db_env(root, services[chosen["service"]], base)
@@ -322,6 +377,13 @@ def instructions(lines):
         yield name, "".join(lines[start:i]), min(i, len(lines))
 
 
+def official_frontend(text):
+    """Собирает ли Dockerfile обычный сборщик Docker. BuildKit понимает «# syntax=», «// syntax=» и то же в JSON; ищем во всём файле,
+    чтобы не повторять его правила о том, где строка ещё действует."""
+    text = text.removeprefix("\ufeff")
+    return not text.lstrip().startswith("{") and all(OFFICIAL_SYNTAX.fullmatch(name) for name in SYNTAX.findall(text))
+
+
 def with_node_options(text, value):
     """Dockerfile, в котором шаги RUN видят NODE_OPTIONS со значением value. Стадии без Node не трогаем: их шаги останутся в
     кэше. Не видно, где Node (сборка своим скриптом), — ставим во все. В готовый образ ARG не попадает, если последняя
@@ -356,10 +418,13 @@ def main():
             except DockerfileError as e:
                 sys.exit(str(e))
         return
+    if len(sys.argv) == 3 and sys.argv[1] == "frontend":
+        with open(sys.argv[2], encoding="utf-8", errors="replace") as f:
+            sys.exit(0 if official_frontend(f.read()) else 1)
     if sys.argv[1:] == ["guess-port"]:
         print(guess_port(json.load(sys.stdin)))
         return
-    sys.exit("использование: dockerfile.py guess-port | node-options ФАЙЛ ЗНАЧЕНИЕ")
+    sys.exit("использование: dockerfile.py guess-port | node-options ФАЙЛ ЗНАЧЕНИЕ | frontend ФАЙЛ")
 
 
 if __name__ == "__main__":

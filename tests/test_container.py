@@ -18,10 +18,12 @@ import dockerfile  # noqa: E402
 
 with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
     DEPLOY = f.read()
+with open(LIB, encoding="utf-8") as f:
+    SHARED = f.read()
 
 
-def func(name):
-    return re.search(rf"^{name}\(\) \{{\n.*?\n\}}\n", DEPLOY, re.M | re.S).group(0)
+def func(name, source=DEPLOY):
+    return re.search(rf"^{name}\(\) \{{\n.*?\n\}}\n", source, re.M | re.S).group(0)
 
 
 def archive(path, *names):
@@ -178,17 +180,17 @@ class WhyTest(unittest.TestCase):
 class FindPortTest(unittest.TestCase):
     """Приложение слушает не тот порт: рецепт находит его сам и запоминает."""
 
-    def run_sh(self, ports, call, listen=""):
+    def run_sh(self, ports, call, listen="", pages=""):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "shared"))
             if listen:
                 with open(os.path.join(tmp, "shared", "listen"), "w") as f:
                     f.write(listen)
             script = ('source "$1"; eval "$2"; APP_DIR=$3 LISTEN_PORT=8080 LOCAL_PORT=\ncompose() { echo cid; }; note() { echo "$1"; }\n'
-                      'docker() { echo "42 172.18.0.2 "; }; curl() { [[ ${@: -1} == *:9100/ ]] && echo 000 || echo 404; }\n'
+                      'docker() { echo "42 172.18.0.2 "; }; curl() { local url=${@: -1}; case $url in *:9100/) echo 000 ;; ' + pages + ' *) echo 404 ;; esac; }\n'
                       'python3() { [[ "$2 $3" == "ports 42" ]] && printf "%s\\n" ' + " ".join(f'"{p}"' for p in ports) + '; }\n'
                       'known_port; ' + call + '; echo "port=$LISTEN_PORT local=$LOCAL_PORT"; cat "$APP_DIR/shared/listen" 2>/dev/null || true')
-            out = subprocess.run(["bash", "-c", script, "bash", LIB, func("known_port") + func("find_port"), tmp], capture_output=True, text=True)
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, func("known_port", SHARED) + func("find_port", SHARED), tmp], capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
             return out.stdout
 
@@ -198,6 +200,15 @@ class FindPortTest(unittest.TestCase):
         self.assertTrue(out.endswith("port=80 local=5000\n8080 80\n"), out)
         self.assertIn("port=3000", self.run_sh(["9100 any", "3000 any"], "find_port"), "порт без HTTP не подходит")
 
+    def test_page_is_better_than_an_error(self):
+        ports, pages = ["3999 any", "5000 any", "9090 any"], '*:5000/) echo 200 ;; *:9090/) [[ $* == *http_code* ]] && echo 200 || echo "# HELP go_info" ;;'
+        self.assertIn("port=5000", self.run_sh(ports, "find_port", pages=pages))
+        self.assertIn("port=3999", self.run_sh(["3999 any", "9090 any"], "find_port", pages=pages), "метрики сайтом не бывают")
+        self.assertIn("port=8080", self.run_sh(["3999 any"], "find_port 1 || true"), "сайт ещё может запуститься")
+
+    def test_debugger_is_not_a_site(self):
+        self.assertIn("port=3000", self.run_sh(["9229 any", "3000 any"], 'SIDE_PORTS="22 9229"; find_port'))
+
     def test_nothing_to_switch_to(self):
         for ports, want in ((["5000 local"], "port=8080 local=5000\n"), (["80 any", "8080 any"], "port=8080 local=\n"), ([""], "port=8080 local=\n")):
             self.assertEqual(self.run_sh(ports, "find_port || true"), want, ports)
@@ -206,6 +217,16 @@ class FindPortTest(unittest.TestCase):
         self.assertIn("port=80 ", self.run_sh([], "true", "8080 80\n"))
         self.assertIn("port=8080 ", self.run_sh([], "true", "3000 80\n"), "в проекте теперь указан другой порт")
         self.assertIn("8080 3001\n", self.run_sh(["3001 any"], "find_port", "8080 80\n"), "приложение переехало ещё раз")
+
+
+@unittest.skipUnless(sys.platform == "linux", "нужны bash 4+ и flock")
+class PortTest(unittest.TestCase):
+    def test_neighbours_at_the_same_second(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = ('source "$1"; eval "$2"; APPS_ROOT=$3 PORTS_LOCK=$3/lock; ss() { sleep 0.1; }\n'
+                      'for i in 1 2 3 4 5; do (APP_DIR=$3/app$i; mkdir -p "$APP_DIR/shared"; allocate_port; echo "$APP_PORT") & done; wait')
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, func("allocate_port"), tmp], capture_output=True, text=True, timeout=30)
+            self.assertEqual(sorted(out.stdout.split()), ["3100", "3101", "3102", "3103", "3104"], out.stderr)
 
 
 @unittest.skipUnless(sys.platform == "linux", "нужны bash 4+ и /proc")
@@ -271,7 +292,7 @@ class GitHistoryTest(unittest.TestCase):
         with open(os.path.join(self.release, "Dockerfile"), "w") as f:
             f.write(dockerfile)
         script = ('source "$1"; eval "$2"; RELEASE=$3 DOCKER_FILE=Dockerfile BUILD_USER=$(id -un) AIRLOK_GIT_DIR=$4/.git AIRLOK_GIT_SHA=$5\n'
-                  'release_path() { echo "$RELEASE/$1"; }; chown() { :; }; git_history')
+                  'release_path() { echo "$RELEASE/$1"; }; chown() { :; }; git_history Dockerfile')
         out = subprocess.run(["bash", "-c", script, "bash", LIB, func("git_history"), self.release, self.src, self.sha], capture_output=True, text=True)
         self.assertEqual((out.returncode, out.stdout), (0, ""), out.stderr)
         return os.path.isdir(os.path.join(self.release, ".git"))

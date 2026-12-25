@@ -614,6 +614,13 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.terminal(("появится", "\x04"), args=("env", "set", "shop", "TOKEN"))[1], 1)
         self.assertEqual(self.shared("user.env"), before)
 
+    def test_empty_value_only_on_purpose(self):
+        before = self.shared("user.env")
+        self.assertEqual(self.terminal(("появится", "\n"), ("да или нет", "нет\n"), args=("env", "set", "shop", "TOKEN"))[1], 1)
+        self.assertEqual(self.shared("user.env"), before)
+        self.assertEqual(self.terminal(("появится", "\n"), ("да или нет", "да\n"), ("да или нет", "нет\n"), args=("env", "set", "shop", "TOKEN"))[1], 0)
+        self.assertEqual(envkey.read_dotenv(os.path.join(self.root, "srv/apps/shop/shared/user.env"))["TOKEN"], "")
+
     def test_value_is_not_shown(self):
         key = "-----BEGIN\nsecret-line\n-----END"
         text, code = self.terminal(("появится", key + "\n"), ("да или нет", "да\n"), args=("env", "set", "shop", "PEM"))

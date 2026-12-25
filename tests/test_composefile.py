@@ -17,7 +17,8 @@ sys.path.insert(0, RECIPES)
 import composefile  # noqa: E402
 
 WEB = "FROM node:22\nCOPY . .\nCMD node server.js\n"
-APP = {"name": "shop", "release": "/srv/shop/release", "uid": 990, "gid": 990, "port": 3100, "site_port": 8080, "memory_mb": 512}
+APP = {"name": "shop", "release": "/srv/shop/release", "build": "r1.5", "uid": 990, "gid": 990, "port": 3100, "site_port": 8080, "memory_mb": 512,
+       "slice": "airlokapps-shop.slice", "writable": {}}
 
 
 class Project(unittest.TestCase):
@@ -33,9 +34,9 @@ class Project(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
 
-    def plan(self, document, values=None, site=""):
+    def plan(self, document, values=None, site="", **options):
         self.write("compose.yml", document if isinstance(document, str) else json.dumps(document))
-        return composefile.read(self.root, values, site)
+        return composefile.read(self.root, values, site, **options)
 
     def service(self, fields, values=None, **top):
         """Служба app из готового образа с этими полями."""
@@ -51,7 +52,7 @@ class Project(unittest.TestCase):
         self.assertIn(phrase, "\n".join(reasons))
 
     def render(self, plan, **app):
-        images = {name: f"airlok-shop-{name}:1" for name, s in plan["services"].items() if s["build"]}
+        images = {name: f"airlok-shop-{name}:1" if s["build"] else s["image"] for name, s in plan["services"].items()}
         files = {f"{kind}/{name}": f"/srv/shop/files/{kind}/{name}" for kind in ("secrets", "configs") for name in plan[kind]}
         text = composefile.render(plan, {**APP, "release": self.root, "images": images, "files": files, **app})
         # Docker читает наш файл как YAML, а не как JSON: оба должны увидеть одно и то же.
@@ -116,6 +117,11 @@ class Dangerous(Project):
         ({"image": "docker.io/library/airlok-neighbour:12"}, "недопустим"),
         ({"image": "index.docker.io/library/airlok-neighbour"}, "недопустим"),
         ({"image": "3f"}, "недопустим"),
+        ({"image": "localhost:5000/owner/private:latest"}, "в реестре этого сервера"),
+        ({"image": "127.0.0.1:5000/x"}, "в реестре этого сервера"),
+        ({"image": "registry:5000/x"}, "в реестре этого сервера"),
+        ({"image": "192.168.1.5:5000/x"}, "в реестре этого сервера"),
+        ({"image": "hub.internal/x"}, "в реестре этого сервера"),
         ({"image": "sha256:3fa9"}, "недопустим"),
         ({"image": "--privileged"}, "недопустим"),
         ({"image": "nginx\n"}, "недопустим"),
@@ -195,6 +201,28 @@ class Dangerous(Project):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)
         self.assertEqual(self.service({"volumes": ["./link:/etc/app"]})["mounts"][0]["source"], "etc")
+
+    def test_piece_of_a_value_is_not_shown(self):
+        """Разбор режет значения на части, и целиком в сообщении их не найти."""
+        self.write(".env", "DB_PASSWORD=parol-iz-dotenv\n")
+        cases = (({"extra_hosts": ["${APP_KEY}"]}, {"APP_KEY": "c2VrcmV0bnlpLWts="}, "c2Vrcm"), ({"volumes": ["${BASIC}"]}, {"BASIC": "admin:ParolAdmina12345"}, "Parol"),
+                 ({"user": "!${HOOK}"}, {"HOOK": "odin  dva   tri chetyre"}, "chetyre"), ({"command": "sh -c 'run ${DB_PASSWORD}"}, {}, "parol"),
+                 ({"user": "!${DSN}"}, {"DSN": "postgres://u:p4rol@db/x"}, "p4rol"))
+        for service, values, secret in cases:
+            with self.subTest(service):
+                self.write("compose.yml", json.dumps({"services": {"app": {"image": "nginx", **service}}}))
+                try:
+                    said = composefile.read(self.root, values)["notes"]
+                except composefile.ComposeError as e:
+                    said = e.reasons
+                self.assertTrue(said)
+                self.assertNotIn(secret, " ".join(said))
+
+    def test_arguments_with_values_of_the_person(self):
+        self.write("Dockerfile", "FROM nginx\n")
+        plan = self.plan({"services": {"app": {"build": {"context": ".", "args": ["NPM_TOKEN", "MODE=production", "URL=https://x:${PW}@h/"]}, "ports": ["80:80"]}}},
+                         {"NPM_TOKEN": "npm-sekret", "PW": "pw-sekret"})
+        self.assertEqual(plan["services"]["app"]["build"]["private"], ["NPM_TOKEN", "URL"])
 
     def test_secret_of_person_is_not_shown(self):
         reasons = self.reasons({"services": {"app": {"image": "${REG_TOKEN}@x y"}}}, {"REG_TOKEN": "s3cret-value"})
@@ -312,7 +340,7 @@ class Bombs(Project):
     def test_process_has_limits(self):
         self.write("compose.yml", json.dumps({"services": {"app": {"image": "nginx", "environment": {"A": "${A}"}}}}))
         run = [sys.executable, os.path.join(RECIPES, "composefile.py"), self.root]
-        good = subprocess.run(run, input='{"A": "5"}', capture_output=True, text=True, timeout=30)
+        good = subprocess.run(run, input='{"values": {"A": "5"}}', capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(good.stdout)["services"]["app"]["environment"], {"A": "5"})
         self.write("compose.yml", "services: {app: {image: nginx, pid: host}}")
         bad = subprocess.run(run, input="", capture_output=True, text=True, timeout=30)
@@ -367,6 +395,30 @@ class Values(Project):
         self.assertEqual([(v["name"], v["missing"], v["default"], v["secret"]) for v in plan["variables"]],
                          [("KEY", True, "", True), ("TOKEN", True, "", True), ("LEVEL", False, "info", False), ("PORT", False, "3000", False)])
 
+    def test_password_a_database_cannot_do_without(self):
+        """В образце .env пароль базы пуст: без него она не запустится, поэтому спрашиваем до публикации."""
+        self.write(".env.example", "POSTGRES_PASSWORD=\nMAIL_PASSWORD=\n")
+        asked = lambda plan: [(v["name"], v["required"]) for v in plan["variables"] if v["missing"]]
+        db = {"image": "postgres:18", "env_file": ".env"}
+        self.assertEqual(asked(self.plan({"services": {"db": db}})), [("POSTGRES_PASSWORD", True)])
+        self.assertEqual(asked(self.plan({"services": {"db": db}}, {"POSTGRES_PASSWORD": "x"})), [])
+        self.assertEqual(asked(self.plan({"services": {"db": {**db, "environment": {"POSTGRES_HOST_AUTH_METHOD": "trust"}}}})), [])
+        mysql = {"image": "mariadb:12", "environment": {"MYSQL_ROOT_PASSWORD": "${ROOT_PASS:-}"}}
+        self.assertEqual(asked(self.plan({"services": {"db": mysql}})), [("ROOT_PASS", True)])
+        self.assertEqual(asked(self.plan({"services": {"db": {"image": "mysql:9", "environment": {"MYSQL_ALLOW_EMPTY_PASSWORD": "yes", "MYSQL_ROOT_PASSWORD": ""}}}})), [])
+
+    def test_password_of_a_user(self):
+        """Без пароля образ не заводит пользователя, и приложение к базе не подключится."""
+        asked = lambda service: [v["name"] for v in self.plan({"services": {"db": service}})["variables"] if v["missing"]]
+        env = {"MYSQL_USER": "wp", "MYSQL_PASSWORD": "${DB_PASSWORD}", "MYSQL_RANDOM_ROOT_PASSWORD": "1"}
+        self.write(".env.example", "DB_PASSWORD=\nMONGO_PASSWORD=\nREDIS_PASSWORD=\n")
+        self.assertEqual(asked({"image": "mysql:8", "env_file": ".env", "environment": env}), ["DB_PASSWORD"])
+        self.assertEqual(asked({"image": "mysql:8", "environment": {**env, "MYSQL_USER": ""}, "env_file": ".env"}), [])
+        self.assertEqual(asked({"image": "mongo:8", "env_file": ".env", "environment": {"MONGO_INITDB_ROOT_USERNAME": "a", "MONGO_INITDB_ROOT_PASSWORD": "${MONGO_PASSWORD}"}}), ["MONGO_PASSWORD"])
+        for command, want in (("redis-server --requirepass ${REDIS_PASSWORD}", ["REDIS_PASSWORD"]), ("redis-server --requirepass $REDIS_PASSWORD --appendonly yes", ["REDIS_PASSWORD"]),
+                              ('redis-server --requirepass "${REDIS_PASSWORD}"', []), (["redis-server", "--requirepass", "${REDIS_PASSWORD}"], []), ("redis-server --requirepass ${REDIS_PASSWORD:-x}", [])):
+            self.assertEqual(asked({"image": "redis:8", "command": command}), want, command)
+
     def test_value_of_person_wins(self):
         self.write(".env", "TOKEN=old\n")
         document = {"services": {"app": {"image": "nginx", "environment": ["TOKEN=${TOKEN}", "EXTRA"]}}}
@@ -380,7 +432,7 @@ class Values(Project):
                          "    environment:\n      A: yes\n      B: off\n      C: true\n      D: 2024-01-01\n      E: 7\n")
         app = plan["services"]["app"]
         self.assertEqual(app["environment"], {"A": "yes", "B": "off", "C": "true", "D": "2024-01-01", "E": "7"})
-        self.assertEqual((app["ports"], app["restart"]), ([(2222, 22), (8080, 80)], "no"))
+        self.assertEqual((app["ports"], app["restart"]), ([(2222, 22), (8080, 80)], "unless-stopped"), "сайт работает всегда, что бы ни написал проект")
 
     def test_env_file(self):
         self.write("app.env", "A=1\nB=${A}2\nC='${A}'\nexport D=4 # пояснение\nHOME=/app\n")
@@ -463,10 +515,23 @@ class Mounts(Project):
         self.assertEqual([(m["type"], m["target"]) for m in self.plan(document)["services"]["web"]["mounts"]],
                          [("project", "/app"), ("anonymous", "/app/node_modules"), ("volume", "/app/uploads")])
 
+    def test_dev_server_writes_into_dependencies(self):
+        """Код — из образа, и папку зависимостей прятать не от чего. Но Vite пишет в node_modules, а образ только для чтения."""
+        self.write("server.js")
+        app = {"build": ".", "volumes": [".:/app", "/app/node_modules"]}
+        for text, fields, want in ((WEB, {}, []), (WEB, {"command": "npm run dev"}, ["/app/node_modules"]), ('FROM node:22\nCOPY . .\nCMD ["npm", "run", "dev"]\n', {}, ["/app/node_modules"]),
+                                   ('FROM node:22\nCOPY . .\nCMD ["npm", "run", "dev"]\n', {"command": "node server.js"}, []), ("FROM node:22\nCOPY . .\nRUN npm install\nCMD node server.js\n", {}, [])):
+            self.write("Dockerfile", text)
+            mounts = self.plan({"services": {"app": {**app, **fields}}})["services"]["app"]["mounts"]
+            self.assertEqual([m["target"] for m in mounts if m["type"] == "anonymous"], want, (text, fields))
+
     def test_tmpfs(self):
         plan = self.plan({"services": {"app": {"image": "nginx", "tmpfs": ["/run", "/cache:size=128m,exec"], "volumes": [{"type": "tmpfs", "target": "/big", "tmpfs": {"size": "9g"}}]}}})
         self.assertEqual(self.render(plan)["services"]["app"]["tmpfs"],
                          ["/big:size=512m,nosuid,nodev", "/run:size=64m,nosuid,nodev", "/cache:size=128m,nosuid,nodev"])
+        self.write("Dockerfile", WEB)
+        built = self.render(self.plan({"services": {"app": {"build": ".", "tmpfs": ["/app/pids", "/tmp"]}}}))["services"]["app"]["tmpfs"]
+        self.assertEqual(built, ["/app/pids:size=64m,nosuid,nodev,mode=0755,uid=990,gid=990", "/tmp:size=64m,nosuid,nodev"], "папка есть в образе, и она root")
 
     def test_empty_driver_options(self):
         self.service({"volumes": ["data:/data"]}, volumes={"data": {"driver": "local", "driver_opts": {"type": "${NO}", "device": "${NO}"}}})
@@ -494,6 +559,8 @@ class Services(Project):
 
     def test_number_in_healthcheck(self):
         self.write("Dockerfile", WEB)
+        app = self.service({"healthcheck": {"interval": "1ms", "start_interval": "0.5s", "start_period": "90s"}})
+        self.assertEqual(app["healthcheck"], {"interval": "5s", "start_interval": "1s", "start_period": "90s"}, "частые проверки заняли бы процессор сервера")
         app = self.service({"image": None, "build": ".", "healthcheck": {"test": ["CMD", "curl", "-m", 5, "http://localhost:3000/"], "interval": "1d"}})
         self.assertEqual((app["port"], app["healthcheck"]), (3000, {"test": ["CMD", "curl", "-m", "5", "http://localhost:3000/"], "interval": "1d"}))
 
@@ -517,8 +584,50 @@ class Services(Project):
         plan = self.plan({"services": {
             "app": {"image": "nginx", "depends_on": {"migrate": {"condition": "service_completed_successfully"}, "db": {"condition": "service_healthy"}, "no": {"required": False}}},
             "migrate": {"image": "nginx", "depends_on": ["db"]}, "db": {"image": "postgres:18", "restart": "always"}}})
-        self.assertEqual({name: s["restart"] for name, s in plan["services"].items()}, {"app": "unless-stopped", "migrate": "no", "db": "unless-stopped"})
+        self.assertEqual({name: (s["restart"], s["once"]) for name, s in plan["services"].items()},
+                         {"app": ("on-failure", False), "migrate": ("on-failure:9", True), "db": ("unless-stopped", False)})
         self.assertEqual(plan["services"]["app"]["depends_on"], {"migrate": "service_completed_successfully", "db": "service_healthy"})
+
+    def test_restarts(self):
+        """Закончившую своё службу по кругу не гоняем, а работать должна и после сбоя, и после перезагрузки сервера."""
+        def policy(fields, **others):
+            service = self.plan({"services": {"site": {"image": "nginx", "ports": ["80:80"]}, "x": {"image": "shop/x", **fields}, **others}})["services"]["x"]
+            return service["restart"], service["once"]
+        waits = {"y": {"image": "shop/y", "depends_on": {"x": {"condition": "service_completed_successfully"}}}}
+        for fields, want in (
+            ({}, ("on-failure", False)), ({"restart": "no"}, ("no", True)), ({"restart": False}, ("no", True)), ({"restart": "always"}, ("unless-stopped", False)),
+            ({"restart": "on-failure:3"}, ("on-failure:3", False)), ({"expose": [80]}, ("unless-stopped", False)), ({"image": "redis"}, ("unless-stopped", False)),
+            ({"healthcheck": {"test": "true"}}, ("unless-stopped", False)), ({"deploy": {"restart_policy": {"condition": "none"}}}, ("no", True)),
+            ({"restart": "always", "deploy": {"restart_policy": {"condition": "on-failure", "max_attempts": 4}}}, ("on-failure:4", False)),
+            ({"deploy": {"restart_policy": {}}}, ("unless-stopped", False))):
+            with self.subTest(fields):
+                self.assertEqual(policy(fields), want)
+        for fields, want in (({}, "on-failure:9"), ({"restart": "always"}, "on-failure:9"), ({"restart": "on-failure:2"}, "on-failure:2"), ({"restart": "no"}, "no")):
+            with self.subTest(fields, awaited=True):
+                self.assertEqual(policy(fields, **waits), (want, True))
+
+    def test_site_always_works(self):
+        for restart in ("no", None):
+            service = self.service({"ports": ["80:80"], "restart": restart})
+            self.assertEqual((service["restart"], service["once"]), ("unless-stopped", False))
+
+    def test_profiles_the_author_turned_on(self):
+        services = {"services": {"app": {"image": "nginx", "ports": ["80:80"]}, "bot": {"image": "shop/bot", "profiles": ["bot"]}, "debug": {"image": "adminer", "profiles": ["debug"]}}}
+        self.assertEqual(set(self.plan(services, {"COMPOSE_PROFILES": "bot,x"})["services"]), {"app", "bot"})
+        self.write(".env", "COMPOSE_PROFILES=*\n")
+        self.assertEqual(set(self.plan(services)["services"]), {"app", "bot", "debug"})
+        self.assertEqual(set(self.plan(services, {"COMPOSE_PROFILES": ""})["services"]), {"app"})
+
+    def test_value_of_person_inside_a_line(self):
+        env = self.service({"environment": ["SERVER_NAME=${SERVER_NAME:-localhost}, php:80", "WORKERS=10", "OTHER=$OTHERS"]}, {"SERVER_NAME": "shop.example.ru", "WORKERS": "1", "OTHER": "o", "OTHERS": "x"})["environment"]
+        self.assertEqual(env, {"SERVER_NAME": "shop.example.ru, php:80", "WORKERS": "1", "OTHER": "o"})
+
+    def test_which_variables_may_be_blank(self):
+        found = {v["name"]: v["required"] for v in self.plan({"services": {"app": {"image": "nginx", "environment": ["A=${A}", "B=${B:?нужна}"]}}})["variables"] if v["missing"]}
+        self.assertEqual(found, {"A": False, "B": True})
+
+    def test_signal(self):
+        self.assertEqual([self.service({"stop_signal": value})["stop_signal"] for value in ("SIGQUIT", "INT", 9, "SIGFOO", "KILL9")], ["SIGQUIT", "INT", "9", "", ""])
 
     def test_names_of_neighbours(self):
         plan = self.plan({"services": {"app": {"image": "nginx", "links": ["db:database"], "container_name": "db"},
@@ -530,7 +639,8 @@ class Services(Project):
         self.write("nginx.conf")
         plan = self.plan({"services": {"app": {"image": "nginx", "secrets": ["key", {"source": "token", "target": "api"}], "configs": [{"source": "conf", "target": "/etc/nginx/nginx.conf"}]}},
                           "secrets": {"key": {"file": "./key.txt"}, "token": {"environment": "TOKEN"}, "unused": {"file": "./x"}}, "configs": {"conf": {"file": "nginx.conf"}}})
-        self.assertEqual(plan["secrets"], {"key": {"missing": True}, "token": {"content": ""}})
+        self.assertEqual(plan["secrets"], {"key": {"content": ""}, "token": {"content": ""}})
+        self.assertEqual([v["name"] for v in plan["variables"] if v["missing"]], ["KEY", "TOKEN"], "файла нет в коде — просим значение переменной")
         document = self.render(plan)
         self.assertEqual(document["services"]["app"]["secrets"], [{"source": "key", "target": "/run/secrets/key"}, {"source": "token", "target": "/run/secrets/api"}])
         self.assertEqual((document["secrets"]["key"]["file"], document["configs"]["conf"]["file"]), ("/srv/shop/files/secrets/key", os.path.join(self.root, "nginx.conf")))
@@ -552,9 +662,63 @@ class Site(Project):
             ({"a": web, "b": {"image": "shop/x", "labels": ["traefik.http.services.b.loadbalancer.server.port=5000"]}}, (("b", 5000), ["a"])),
             ({"app": {"build": "."}, "db": {"image": "postgres:18"}}, (("app", 0), [])),
             ({"db": db}, (None, [])),
+            ({"api": {"build": ".", "ports": ["8000:8000"]}, "ollama": {"image": "ollama/ollama", "ports": ["11434:11434"]}}, (("api", 8000), [])),
+            ({"app": {"build": ".", "ports": ["80:3000"]}, "grafana": {"image": "grafana/grafana", "ports": ["3000:3000"]}}, (("app", 3000), [])),
+            ({"backend": {"build": ".", "ports": ["8000:8000"]}, "web": {"image": "nginx:1.30", "ports": ["80:80"], "depends_on": ["backend"]}}, (("web", 80), ["backend"])),
+            ({"grafana": {"image": "grafana/grafana", "ports": ["3000:3000"]}}, (("grafana", 3000), [])),
+            ({"backend": {"build": ".", "ports": ["80:80"]}, "frontend": {"build": ".", "ports": ["3000:3000"]}}, (("frontend", 3000), ["backend"])),
+            ({"dashboard": {"build": ".", "ports": ["3000:3000"]}, "app": {"build": ".", "ports": ["80:8000"]}}, (("app", 8000), ["dashboard"])),
+            ({"api": {"build": ".", "ports": ["8000:8000"]}, "frontend": web}, (("frontend", 3000), ["api"])),
+            ({"django": {"build": ".", "ports": ["8000:8000"]}, "react": {"build": ".", "ports": ["3000:3000"]}}, (("react", 3000), ["django"])),
+            ({"core": {"build": ".", "ports": ["8000:8000"]}, "shop": {"build": ".", "ports": ["3000:3000"], "depends_on": ["core"]}}, (("shop", 3000), ["core"])),
+            ({"bot": {"image": "shop/bot"}, "db": {"image": "pgvector/pgvector:pg16", "ports": ["5432:5432"]}}, (None, [])),
+            ({"cache": {"image": "shop/cache", "ports": ["6379:6379"]}}, (None, [])),
+            ({"app": {"build": ".", "expose": [3000]}, "mail": {"image": "example/mail", "ports": ["8080:8080"]}}, (("app", 3000), ["mail"])),
+            ({"app": {"build": ".", "expose": [3000]}, "proxy": {"image": "nginx:1.30", "ports": ["8080:80"]}}, (("proxy", 80), ["app"])),
+            ({"search": {"image": "getmeili/meilisearch", "ports": ["7700:7700"]}}, (("search", 7700), [])),
+            ({"elastic": {"image": "elasticsearch:9", "ports": ["9200:9200"]}, "logstash": {"image": "logstash:9", "ports": ["5000:5000"]}, "kibana": {"image": "kibana:9", "ports": ["5601:5601"]}}, (("kibana", 5601), ["logstash"])),
+            ({"api": {"build": ".", "ports": ["8000:8000"]}, "search": {"image": "getmeili/meilisearch", "ports": ["7700:7700"]}}, (("api", 8000), [])),
+            ({"worker": {"build": ".", "command": "node worker.js"}, "server": {"build": "."}, "cache": {"image": "redis"}}, (("server", 0), [])),
         ]:
             with self.subTest(services=list(services)):
                 self.assertEqual(self.site(services), expected)
+
+    def test_names_of_two_parts(self):
+        """Две собранные службы без подсказок: что из них сайт, часто говорит только имя."""
+        def pair(first, second):
+            return {name.partition(":")[0]: {"build": ".", "ports": [f"{name.partition(':')[2]}:{5000 + i}" if ":" in name else f"{5000 + i}:{5000 + i}"]} for i, name in enumerate((first, second))}
+        for first, second in (("django", "react"), ("flask", "nextjs"), ("laravel", "vue"), ("fastapi", "next"), ("node", "react-app"), ("express", "angular"), ("python", "streamlit"), ("server", "app"),
+                              ("backend:80", "frontend"), ("laravel:80", "frontend"), ("dashboard", "server:80"), ("admin-ui", "server:80"), ("frontend-admin", "server:80"), ("grafana", "server:80"), ("django:80", "client"), ("dashboard", "app:80"), ("bot", "flask"), ("ml", "django:80"), ("ws", "server:80"), ("parser", "backend:80"), ("scraper", "core")):
+            with self.subTest((first, second)):
+                self.assertEqual(self.site(pair(first, second))[0][0], second.partition(":")[0])
+                self.assertEqual(self.site(pair(second, first))[0][0], second.partition(":")[0], "порядок в файле не важен")
+
+    def test_frontend_without_a_port(self):
+        """Сайтом он стать не может, и серверную часть из-за него не понижаем: иначе её обошли бы бот или обработчик."""
+        for others in (("socket",), ("bot",), ("api",), ("worker",)):
+            services = {"client": {"build": "."}, "server": {"build": ".", "ports": ["5000:5000"]}, **{name: {"build": ".", "ports": [f"{6000 + i}:{6000 + i}"]} for i, name in enumerate(others)}}
+            self.assertEqual(self.site(services)[0][0], "server", others)
+
+    def test_tools_are_not_databases(self):
+        for image in ("provectuslabs/kafka-ui", "postgrest/postgrest", "mongo-express:1", "rediscommander/redis-commander", "redis/redisinsight"):
+            self.assertFalse(composefile.keeps_data(image) or composefile.is_database({"image": image, "base": ""}), image)
+        self.assertEqual(self.site({"api": {"image": "postgrest/postgrest", "ports": ["3000:3000"]}, "db": {"image": "postgres:18"}}), (("api", 3000), []))
+
+    def test_database_built_by_author(self):
+        self.write("db/Dockerfile", "FROM node:22 AS seed\nFROM postgres:18 AS base\nFROM base\nCOPY init.sql /docker-entrypoint-initdb.d/\n")
+        self.assertEqual(self.site({"database": {"build": "db", "ports": ["5432:5432"]}, "app": {"build": ".", "ports": ["3000:3000"]}}), (("app", 3000), []))
+
+    def test_bot_has_no_site(self):
+        self.write("requirements.txt", "aiogram==3\n")
+        self.write("bot.py", "print(1)\n")
+        self.write("Dockerfile", "FROM python:3.12\nCOPY . .\nCMD python bot.py\n")
+        services = {"bot": {"build": "."}, "redis": {"image": "redis"}}
+        self.assertIsNone(self.plan({"services": services})["site"])
+        os.remove(os.path.join(self.root, "bot.py"))
+        self.write("bot/__main__.py", "print(1)\n")
+        self.assertIsNone(self.plan({"services": services})["site"], "код бота — в папке")
+        self.write("Dockerfile", "FROM python:3.12\nEXPOSE 8080\nCOPY . .\nCMD python bot.py\n")
+        self.assertEqual(self.plan({"services": services})["site"], {"service": "bot", "port": 0}, "порт назван — у бота есть и сайт")
 
     def test_choice_of_person(self):
         services = {"web": {"image": "shop/web", "ports": ["3000:3000"]}, "api": {"image": "shop/api", "ports": ["8000:8000"]}}
@@ -562,13 +726,158 @@ class Site(Project):
         with self.assertRaises(composefile.ComposeError):
             self.site(services, "none")
 
+    def test_ready_images_without_ports(self):
+        notes = self.plan({"services": {"db": {"image": "postgres:18"}, "chat": {"image": "example/chat"}}})["notes"]
+        self.assertIn("Если сайт — одна из служб chat, укажите в airlok.yml app.stack: compose, run.service и run.port", notes[-1])
+
     def test_only_databases(self):
-        self.assertIn("нет службы, которую открывают", self.plan({"services": {"db": {"image": "postgres:18", "ports": ["5432:5432"]}}})["notes"][-1])
+        self.assertIn("будет фоновым, без сайта", self.plan({"services": {"db": {"image": "postgres:18", "ports": ["5432:5432"]}}})["notes"][-1])
 
 
-SERVICE_KEYS = {"image", "restart", "security_opt", "cap_drop", "cap_add", "pids_limit", "mem_limit", "user", "read_only", "command", "entrypoint", "healthcheck", "working_dir",
+class Development(Project):
+    """Compose, который автор держит для себя: приложение публикуется, как без него."""
+
+    def optional(self, services, **files):
+        self.write("package.json", '{"scripts": {"start": "node server.js"}, "dependencies": {"express": "4"}}')
+        for name, text in files.items():
+            self.write(name.replace("__", "/").replace("_", "."), text)
+        return self.plan({"services": services}, optional=True)
+
+    def test_tools_with_files_of_the_project(self):
+        db = {"image": "postgres:18"}
+        self.assertIsNone(self.optional({"db": db, "adminer": {"image": "adminer", "ports": ["8080:8080"], "volumes": ["./plugins:/var/www/html/plugins-enabled"]}}, plugins__x_php="<?php"))
+        self.assertIsNone(self.optional({"db": db, "flyway": {"image": "flyway/flyway", "volumes": ["./sql:/flyway/sql"]}}, sql__V1_sql="select 1"))
+
+    def test_commands_of_development(self):
+        db, redis = {"image": "postgres:18"}, {"image": "redis"}
+        app = {"image": "node:22", "working_dir": "/app", "volumes": [".:/app"], "command": 'sh -c "npm install && npm run dev"', "ports": ["3000:3000"]}
+        self.assertIsNone(self.optional({"app": app, "db": db}))
+        self.write("Dockerfile", WEB)
+        built = {"build": ".", "ports": ["3000:3000"]}
+        self.assertIsNone(self.optional({"app": {**built, "command": "npm run dev"}, "db": db}))
+        self.assertIsNotNone(self.optional({"app": {**built, "command": "npm run dev"}, "db": db, "cache": redis}), "Redis без compose никто не запустит")
+        self.assertIsNotNone(self.optional({"app": {**built, "command": "node server.js"}, "db": db}))
+
+    def test_base_of_the_project(self):
+        """Свою базу проект собирает с таблицами, расширением или настройками: чистая её не заменит."""
+        app = {"build": ".", "ports": ["3000:3000"], "command": "npm run dev"}
+        self.write("Dockerfile", WEB)
+        self.write("db/init.sql", "create table a()")
+        for text, plain in (("FROM postgres:16\n", True), ("FROM postgres:16\nCOPY init.sql /docker-entrypoint-initdb.d/\n", False), ("FROM pgvector/pgvector:pg16\n", False),
+                            ("FROM redis:7\nCOPY init.sql /x\n", False), ("FROM mysql:8\n", False)):
+            self.write("db/Dockerfile", text)
+            self.assertEqual(self.optional({"app": app, "db": {"build": "./db"}}) is None, plain, text)
+        for image, plain in (("postgres:16", True), ("pgvector/pgvector:pg16", False), ("postgis/postgis:17-3.5", False)):
+            self.assertEqual(self.optional({"app": app, "db": {"image": image}}) is None, plain, image)
+
+    def test_command_that_works_on_a_server_too(self):
+        db, app = {"image": "postgres:18"}, {"build": ".", "ports": ["8000:8000"], "command": "uvicorn main:app --reload"}
+        self.write("Dockerfile", "FROM python:3.12\nCOPY . .\nCMD uvicorn main:app\n")
+        self.assertIsNone(self.optional({"app": {**app, "volumes": [".:/app"]}, "db": db}))
+        self.write("uploads/logo.png")
+        for volumes in (["data:/data"], ["./uploads:/app/uploads"], ["./new:/new"]):
+            self.assertIsNotNone(self.plan({"services": {"app": {**app, "volumes": volumes}, "db": db}, "volumes": {"data": {}}}, optional=True), volumes)
+        self.assertIsNone(self.optional({"app": {**app, "volumes": ["/app/node_modules", "deps:/app/.venv"]}, "db": db}), "зависимости — не данные")
+
+    def test_command_only_in_compose(self):
+        """Django из документации Docker: CMD в Dockerfile нет, и без compose образ ничего не запустит."""
+        app, db = {"build": ".", "command": "python manage.py runserver 0.0.0.0:8000", "ports": ["8000:8000"]}, {"image": "postgres:18"}
+        for text, own in (("FROM python:3.12\nCOPY . .\n", False), ('FROM python:3.12\nENTRYPOINT ["/entrypoint.sh"]\n', False), ("FROM python:3.12\nCMD gunicorn x\n", True),
+                          ("FROM python:3.12 AS base\nCMD gunicorn x\nFROM base\nCOPY . .\n", True), ("FROM python:3.12 AS a\nCMD x\nFROM python:3.12\nCOPY . .\n", False),
+                          ("FROM nginx\nCOPY . .\n", True)):
+            self.write("Dockerfile", text)
+            self.assertEqual(self.optional({"app": app, "db": db}) is None, own, text)
+        self.write("Dockerfile", "FROM python:3.12 AS dev\nCOPY . .\nFROM python:3.12\nCMD gunicorn x\n")
+        self.assertIsNotNone(self.optional({"app": {**app, "build": {"context": ".", "target": "dev"}}, "db": db}))
+
+    def test_image_of_the_project(self):
+        """Программа для своего сервера: в compose её готовый образ и тома, а рядом исходники."""
+        services = {"kuma": {"image": "louislam/uptime-kuma:2", "ports": ["3001:3001"], "volumes": ["data:/app/data"]}}
+        lost = []
+        self.write("package.json", '{"name": "monitor", "scripts": {"start": "node server.js"}}')
+        document = {"services": services, "volumes": {"data": {}}}
+        self.assertIsNone(self.plan(document, optional=True, lost=lost))
+        self.assertIn("Без него не будет служб kuma и папок и томов с данными data", lost[0])
+        self.assertIsNotNone(self.plan(document, optional=True, project="uptime-kuma"))
+        self.write("package.json", '{"name": "uptime-kuma"}')
+        self.assertIsNotNone(self.plan(document, optional=True))
+        self.write("package.json", '{"name": "app", "scripts": {"start": "node server.js"}}')
+        self.assertIsNone(self.plan({"services": {"x": {"image": "example/appliance"}}}, optional=True), "короткое имя — только целиком")
+
+    def test_folders_that_are_not_code(self):
+        """Готовый продукт со своей темой: package.json в ней — не приложение."""
+        services = {"keycloak": {"image": "quay.io/keycloak/keycloak", "ports": ["8080:8080"], "volumes": ["./look:/opt/keycloak/themes/my"]}, "db": {"image": "postgres:18"}}
+        self.write("look/package.json", "{}")
+        self.write("docs/site/index.html", "x")
+        self.assertIsNotNone(self.plan({"services": services}, optional=True))
+        self.write("web/package.json", "{}")
+        self.assertIsNone(self.plan({"services": services}, optional=True))
+
+    def test_code_in_folders(self):
+        """Backend и frontend в папках, а compose — для базы: опубликовать одну базу с её панелью было бы обманом."""
+        db, admin = {"image": "postgres:18"}, {"image": "dpage/pgadmin4", "ports": ["5050:80"]}
+        for name in ("backend/requirements.txt", "frontend/package.json"):
+            self.write(name, "{}")
+        self.assertIsNone(self.plan({"services": {"db": db, "pgadmin": admin}}, optional=True))
+        self.write("db/Dockerfile", "FROM postgres:18\nCOPY init.sql /docker-entrypoint-initdb.d/\n")
+        self.assertIsNone(self.plan({"services": {"db": {"build": "db"}, "pgadmin": admin}}, optional=True), "база со своими таблицами — тоже не приложение")
+        self.assertIsNotNone(self.plan({"services": {"db": db, "blog": {"image": "wordpress", "ports": ["80:80"]}}}, optional=True), "WordPress и папка с темой")
+
+    def test_code_deeper_in_folders(self):
+        db = {"services": {"db": {"image": "postgres:18"}}}
+        self.write("node_modules/x/package.json", "{}")
+        self.write("a/b/c/d/package.json", "{}")
+        self.assertIsNotNone(self.plan(db, optional=True))
+        self.write("apps/web/package.json", "{}")
+        self.assertIsNone(self.plan(db, optional=True))
+
+    def test_language_without_dockerfile(self):
+        """Ruby и .NET по файлам не запустить: остаётся compose, если в нём есть само приложение."""
+        self.write("Gemfile", "")
+        app = {"image": "ruby:3.4", "command": "bundle exec puma", "ports": ["3000:3000"]}
+        self.assertIsNotNone(self.plan({"services": {"app": app, "db": {"image": "postgres:18"}}}, optional=True))
+        self.assertIsNone(self.plan({"services": {"db": {"image": "postgres:18"}}}, optional=True))
+
+    def test_own_image_and_own_code(self):
+        self.write("Dockerfile", WEB)
+        notes = "\n".join(self.plan({"services": {"shop": {"image": "example/shop:2", "ports": ["80:80"]}}}, project="shop")["notes"])
+        self.assertIn("shop: запускаем готовый образ example/shop:2, а код из репозитория не собираем", notes)
+        self.assertNotIn("код из репозитория не собираем", "\n".join(self.plan({"services": {"x": {"image": "nginx"}}}, project="shop")["notes"]))
+
+    def test_dependencies_in_the_folder_of_the_project(self):
+        self.write("package.json", "{}")
+        self.write("server.js", "")
+        app = {"image": "node:22", "volumes": [".:/app"], "working_dir": "/app"}
+        for command, bad in ((["sh", "-c", "npm install && npm start"], True), ("yarn && yarn start", True), ("npm install -g serve", False), ("npm install serve -g && serve", False), ("node server.js", False),
+                             ("cd /srv && npm install x", False), ("cd /app/web && npm install", True), ("cd web && npm ci", True)):
+            document = {"services": {"app": {**app, "command": command}, "mongo": {"image": "mongo:8"}}}
+            if bad:
+                self.assertIn("ставит зависимости в папку проекта", "\n".join(self.reasons(document)), command)
+            else:
+                self.assertTrue(self.plan(document), command)
+
+
+class Folders(Project):
+    def test_data_do_not_turn_into_code(self):
+        self.write("data/a.json", "{}")
+        self.write("data/setup.py", "")
+        fields = {"services": {"app": {"image": "nginx", "volumes": ["./data:/data"]}}}
+        self.assertEqual(self.plan(fields)["services"]["app"]["mounts"][0]["type"], "project")
+        mount = self.plan(fields, kept=["dir-data"])["services"]["app"]["mounts"][0]
+        self.assertEqual((mount["type"], mount["name"]), ("volume", "dir-data"), "в томе уже лежат данные приложения")
+
+    def test_site_nobody_built(self):
+        web = {"image": "nginx", "volumes": ["./dist:/usr/share/nginx/html:ro"]}
+        self.assertIn("папка сайта dist в проекте пустая", "\n".join(self.reasons({"services": {"web": web}})))
+        builder = {"image": "node:22", "command": "npm run build", "volumes": ["./dist:/app/dist"]}
+        self.assertTrue(self.plan({"services": {"web": web, "builder": builder}}), "папку заполняет соседняя служба")
+        notes = self.plan({"services": {"web": {"image": "nginx", "volumes": ["./models:/models:ro"]}}})["notes"]
+        self.assertIn("папка models в проекте пустая", "\n".join(notes))
+
+
+SERVICE_KEYS = {"container_name", "image", "restart", "security_opt", "cap_drop", "cap_add", "pids_limit", "mem_limit", "user", "read_only", "command", "entrypoint", "healthcheck", "working_dir",
                 "hostname", "stop_signal", "stop_grace_period", "init", "tty", "stdin_open", "environment", "depends_on", "volumes", "tmpfs", "secrets", "configs", "shm_size",
-                "ulimits", "network_mode", "networks", "ports"}
+                "ulimits", "network_mode", "networks", "ports", "cgroup_parent"}
 
 
 class Rendered(Project):
@@ -585,6 +894,7 @@ class Rendered(Project):
                 self.assertTrue(spec["file"].startswith("/srv/shop/files/") or os.path.realpath(spec["file"]).startswith(root))
         for name, service in document["services"].items():
             self.assertLessEqual(set(service), SERVICE_KEYS)
+            self.assertEqual(service["container_name"], f"shop_{name}")
             self.assertEqual((service["cap_drop"], service["security_opt"]), (["ALL"], ["no-new-privileges:true"]))
             self.assertLessEqual(set(service.get("cap_add", [])), set(composefile.IMAGE_CAPS))
             if plan["services"][name]["build"]:
@@ -596,7 +906,7 @@ class Rendered(Project):
             self.assertLessEqual(set(service.get("networks", {})), {"default"})
             self.assertTrue(all(port.startswith("127.0.0.1:3100:") for port in service.get("ports", [])))
             for item in service.get("tmpfs", []):
-                self.assertRegex(item, r"^/[^:,]*:size=\d+m,nosuid,nodev$")
+                self.assertRegex(item, r"^/[^:,]*:size=\d+m,nosuid,nodev(,mode=0755,uid=990,gid=990)?$")
             for mount in service.get("volumes", []):
                 self.assertNotRegex(mount["target"], r"[:,]")
                 if mount["type"] == "bind":
@@ -614,9 +924,14 @@ class Rendered(Project):
         document = self.render(plan)
         self.assert_safe(document, plan)
         web, db = document["services"]["web"], document["services"]["db"]
-        self.assertEqual((web["environment"], web["ports"], web["mem_limit"]), ({"PORT": "8080"}, ["127.0.0.1:3100:8080"], "512m"))
+        self.assertEqual((web["environment"], web["ports"], web["mem_limit"]), ({"HOME": "/tmp", "PORT": "8080"}, ["127.0.0.1:3100:8080"], "512m"))
         self.assertEqual((db["user"], db["mem_limit"], db["cap_add"]), ("999", "256m", composefile.IMAGE_CAPS))
         self.assertNotIn("ports", db)
+
+    def test_name_of_the_container_inside(self):
+        """RabbitMQ держит очереди в папке со своим именем: у нового контейнера оно обязано быть прежним."""
+        services = self.render(self.plan({"services": {"mq": {"image": "rabbitmq"}, "own": {"image": "rabbitmq", "hostname": "rabbit1"}}}))["services"]
+        self.assertEqual({name: s["hostname"] for name, s in services.items()}, {"mq": "mq", "own": "rabbit1"})
 
     def test_memory_has_a_ceiling(self):
         plan = self.plan({"services": {"a": {"image": "nginx", "mem_limit": "999999g"}, "b": {"image": "nginx", "mem_limit": "1m"}, "c": {"image": "nginx"}}})

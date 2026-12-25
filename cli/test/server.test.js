@@ -74,6 +74,9 @@ test('installFailure tells a missing curl, a failed download and a sudo password
     assert.match(problem(1, line, ubuntu), /^sudo_password: У ubuntu sudo спрашивает пароль/, line)
     assert.equal(problem(1, line, root), null)
   }
+  for (const line of ['bash: line 1: sudo: command not found', 'sh: 1: sudo: not found']) {
+    assert.match(problem(127, line, ubuntu), /^sudo_password: .*нет sudo.*server connect root@1\.2\.3\.4/, line)
+  }
 })
 
 test('installInput puts the attempt before the token', () => {

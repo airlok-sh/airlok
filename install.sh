@@ -33,12 +33,16 @@
 
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+# После su без дефиса в Debian программ для root в PATH нет.
+[[ :$PATH: == *:/usr/sbin:* ]] || export PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
 
 DASHBOARD_RE='^https?://[A-Za-z0-9.-]+(:[0-9]+)?$'
 REPO=${AIRLOK_REPO:-https://github.com/airlok-sh/airlok}
 DIR=/opt/airlok
 SIGNERS_CONF=/etc/airlok/allowed_signers
 POLICY_CONF=/etc/airlok/policy.env
+# Единственный список систем: server-base.sh читает эту строку отсюда, а с осмотром (checkup.py) её сверяет тест.
+SUPPORTED_OS="ubuntu-22.04 ubuntu-24.04 ubuntu-26.04 debian-13"
 
 # Открытые ключи подписи версий Airlok — те же, что в recipes/allowed_signers. Встроены в скрипт,
 # который отдаёт airlok.ru, а не берутся из клона: иначе новая версия из GitHub назначала бы
@@ -51,7 +55,10 @@ EOF
 }
 
 die() {
-	printf 'Ошибка: %s\n' "$*" >&2
+	local text=$*
+	# В Debian sudo ставит уже сам Airlok, а до этого совет с ним не сработал бы: root обходится без него.
+	command -v sudo >/dev/null || text=$(sed -E 's/(^|[ (])sudo ([a-z/-])/\1\2/g' <<<"$text")
+	printf 'Ошибка: %s\n' "$text" >&2
 	exit 1
 }
 
@@ -199,16 +206,36 @@ report_finish() {
 # check_os — та ли система. Проверки сервера слово в слово повторены в recipes/server-base.sh: рецептов ещё нет, а отказать
 # надо сразу, до вопроса о токене. Совпадение проверяет тест.
 check_os() {
-	local id name code=start/os_unsupported
+	local id name code=start/os_unsupported why=""
 	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}-${VERSION_ID:-}") || id=""
+	if [[ -n $id && " $SUPPORTED_OS " == *" $id "* ]]; then
+		SERVER_OS=$id
+		return
+	fi
+	name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
 	case $id in
-	ubuntu-22.04 | ubuntu-24.04 | ubuntu-26.04) OS_VERSION=${id#ubuntu-} ;;
-	*)
-		name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
-		[[ $id != ubuntu-* ]] || code=preflight/os_version
-		die_as "$code" "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
-		;;
+	debian-[0-9] | debian-1[0-2]) code=preflight/os_version why=" — в ней слишком старый Docker Compose" ;;
+	ubuntu-* | debian-*) code=preflight/os_version ;;
 	esac
+	die_as "$code" "Airlok ставится на $(os_names), а здесь ${name:-другая система}${why}: переустановите сервер с Ubuntu 24.04 или Debian 13 в панели хостера (данные на нём сотрутся) или возьмите другой"
+}
+
+# os_title СИСТЕМА — название словами: ubuntu-24.04 → Ubuntu 24.04.
+os_title() {
+	case $1 in
+	ubuntu-*) echo "Ubuntu ${1#*-}" ;;
+	debian-*) echo "Debian ${1#*-}" ;;
+	esac
+}
+
+# os_names — все подходящие системы словами.
+os_names() {
+	local os out="" last=""
+	for os in $SUPPORTED_OS; do
+		out+=${last:+${out:+, }$last}
+		last=$(os_title "$os")
+	done
+	echo "${out:+$out и }$last"
 }
 
 # check_resources — хватит ли памяти и места и свободны ли порты для первой установки.
@@ -222,7 +249,7 @@ check_resources() {
 		die_as preflight/low_disk "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
 	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | grep -v '"nginx"' || true)
 	[[ -z $busy ]] || die_as "preflight/ports_busy $(port_owner "$busy")" "$(port_busy "$busy")"
-	SERVER_FACTS="Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
+	SERVER_FACTS="$(os_title "$SERVER_OS"), ${mem} МБ памяти, ${disk} МБ на диске"
 }
 
 # port_program СТРОКИ_SS — имя программы, которая заняла порт.
@@ -291,8 +318,8 @@ apt_reason() {
 	case $1 in
 	*"No space left"* | *"not enough free space"* | *"You don't have enough free space"*) echo "на диске кончилось место: освободите его и запустите команду ещё раз" ;;
 	*"Cannot allocate memory"* | *"Out of memory"*) echo "не хватило памяти: остановите лишние программы или увеличьте память в панели хостера и запустите команду ещё раз" ;;
-	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "пакеты не скачались, зеркало Ubuntu недоступно или на сервере нет интернета: проверьте сеть (sudo apt-get update) и запустите команду ещё раз" ;;
-	*"Unable to locate package"* | *"has no installation candidate"*) echo "в источниках apt нет нужных пакетов: включите раздел universe (sudo add-apt-repository universe) и запустите команду ещё раз" ;;
+	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "пакеты не скачались, зеркало с ними недоступно или на сервере нет интернета: проверьте сеть (sudo apt-get update) и запустите команду ещё раз" ;;
+	*"Unable to locate package"* | *"has no installation candidate"*) echo "в источниках apt нет нужных пакетов: в Ubuntu включите раздел universe (sudo add-apt-repository universe), в Debian проверьте, что в /etc/apt подключён раздел main, и запустите команду ещё раз" ;;
 	*"unmet dependencies"* | *"Unmet dependencies"* | *"held broken packages"*) echo "пакеты на сервере конфликтуют: выполните sudo apt-get --fix-broken install и запустите команду ещё раз" ;;
 	*) echo "ошибка apt — в строках выше: исправьте её и запустите команду ещё раз" ;;
 	esac
@@ -311,11 +338,11 @@ apt_repair() {
 
 pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) == [hi]i* ]]; }
 
-# iptables_package — пакет, который возвращает правила человека после перезагрузки. С Ubuntu 24.04 apt удаляет его,
+# iptables_package — пакет, который возвращает правила человека после перезагрузки. В Debian и с Ubuntu 24.04 apt удаляет его,
 # когда ставит ufw.
 iptables_package() {
 	local p
-	[[ $OS_VERSION != 22.04 ]] || return 1
+	[[ $SERVER_OS != ubuntu-22.04 ]] || return 1
 	for p in iptables-persistent netfilter-persistent; do
 		pkg_installed "$p" || continue
 		echo "$p"
@@ -462,7 +489,7 @@ update_clone() {
 
 report_start "$@" || true
 install_mark step start
-[[ $EUID -eq 0 ]] || die_as not_root "запустите через sudo"
+[[ $EUID -eq 0 ]] || die_as not_root "запустите через sudo, а если его на сервере нет, войдите как root: su -"
 check_os
 
 dashboard=""

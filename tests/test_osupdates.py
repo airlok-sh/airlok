@@ -168,7 +168,7 @@ class HolderTest(unittest.TestCase):
     def test_unattended_upgrades_by_unit(self):
         self.write("locks", f"1: POSIX  ADVISORY  WRITE 1234 {self.key} 0 EOF\n")
         self.process(1234, "unattended-upgr", "0::/system.slice/apt-daily-upgrade.service\n")
-        self.assertEqual(osupdates.holder((self.lock,), self.proc), "ставятся автообновления Ubuntu (unattended-upgr, PID 1234)")
+        self.assertEqual(osupdates.holder((self.lock,), self.proc), "ставятся автообновления системы (unattended-upgr, PID 1234)")
 
     def test_manual_apt_over_ssh(self):
         self.write("locks", f"1: POSIX  ADVISORY  WRITE 77 {self.key} 0 EOF\n")
@@ -185,15 +185,15 @@ class HolderTest(unittest.TestCase):
 
     def test_wait_lock_prints_each_new_holder(self):
         steps = [[self.lock], [self.lock], [self.lock], []]
-        holders = iter(["Ubuntu проверяет обновления (apt.systemd.daily, PID 1)", "Ubuntu проверяет обновления (apt.systemd.daily, PID 1)",
-                        "ставятся автообновления Ubuntu (unattended-upgr, PID 2)"])
+        holders = iter(["проверяются обновления системы (apt.systemd.daily, PID 1)", "проверяются обновления системы (apt.systemd.daily, PID 1)",
+                        "ставятся автообновления системы (unattended-upgr, PID 2)"])
         out = io.StringIO()
         with mock.patch.object(osupdates, "busy", lambda paths: steps.pop(0)), \
                 mock.patch.object(osupdates, "holder", lambda paths, proc: next(holders)), redirect_stdout(out):
             self.assertTrue(osupdates.wait_lock(10, paths=(self.lock,), poll=0))
         self.assertEqual(out.getvalue().splitlines(), [
-            "  система занята: Ubuntu проверяет обновления (apt.systemd.daily, PID 1), ждём…",
-            "  система занята: ставятся автообновления Ubuntu (unattended-upgr, PID 2), ждём…",
+            "  система занята: проверяются обновления системы (apt.systemd.daily, PID 1), ждём…",
+            "  система занята: ставятся автообновления системы (unattended-upgr, PID 2), ждём…",
         ])
 
 

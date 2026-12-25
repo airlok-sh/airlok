@@ -28,10 +28,12 @@ AUTH_LOG=/var/log/auth.log
 APT_LOG=/var/log/airlok-apt.log
 APT_LOCK_WAIT=${AIRLOK_APT_LOCK_WAIT:-600}
 # Установка зовёт apt два-три раза подряд: списки пакетов моложе этого заново не скачиваем. Отметку
-# ставит и install.sh, когда ставит git, и ежедневное обновление списков самой Ubuntu.
+# ставит и install.sh, когда ставит git, и ежедневное обновление списков самой системой.
 APT_STAMPS=(/var/lib/airlok/apt-lists.stamp /var/lib/apt/periodic/update-success-stamp)
 APT_FRESH_MINUTES=10
 NGINX_PENDING=/var/lib/airlok/nginx-pending
+# Список систем — в install.sh: он нужен ещё до скачивания рецептов.
+SUPPORTED_OS=$(sed -n 's/^SUPPORTED_OS="\(.*\)"$/\1/p' "${RECIPES_DIR%/*}/install.sh" 2>/dev/null) || SUPPORTED_OS=""
 NGINX_WHY="посмотрите причину (sudo journalctl -u nginx -n 20), исправьте"
 
 # Сервер уже готовили раньше: так повторный запуск узнаётся без новых флагов, ведь update.sh
@@ -41,11 +43,11 @@ installed_before() {
 	[[ -e /etc/nginx/snippets/airlok-security-headers.conf || -e $DASHBOARD_CONF ]] || grep -qsvx 'FIREWALL=off' "$SERVER_CONF"
 }
 
-# iptables_package — пакет, который возвращает правила человека после перезагрузки. С Ubuntu 24.04 apt удаляет его,
+# iptables_package — пакет, который возвращает правила человека после перезагрузки. В Debian и с Ubuntu 24.04 apt удаляет его,
 # когда ставит ufw.
 iptables_package() {
 	local p
-	[[ $OS_VERSION != 22.04 ]] || return 1
+	[[ $SERVER_OS != ubuntu-22.04 ]] || return 1
 	for p in iptables-persistent netfilter-persistent; do
 		pkg_installed "$p" || continue
 		echo "$p"
@@ -72,16 +74,36 @@ web_ports_busy() { ss -H -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | g
 # check_os — та ли система. Проверки сервера слово в слово повторены в install.sh: там рецептов ещё нет, а отказать надо
 # сразу, до вопроса о токене. Совпадение проверяет тест.
 check_os() {
-	local id name code=start/os_unsupported
+	local id name code=start/os_unsupported why=""
 	id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}-${VERSION_ID:-}") || id=""
+	if [[ -n $id && " $SUPPORTED_OS " == *" $id "* ]]; then
+		SERVER_OS=$id
+		return
+	fi
+	name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
 	case $id in
-	ubuntu-22.04 | ubuntu-24.04 | ubuntu-26.04) OS_VERSION=${id#ubuntu-} ;;
-	*)
-		name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || name=""
-		[[ $id != ubuntu-* ]] || code=preflight/os_version
-		die_as "$code" "Airlok ставится на Ubuntu 22.04, 24.04 и 26.04, а здесь ${name:-другая система}: переустановите сервер с Ubuntu 24.04 в панели хостера (данные на нём сотрутся) или возьмите другой"
-		;;
+	debian-[0-9] | debian-1[0-2]) code=preflight/os_version why=" — в ней слишком старый Docker Compose" ;;
+	ubuntu-* | debian-*) code=preflight/os_version ;;
 	esac
+	die_as "$code" "Airlok ставится на $(os_names), а здесь ${name:-другая система}${why}: переустановите сервер с Ubuntu 24.04 или Debian 13 в панели хостера (данные на нём сотрутся) или возьмите другой"
+}
+
+# os_title СИСТЕМА — название словами: ubuntu-24.04 → Ubuntu 24.04.
+os_title() {
+	case $1 in
+	ubuntu-*) echo "Ubuntu ${1#*-}" ;;
+	debian-*) echo "Debian ${1#*-}" ;;
+	esac
+}
+
+# os_names — все подходящие системы словами.
+os_names() {
+	local os out="" last=""
+	for os in $SUPPORTED_OS; do
+		out+=${last:+${out:+, }$last}
+		last=$(os_title "$os")
+	done
+	echo "${out:+$out и }$last"
 }
 
 # check_resources — хватит ли памяти и места и свободны ли порты для первой установки.
@@ -95,7 +117,7 @@ check_resources() {
 		die_as preflight/low_disk "нужно хотя бы 5 ГБ свободного места, а здесь ${disk} МБ: освободите место или увеличьте диск в панели хостера и запустите команду ещё раз"
 	busy=$(ss -H -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | grep -v '"nginx"' || true)
 	[[ -z $busy ]] || die_as "preflight/ports_busy $(port_owner "$busy")" "$(port_busy "$busy")"
-	SERVER_FACTS="Ubuntu ${OS_VERSION}, ${mem} МБ памяти, ${disk} МБ на диске"
+	SERVER_FACTS="$(os_title "$SERVER_OS"), ${mem} МБ памяти, ${disk} МБ на диске"
 }
 
 # port_program СТРОКИ_SS — имя программы, которая заняла порт.
@@ -164,8 +186,8 @@ apt_reason() {
 	case $1 in
 	*"No space left"* | *"not enough free space"* | *"You don't have enough free space"*) echo "на диске кончилось место: освободите его и запустите команду ещё раз" ;;
 	*"Cannot allocate memory"* | *"Out of memory"*) echo "не хватило памяти: остановите лишние программы или увеличьте память в панели хостера и запустите команду ещё раз" ;;
-	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "пакеты не скачались, зеркало Ubuntu недоступно или на сервере нет интернета: проверьте сеть (sudo apt-get update) и запустите команду ещё раз" ;;
-	*"Unable to locate package"* | *"has no installation candidate"*) echo "в источниках apt нет нужных пакетов: включите раздел universe (sudo add-apt-repository universe) и запустите команду ещё раз" ;;
+	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "пакеты не скачались, зеркало с ними недоступно или на сервере нет интернета: проверьте сеть (sudo apt-get update) и запустите команду ещё раз" ;;
+	*"Unable to locate package"* | *"has no installation candidate"*) echo "в источниках apt нет нужных пакетов: в Ubuntu включите раздел universe (sudo add-apt-repository universe), в Debian проверьте, что в /etc/apt подключён раздел main, и запустите команду ещё раз" ;;
 	*"unmet dependencies"* | *"Unmet dependencies"* | *"held broken packages"*) echo "пакеты на сервере конфликтуют: выполните sudo apt-get --fix-broken install и запустите команду ещё раз" ;;
 	*) echo "ошибка apt — в строках выше: исправьте её и запустите команду ещё раз" ;;
 	esac
@@ -185,13 +207,14 @@ apt_repair() {
 preflight() {
 	step "Предварительная проверка"
 	local disk
+	[[ -n $SUPPORTED_OS ]] || die "нет файла ${RECIPES_DIR%/*}/install.sh, а в нём список подходящих систем: верните его (sudo git -C ${RECIPES_DIR%/*} checkout -- install.sh) и запустите команду ещё раз"
 	check_os
 	# Обновление агента не должно падать оттого, что сервер с тех пор обжили: место кончается,
 	# а на 443 встал VPN.
 	if [[ $FIRST_RUN == no ]]; then
 		disk=$(df -Pm / | awk 'NR==2{print $4}')
 		((disk >= 5000)) || note "на диске свободно ${disk} МБ: сборкам и копиям базы может не хватить места"
-		ok "Ubuntu ${OS_VERSION}, ${disk} МБ на диске"
+		ok "$(os_title "$SERVER_OS"), ${disk} МБ на диске"
 		return
 	fi
 	check_resources
@@ -209,7 +232,8 @@ apt_install() {
 	busy="система занята другой установкой уже $((APT_LOCK_WAIT / 60)) мин (часто это автообновления). Ничего не сломалось: подождите несколько минут и запустите команду ещё раз"
 	apt_lists_fresh && fresh=1
 	while :; do
-		python3 "$RECIPES_DIR/osupdates.py" wait-lock "$((deadline - SECONDS))" || [[ $? != 3 ]] || die_as apt_busy "$busy"
+		# На голом Debian python3 ещё нет: тогда занятый apt узнаём только по его ошибке.
+		! command -v python3 >/dev/null || python3 "$RECIPES_DIR/osupdates.py" wait-lock "$((deadline - SECONDS))" || [[ $? != 3 ]] || die_as apt_busy "$busy"
 		{ { ((fresh)) || apt_update; } && { apt_repair || true; } && apt-get install -y -qq "$@"; } >"$APT_LOG" 2>&1 && return 0
 		if ! grep -qE 'Could not get lock|dpkg frontend lock|locked by another process' "$APT_LOG"; then
 			# Пакета могло не оказаться в недавних, но уже устаревших списках: один раз — с их обновлением.
@@ -243,7 +267,7 @@ pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) 
 apt_candidate() { [[ $(apt-cache policy "$1" 2>/dev/null) =~ Candidate:\ [^\(] ]]; }
 
 # docker_packages — какие пакеты Docker ставить (DOCKER_PKGS) и что о нём сказать (DOCKER_NOTE).
-# Второй Docker рядом с уже стоящим не ставим: docker.io из Ubuntu удалил бы docker-ce и
+# Второй Docker рядом с уже стоящим не ставим: docker.io из репозитория системы удалил бы docker-ce и
 # containerd.io с download.docker.com.
 docker_packages() {
 	DOCKER_PKGS=() DOCKER_NOTE=docker
@@ -269,7 +293,10 @@ docker_packages() {
 		if [[ -e /snap/bin/docker ]]; then
 			note "Рядом с Docker из apt стоит Docker из snap: Airlok работает с первым, snap-версию лучше убрать (sudo snap remove docker)"
 		fi
-		DOCKER_PKGS=(docker.io docker-compose-v2 docker-buildx)
+		case $SERVER_OS in
+		debian-*) DOCKER_PKGS=(docker.io docker-cli docker-compose docker-buildx) ;;
+		*) DOCKER_PKGS=(docker.io docker-compose-v2 docker-buildx) ;;
+		esac
 		return
 	fi
 	docker compose version >/dev/null 2>&1 || die_as docker_no_compose "Docker на сервере поставлен не из пакетов docker.io или docker-ce и без docker compose. Второй Docker рядом ставить не будем: добавьте к нему docker compose или возьмите чистый сервер"
@@ -290,6 +317,10 @@ packages() {
 		pkgs+=(ufw)
 		names="nginx, ufw, fail2ban"
 	fi
+	# С sudo начинаются подсказки агента и дашборда, а в Debian его может не быть.
+	command -v sudo >/dev/null || pkgs+=(sudo)
+	# fail2ban из Debian закрывает адреса через nft, а сам пакет только рекомендует: без него запреты молча не работают.
+	[[ $SERVER_OS != debian-* ]] || pkgs+=(nftables)
 	for p in "${pkgs[@]}"; do
 		pkg_installed "$p" || absent+=("$p")
 	done
@@ -502,6 +533,8 @@ firewall() {
 	conf_set "$SERVER_CONF" FIREWALL airlok
 	ok "ufw включён, открыты ${ports//$'\n'/, }; остальное закрыто"
 	note "открыть ещё порт: sudo ufw allow ПОРТ/tcp"
+	! systemctl is-enabled -q nftables 2>/dev/null ||
+		note "внимание: на сервере включена и служба nftables со своими правилами, ufw их не меняет. Проверьте, что /etc/nftables.conf пропускает порты 80 и 443, и не перезапускайте её: она сотрёт правила ufw и Docker"
 	note "контейнеры публикуют порты только на 127.0.0.1, поэтому Docker не обходит ufw"
 }
 

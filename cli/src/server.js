@@ -96,6 +96,9 @@ export function installFailure(code, output, { user, host }) {
       'no_installer',
     )
   }
+  if (user !== 'root' && code === 127 && /sudo: (command )?not found/.test(output)) {
+    return new ServerError(`На ${host} нет sudo, а установщику нужны права root. Подключитесь как root: server connect root@${host}`, 'sudo_password')
+  }
   // Последнее — sudo-rs из Ubuntu 26.04.
   if (user !== 'root' && /sudo: (a (terminal|password)|interactive authentication) is required/.test(output)) {
     return new ServerError(`У ${user} sudo спрашивает пароль. Подключитесь как root (server connect root@${host}) или разрешите ${user} sudo без пароля.`, 'sudo_password')

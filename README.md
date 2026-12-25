@@ -27,7 +27,7 @@ Airlok берёт проект из папки или GitHub, сам опред�
 Два варианта, один и тот же движок:
 
 - **Хостинг Airlok** — без своего сервера: `npx @airlok/cli deploy` из папки проекта или кнопка в дашборде.
-- **Свой сервер** — любой чистый VPS на Ubuntu: Airlok ставит туда агента, Docker, nginx и файрвол одной командой, а
+- **Свой сервер** — любой чистый VPS на Ubuntu 22.04, 24.04, 26.04 или Debian 13: Airlok ставит туда агента, Docker, nginx и файрвол одной командой, а
   публикует по push в GitHub или кнопкой. Всё, что запускается на сервере, лежит в этом репозитории.
 
 Работает с Next.js, Node (Express, Nest, Fastify…), SvelteKit, Nuxt, Astro, Python (FastAPI, Flask, Django, Streamlit),

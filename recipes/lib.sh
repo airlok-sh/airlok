@@ -2,6 +2,11 @@
 
 set -euo pipefail
 export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+# После su без дефиса в Debian программ для root в PATH нет.
+[[ :$PATH: == *:/usr/sbin:* ]] || export PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
+# В Debian 13 /tmp лежит в памяти, а во временных папках рецептов — код проектов и архивы. Где /tmp на диске, остаёмся в нём:
+# оставшееся после обрыва там уберёт перезагрузка, а в /var/tmp старых Ubuntu — никто.
+[[ -n ${TMPDIR:-} || $(findmnt -no FSTYPE /tmp 2>/dev/null) != tmpfs ]] || export TMPDIR=/var/tmp
 
 RECIPES_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 APPS_ROOT=/srv/apps
@@ -29,7 +34,9 @@ ok() { printf '  %s✓%s %s\n' "$C_GRN" "$C_0" "$*"; }
 note() { printf '  %s%s%s\n' "$C_DIM" "$*" "$C_0"; }
 die() {
 	DIE_MSG="$*"
-	printf '%sОшибка:%s %s\n' "$C_RED" "$C_0" "$*" >&2
+	# В Debian sudo ставит уже сам Airlok, а до этого совет с ним не сработал бы: root обходится без него.
+	command -v sudo >/dev/null || DIE_MSG=$(sed -E 's/(^|[ (])sudo ([a-z/-])/\1\2/g' <<<"$DIE_MSG")
+	printf '%sОшибка:%s %s\n' "$C_RED" "$C_0" "$DIE_MSG" >&2
 	exit 1
 }
 

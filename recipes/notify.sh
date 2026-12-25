@@ -157,7 +157,8 @@ dashboard() {
 
 	install -d -m 755 /etc/airlok
 	local tmp
-	tmp=$(mktemp)
+	# Токен — не в /var/tmp: после обрыва он лежал бы там неделями.
+	tmp=$(mktemp -p /tmp)
 	printf 'AIRLOK_API_URL=%s\nAIRLOK_AGENT_TOKEN=%s\n' "$url" "$token" >"$tmp"
 	local code attempt
 	# Всё уже установлено: минутный сбой связи не повод начинать заново.

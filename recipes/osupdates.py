@@ -27,7 +27,8 @@ EXIT_BUSY = 3
 LOCK_POLL = 5
 
 # Inst пакет [старая] (новая Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) [зависимый:amd64 ]
-# У нового пакета, например ядра, старой версии в квадратных скобках нет.
+# В Debian хранилище безопасности — Debian-Security:13/stable-security. У нового пакета, например ядра, старой версии
+# в квадратных скобках нет.
 INST = re.compile(r"^Inst \S+(?: \[[^\]]*\])? \(\S+ ([^)]*)\)")
 
 
@@ -118,16 +119,16 @@ def lock_pid(locks, dev, inode):
 
 
 # Юнит systemd надёжнее имени процесса: unattended-upgrades под apt-daily-upgrade.service
-# называется по-разному в разных версиях Ubuntu.
+# называется по-разному в разных системах.
 UNITS = (
-    (re.compile(r"apt-daily-upgrade\.service|unattended-upgrades\.service"), "ставятся автообновления Ubuntu"),
-    (re.compile(r"apt-daily\.service"), "Ubuntu проверяет обновления"),
+    (re.compile(r"apt-daily-upgrade\.service|unattended-upgrades\.service"), "ставятся автообновления системы"),
+    (re.compile(r"apt-daily\.service"), "проверяются обновления системы"),
     (re.compile(r"cloud-(init|config|final)\.service"), "хостер ещё донастраивает сервер (cloud-init)"),
     (re.compile(r"packagekit\.service"), "PackageKit проверяет обновления"),
     (re.compile(r"airlok"), "идёт другая задача Airlok"),
     (re.compile(r"session-\d+\.scope"), "кто-то ставит пакеты вручную по SSH"),
 )
-COMMS = {"unattended-upgr": "ставятся автообновления Ubuntu", "cloud-init": "хостер ещё донастраивает сервер (cloud-init)"}
+COMMS = {"unattended-upgr": "ставятся автообновления системы", "cloud-init": "хостер ещё донастраивает сервер (cloud-init)"}
 
 
 def read(path):

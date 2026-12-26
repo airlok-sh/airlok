@@ -538,30 +538,31 @@ app_lock_file() { echo "/run/airlok-deploy-$1.lock"; }
 # раньше. Второй срок — если замок держит копия, задача, которая запускается, или возврат после обрыва: они не повод отказывать в публикации.
 # Не дождались — 1, а кто занял, скажет app_lock_reason.
 app_lock() {
-	local name=$1 who=$2 wait=$3 wait_copy=${4:-$3} lock started=$SECONDS limit told=0
+	local name=$1 who=$2 wait=$3 wait_copy=${4:-$3} lock started=$SECONDS limit told=0 phase
 	lock=$(app_lock_file "$name")
-	# Замок держит рецепт, который нас запустил: дескриптор у нас от него, и ждать его значило бы ждать себя.
-	if ! { [[ /proc/self/fd/8 -ef $lock ]] && flock -n 8; }; then
-		while :; do
-			private_lock "$lock"
-			exec 8>>"$lock"
-			while ! flock -w 2 8; do
-				limit=$wait
-				[[ $(app_lock_owner "$name") =~ ^(copy|cron|recover)$ ]] && limit=$wait_copy
-				((SECONDS - started < limit)) || return 1
-				((told)) || note "ждём: $(app_lock_reason "$name")"
-				told=1
-			done
-			# app-remove.sh удаляет файл замка: дождавшись удалённого, мы держали бы замок, которого не видно другим.
-			[[ /proc/self/fd/8 -ef $lock ]] && break
+	# Замок держит рецепт, который нас запустил: дескриптор у нас от него, и ждать его значило бы ждать себя. Незаконченное он уже доделал или
+	# делает сейчас сам.
+	if [[ /proc/self/fd/8 -ef $lock ]] && flock -n 8; then return 0; fi
+	while :; do
+		private_lock "$lock"
+		exec 8>>"$lock"
+		while ! flock -w 2 8; do
+			limit=$wait
+			[[ $(app_lock_owner "$name") =~ ^(copy|cron|recover)$ ]] && limit=$wait_copy
+			((SECONDS - started < limit)) || return 1
+			((told)) || note "ждём: $(app_lock_reason "$name")"
+			told=1
 		done
-		(umask 077 && printf '%s\n' "$who" >"${lock%.lock}.owner")
-	fi
+		# app-remove.sh удаляет файл замка: дождавшись удалённого, мы держали бы замок, которого не видно другим.
+		[[ /proc/self/fd/8 -ef $lock ]] && break
+	done
+	(umask 077 && printf '%s\n' "$who" >"${lock%.lock}.owner")
 	[[ $who != recover && -e $UNFINISHED_DIR/$name ]] || return 0
 	"$RECIPES_DIR/app-data.sh" recover "$name" && return 0
 	# Данные уже целы: start — не запустилось само приложение, publish — не вернулась прежняя версия. Публикация и перезапуск это и исправляют.
-	# Мешает ли незаконченное удалению, решает app-remove.sh.
-	[[ $who == remove || $(conf_value "$UNFINISHED_DIR/$name" phase) =~ ^(start|publish)$ ]] || die "не удалось закончить прерванную работу с данными ${name} — причина выше, данные на месте"
+	# А перенос и восстановление затёрли бы запись о прежней версии. Мешает ли незаконченное удалению, решает app-remove.sh.
+	phase=$(conf_value "$UNFINISHED_DIR/$name" phase)
+	[[ $who == remove || $phase == start || $who != data && $phase == publish ]] || die "не удалось закончить прерванную работу с данными ${name} — причина выше, данные на месте"
 }
 
 app_lock_owner() { cat "/run/airlok-deploy-$1.owner" 2>/dev/null || true; }
@@ -908,7 +909,8 @@ publish_back() {
 		return 0
 	fi
 	# Первая публикация: возвращаться не к чему. Службы из compose не трогаем: они могли накопить данные, и следующая публикация их подхватит.
-	[[ -n $prev ]] || return 0
+	# А если current пропал, приложение уже убрали.
+	[[ -n $prev && -L $APP_DIR/current ]] || return 0
 	if has_parts; then
 		parts_back "$prev" "$1"
 		return
@@ -918,6 +920,23 @@ publish_back() {
 }
 
 unfinished_done() { rm -f "${UNFINISHED_DIR:?}/$NAME" "$UNFINISHED_DIR/$NAME.xid" "$UNFINISHED_DIR/.$NAME.tmp"; }
+
+# unfinished_then — строки в журнал копии или восстановления: до них приложение ждало запуска или возврата версии, и сделать это надо после них.
+unfinished_then() {
+	local next
+	next=$(unfinished phase)
+	[[ $next =~ ^(start|publish)$ ]] || next=$(unfinished next)
+	[[ -z $next ]] || printf 'next=%s\nprev=%s\n' "$next" "$(unfinished prev)"
+}
+
+# unfinished_resume — копия снята или восстановление не началось: в журнале снова то, что было до них.
+unfinished_resume() {
+	local next prev
+	next=$(unfinished next) prev=$(unfinished prev)
+	[[ -n $next ]] || { unfinished_done; return; }
+	unfinished_save "phase=$next" "prev=$prev" || return 1
+	recover_later || true
+}
 
 # recover_unit — служба, которая ждёт замок приложения и доделывает прерванное: замок упавшего процесса отпускает
 # ядро, поэтому следить за процессом и угадывать сроки не нужно. Экземпляр _all — то же при загрузке сервера.
@@ -964,7 +983,7 @@ pause_app() {
 	local ids
 	mapfile -t ids < <(running_app)
 	((${#ids[@]})) || return 0
-	unfinished_save phase=paused "containers=${ids[*]}"
+	unfinished_save phase=paused "containers=${ids[*]}" "$(unfinished_then)"
 	recover_later
 	docker pause "${ids[@]}" >/dev/null 2>&1 || true
 }
@@ -981,8 +1000,8 @@ unpause_app() {
 		((${#stopped[@]} == 0)) || docker start "${stopped[@]}" >/dev/null 2>&1 || true
 		state=$( ((${#ids[@]} == 0)) || docker inspect -f '{{.State.Paused}}' "${ids[@]}" 2>/dev/null) || true
 		if [[ $state != *true* ]] && docker info >/dev/null 2>&1; then
-			unfinished_done
-			return 0
+			unfinished_resume
+			return
 		fi
 		sleep "$try"
 	done

@@ -343,11 +343,14 @@ mount_dirs() {
 
 clean_work() { rm -rf --one-file-system "/var/lib/airlok/move/${NAME:?}"; }
 
+# settle_rest — под копией или восстановлением в журнале был незаконченный запуск или возврат версии.
+settle_rest() { [[ ! -e $UNFINISHED_DIR/$NAME ]] || settle; }
+
 # settle — по журналу довести приложение до целого состояния и запустить. Дамп загружен — новые данные остаются
 # целиком, иначе целиком возвращаются прежние. Повторный вызов после обрыва продолжает с того же места.
 # Код возврата — всегда числом: в ловушке голый return отдал бы код команды, на которой всё оборвалось.
 settle() {
-	local dir old now phase new=0 rc=0
+	local dir old now phase said new=0 rc=0
 	clean_work
 	phase=$(unfinished phase)
 	if [[ $(unfinished kind) == volumes ]]; then
@@ -355,21 +358,24 @@ settle() {
 		volumes_settle || return 1
 		clean_work
 		start_cron_timers "$NAME"
-		return 0
+		settle_rest
+		return
 	fi
+	# shellcheck disable=SC2034 # читают lib.sh, parts.sh и volumes.sh
+	local APP_NAME=$NAME SHARED=$APP_DIR/shared BASES=$APP_DIR/shared/bases.json
 	case $phase in
 	paused)
 		unpause_app || return 1
-		return 0
+		settle_rest
+		return
 		;;
 	unpacking)
 		app_rm "$STAGE"
-		unfinished_done
-		return 0
+		unfinished_resume || return 1
+		settle_rest
+		return
 		;;
 	publish)
-		# shellcheck disable=SC2034 # читают lib.sh, parts.sh и volumes.sh
-		local APP_NAME=$NAME SHARED=$APP_DIR/shared BASES=$APP_DIR/shared/bases.json
 		install -d -m 700 "$WORK"
 		publish_back "$APP_DIR/shared/deploy.log" || return 1
 		if [[ ! -L $APP_DIR/current ]]; then
@@ -386,9 +392,14 @@ settle() {
 					# У восстановления в журнале своя запись. Не вышло — раз за разом не повторяем: что делать, скажет healthcheck.sh.
 					unfinished_done
 					if ! parts_data_back "$dir"; then
-						echo "прежняя версия ${NAME} не открывает файлы базы, которые перевела новая, а вернуть данные не удалось. Данные до публикации — в копии: sudo airlokctl backup restore ${NAME} ${dir}"
+						said="прежняя версия ${NAME} не открывает файлы базы, которые перевела новая, а вернуть данные не удалось. Данные до публикации — в копии: sudo airlokctl backup restore ${NAME} ${dir}"
+						echo "$said"
+						notify "❌ ${said}"
 						return 1
 					fi
+					said="публикация ${NAME} оборвалась, когда новая версия уже перевела файлы базы. Вернули прежнюю версию и данные из копии $(parts_copied_at "$dir"). Записи, сделанные позже, не сохранились"
+					echo "$said"
+					notify "⚠️ ${said}"
 					rm -f "$APP_DIR/shared/keep-copy"
 					start_cron_timers "$NAME"
 					return 0
@@ -472,7 +483,7 @@ import_data() {
 
 	# Сначала всё скачать, проверить и распаковать рядом: приложение пока работает на прежних данных.
 	app_rm "$STAGE"
-	unfinished_save phase=unpacking
+	unfinished_save phase=unpacking "$(unfinished_then)"
 	recover_later
 	install -d -m 700 "$STAGE"
 	if ((${#dirs[@]})); then

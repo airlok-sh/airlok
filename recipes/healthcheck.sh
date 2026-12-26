@@ -23,7 +23,7 @@ parts_down() {
 }
 
 diagnose() {
-	local name=$1 dir=$APPS_ROOT/$1 reasons=() cid state logs="logs app" down
+	local name=$1 dir=$APPS_ROOT/$1 reasons=() cid state logs="logs app" down kept
 	if has_parts "$name"; then
 		logs=logs
 		down=$(parts_down "$name")
@@ -35,6 +35,8 @@ diagnose() {
 			reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова")
 		elif [[ -e $dir/shared/switching ]]; then
 			reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова или перезапустите приложение")
+		elif [[ -n $down && ! -e $UNFINISHED_DIR/$name ]] && kept=$(APP_DIR=$dir parts_kept) && [[ -n $kept ]]; then
+			reasons+=("если база не открывает свои файлы, их обновила неудачная публикация. Данные до неё — в копии: sudo airlokctl backup restore ${name} ${kept}")
 		fi
 	else
 		diagnose_app

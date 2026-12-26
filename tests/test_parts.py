@@ -642,7 +642,7 @@ secrets; base_images; prepare_release "$T/src"; parts_secrets; build; parts_pull
 # Что делает служба airlok-recover.
 RECOVER = f"""source <(sed 's/^main .*//; s#$(dirname "$0")#{os.path.abspath(RECIPES)}#' "{os.path.abspath(RECIPES)}/app-data.sh"); APPS_ROOT=$T/apps NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T
 WORK=$T/work STAGE=$T/none; clean_work() {{ rm -rf "$T/work"; }}; eval "$STUBS"; [[ ! -e $UNFINISHED_DIR/shop ]] || settle"""
-RESTART = 'source "$T/deploy.sh"\nAPPS_ROOT=$T/apps APP_NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T PARTS_WAIT=4 PARTS_GRACE=1; id() { echo 0; }\nparts_restart shop'
+RESTART = 'source "$T/deploy.sh"\nAPPS_ROOT=$T/apps NAME=shop APP_NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T PARTS_WAIT=4 PARTS_GRACE=1; id() { echo 0; }\nparts_restart shop'
 
 
 def server():
@@ -737,6 +737,82 @@ class DeployTest(unittest.TestCase):
                     self.assertFalse(os.path.exists(os.path.join(self.app, "shared/switching")))
                     self.publish("r1")
 
+    def journal(self):
+        path = "/var/lib/airlok/unfinished/shop"
+        if not os.path.exists(path):
+            return ""
+        with open(path, encoding="utf-8") as f:
+            return f.read().split("\n")[0]
+
+    def test_old_version_is_started_again_later(self):
+        """Порт был занят и для новой версии, и для прежней: служба airlok-recover пробует раз в минуту, пока он не освободится."""
+        self.publish("r1")
+        busy = 'parts_up() { mkdir -p "$WORK"; : >"$WORK/up.log"; rm -f "$FAKE/svc/web"; return 1; }'
+        self.assertIn("Сервер будет пробовать запустить её раз в минуту", self.publish("r2", 1, STUBS=busy))
+        self.assertEqual(self.journal(), "phase=start")
+        self.run_sh(RECOVER, 1, STUBS=busy)
+        self.assertEqual(self.journal(), "phase=start")
+        self.run_sh(RECOVER)
+        self.works_on("r1")
+        self.assertEqual(self.journal(), "")
+
+    def test_restart_settings_are_newer_than_the_kept_ones(self):
+        """Прежняя версия после обрыва не поднялась со старым ключом, а с новым её перезапустили: служба не должна вернуть старый."""
+        self.publish("r1")
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("parts_wait", "kill -KILL $$"))
+        self.run_sh(RECOVER, 1, STUBS="parts_up() { return 1; }")
+        self.assertEqual(self.journal(), "phase=publish")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("apps/shop/shared/panel.env", "TOKEN=novyi-klyuch\n")
+        self.run_sh(RESTART)
+        self.assertEqual(self.journal(), "phase=start")
+        self.run_sh(RECOVER)
+        self.works_on("r1")
+        self.assertEqual(json.loads(self.read("apps/shop/compose.yml"))["services"]["web"]["environment"]["TOKEN"], "novyi-klyuch")
+
+    def test_removed_after_a_cut_publication(self):
+        """Приложение убрали, а журнал публикации остался: снова запускать его нечего."""
+        self.publish("r1")
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("parts_wait", "kill -KILL $$"))
+        self.remove()
+        self.run_sh(RECOVER)
+        self.assertEqual((self.journal(), os.listdir(os.path.join(self.t, "fake/svc"))), ("", []))
+        self.assertFalse(os.path.exists(os.path.join(self.app, "compose.yml")))
+
+    def test_killed_before_the_change_began(self):
+        """Прежняя версия работает, журнала ещё нет — и отметки о смене версии быть не должно: снять её некому."""
+        self.publish("r1")
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("publish_begin", "kill -KILL $$"))
+        self.works_on("r1")
+        self.assertEqual((self.journal(), os.path.exists(os.path.join(self.app, "shared/switching"))), ("", False))
+
+    def test_killed_before_the_new_version_became_current(self):
+        """Она уже работала, но current ещё от прежней: том, который она завела, убираем, иначе следующая публикация сочла бы его чужим."""
+        self.publish("r1")
+        document = copy.deepcopy(COMPOSE)
+        document["services"]["web"]["volumes"].append("files:/files")
+        document["volumes"]["files"] = {}
+        self.compose(document)
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("release_works", "kill -KILL $$"))
+        self.run_sh(RECOVER)
+        self.works_on("r1")
+        self.assertEqual(self.volumes(), ["shop_dir-data", "shop_pg"])
+        self.publish("r3")
+        self.works_on("r3")
+        self.assertEqual(self.volumes(), ["shop_dir-data", "shop_files", "shop_pg"])
+        self.assertFalse(os.path.exists(os.path.join(self.app, "shared/volumes.new")))
+
+    def test_bot_that_failed_to_become_a_site(self):
+        """Есть ли сайт у прежней версии, решает она сама: у бота ждать ответа сайта незачем."""
+        bot, worker = {"build": ".", "command": "python bot.py"}, {"build": {"context": ".", "args": {"FOR": "worker"}}, "command": "python worker.py"}
+        self.compose({"services": {"bot": bot, "worker": worker}})
+        self.publish("r1")
+        self.assertIsNone(json.loads(self.read("apps/shop/shared/parts.json"))["site"])
+        self.compose({"services": {"bot": {**bot, "ports": ["8000:8080"]}, "worker": worker}})
+        self.write("fake/bad", "bot :r2.")
+        self.write("apps/shop/shared/port", "3100")
+        self.assertIn("вернули предыдущую (r1)", self.publish("r2", 1, STUBS="curl() { printf 000; }"))
+
     def test_killed_after_the_base_was_converted(self):
         """Прежний образ базы не открывает файлы, которые перевёл новый: служба возвращает и версию, и копию, снятую до него."""
         self.publish("r1")
@@ -744,17 +820,19 @@ class DeployTest(unittest.TestCase):
         kill = self.stub("parts_wait", "kill -KILL $$")
         self.publish("r2", -signal.SIGKILL, STUBS=self.copies(self.copied()) + "\n" + kill)
         journal = "/var/lib/airlok/unfinished/shop"
-        tried = """parts_proven() { WHY='база не открыла эти файлы'; return 1; }; parts_data_back() { [[ ! -e $UNFINISHED_DIR/shop ]] && [[ $(cat "$BASES") == *rest* ]] && echo "вернули $1"; return $BACK; }"""
+        tried = """parts_proven() { WHY='база не открыла эти файлы'; return 1; }; parts_data_back() { [[ ! -e $UNFINISHED_DIR/shop ]] && [[ $(cat "$BASES") == *rest* ]] && echo "вернули $1"; return $BACK; }; notify() { echo "сообщение: $1"; }"""
         with open(journal, encoding="utf-8") as f:
             cut = f.read()
         out = self.run_sh(RECOVER, 1, STUBS=tried, BACK="1")
         self.assertIn("вернули before-deploy/1\n", out, "журнал публикации на время восстановления снят")
-        self.assertIn("sudo airlokctl backup restore shop before-deploy/1", out)
+        self.assertRegex(out, "сообщение: .*sudo airlokctl backup restore shop before-deploy/1")
         self.assertFalse(os.path.exists(journal), "раз в минуту данные не восстанавливаем")
         self.assertTrue(os.path.exists(os.path.join(self.app, "shared/keep-copy")))
         with open(journal, "w", encoding="utf-8") as f:
             f.write(cut)
-        self.assertIn("вернули before-deploy/1\n", self.run_sh(RECOVER, STUBS=tried, BACK="0"))
+        out = self.run_sh(RECOVER, STUBS=tried, BACK="0")
+        self.assertIn("вернули before-deploy/1\n", out)
+        self.assertRegex(out, "сообщение: .*Записи, сделанные позже, не сохранились")
         self.assertFalse(os.path.exists(journal))
         self.assertFalse(os.path.exists(os.path.join(self.app, "shared/keep-copy")))
         self.works_on("r1")

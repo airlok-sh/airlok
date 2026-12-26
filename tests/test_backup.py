@@ -345,6 +345,37 @@ used=$(cat "{s.backups}"/*.data.tar.gz "{s.backups}"/before-deploy/*.data.tar.gz
             f.seek(5 << 20)
             self.assertEqual(f.read(6), b"middle")
 
+    def test_keeps_what_the_app_was_waiting_for(self):
+        """Прежняя версия ещё не поднялась, и служба пробует её запустить: копия и восстановление не должны это отменить."""
+        s = self.server
+        os.makedirs(s.unfinished, exist_ok=True)
+        journal = os.path.join(s.unfinished, "shop")
+        for was in ("phase=start\nprev=", f"phase=publish\nprev={s.app}/releases/old"):
+            for work in ('pause_app; [[ $(unfinished phase) == paused ]]; pause_app; unpause_app',
+                         'unfinished_save phase=unpacking "$(unfinished_then)"; unfinished_resume'):
+                with self.subTest(was=was, work=work):
+                    s.write(journal, was + "\n")
+                    self.ok(s.shell("set -e; " + work))
+                    self.assertEqual(s.read(journal), was)
+        # Записать, что делать дальше, не вышло — служба попробует ещё раз через минуту.
+        for phase in ("paused\ncontainers=", "unpacking"):
+            s.write(journal, f"phase={phase}\nnext=start\n")
+            os.makedirs(os.path.join(s.unfinished, ".shop.tmp"))
+            self.failed(s.run("app-data.sh", "recover", "shop"), "")
+            self.assertIn("next=start", s.read(journal))
+            os.rmdir(os.path.join(s.unfinished, ".shop.tmp"))
+        os.unlink(journal)
+        self.ok(s.shell("set -e; pause_app; unpause_app"))
+        self.assertEqual(s.state[1], [])
+        s.write(journal, "phase=start\n")
+        s.write(os.path.join(s.fake, "app"), "stopped")
+        s.run("app-data.sh", "restore", "shop", AIRLOK_DATA_URL="", AIRLOK_DB_URL="https://s3.test/net-takogo")
+        self.assertEqual(s.state, (WAS, []), "данные не скачались, а запуск довели до конца")
+
+    def test_nested_recipe_leaves_the_journal_to_its_caller(self):
+        s = self.server
+        self.ok(s.shell('exec 8>>"$(app_lock_file shop)"; flock 8; unfinished_save phase=start; app_lock shop copy 1; [[ $(unfinished phase) == start ]]'))
+
     def test_stops_anywhere_unpauses(self):
         for sig in (signal.SIGKILL, signal.SIGTERM):
             for at in range(1, 45, 4):
@@ -705,6 +736,7 @@ class RestoreTest(ServerCase):
         s.write(os.path.join(s.unfinished, "shop"), f"phase=publish\nprev={os.path.join(s.app, 'releases/old')}\n")
         self.failed(s.run("app-data.sh", "recover", "shop"), "не вернулось в работу")
         self.assertIn("взяли", self.ok(s.shell("app_lock shop deploy 1 && echo взяли")).stdout, "новая публикация это и исправит")
+        self.failed(s.shell("app_lock shop data 1"), "не удалось закончить прерванную работу")
 
     def test_garbage_left_by_kill(self):
         s = self.server

@@ -494,7 +494,6 @@ parts_save() {
 		rm -f "$shared/compose.prev.yml" "$shared/parts.prev.json"
 		! has_parts || put "$shared/parts.json" "$shared/parts.prev.json"
 	fi
-	: >"$shared/switching" || true
 }
 
 parts_install() { put "$WORK/parts.json" "$APP_DIR/shared/parts.json" && put "$WORK/compose.yml" "$APP_DIR/compose.yml"; }
@@ -701,23 +700,25 @@ parts_proven() {
 	return 2
 }
 
-# parts_answers — прежняя версия после отката снова работает; если нет — в BACK_TROUBLE, что с ней. Одного ответа сайта мало: главная страница бывает
-# и без базы.
+# parts_answers ПАПКА_ВЕРСИИ — прежняя версия после отката снова работает; если нет — в BACK_TROUBLE, что с ней. Одного ответа сайта мало: главная
+# страница бывает и без базы. Есть ли у неё сайт, смотрим по ней самой: новая могла быть ботом или наоборот.
 parts_answers() {
-	local until=$((SECONDS + PARTS_BACK_WAIT)) code=200 state bad=""
+	local until=$((SECONDS + PARTS_BACK_WAIT)) port="" path code=200 state bad=""
+	[[ -z $(parts get "$APP_DIR/shared/parts.json" site) ]] || port=$(cat "$APP_DIR/shared/port" 2>/dev/null) || true
+	path=$(release_health "$1")
 	BACK_TROUBLE="после возврата не отвечает"
 	while :; do
-		[[ $APP_KIND == worker ]] || code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${APP_PORT}/" || true)
+		[[ -z $port ]] || code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${port}${path:-/}" || true)
 		state=$(parts_state)
 		bad=$(parts_bad "$state")
-		if health_ok "$code" "" && parts_fine "$state"; then
+		if health_ok "$code" "$path" && parts_fine "$state"; then
 			BACK_TROUBLE="" && return 0
 		fi
 		((SECONDS < until)) || break
 		sleep 2
 	done
 	# Встаёт долго, но не падает.
-	if health_ok "$code" "" && [[ -z $bad ]]; then
+	if health_ok "$code" "$path" && [[ -z $bad ]]; then
 		BACK_TROUBLE="" && return 0
 	fi
 	[[ -z $bad ]] || BACK_TROUBLE="после возврата работает не вся: $(awk -F'\t' '{printf "%sслужба %s: %s", sep, $1, $3; sep = "; "}' <<<"$bad")"
@@ -790,7 +791,8 @@ parts_data_back() {
 # parts_works — новая версия заработала, current уже указывает на неё.
 parts_works() {
 	local shared=$APP_DIR/shared
-	rm -f "$shared/switching" "$shared/keep-copy" "$shared/bases.json" "$shared/owners/"*@*
+	# volumes.new — только после смены current: оборвись публикация до неё, новые тома остались бы ничьими, и следующая приняла бы их за чужие.
+	rm -f "$shared/volumes.new" "$shared/switching" "$shared/keep-copy" "$shared/bases.json" "$shared/owners/"*@*
 	# Сразу: контейнер разовой службы может удалить docker system prune, и перезапуск повторил бы её.
 	parts_settled
 	put "$shared/parts.json" "$(readlink -f "$APP_DIR/current").parts.json" || true
@@ -798,7 +800,7 @@ parts_works() {
 }
 
 parts_deploy() {
-	local prev="" log=$APP_DIR/shared/deploy.log moved="" why="" failed=0 name from to returned="" kept="" opened=0 before torn=0 stuck=0
+	local prev="" log=$APP_DIR/shared/deploy.log moved="" why="" failed=0 name from to returned="" kept="" opened=0 before stuck=0
 	local -A bases=()
 	LOCAL_PORT="" LOOPS=""
 	step "Запуск"
@@ -831,13 +833,12 @@ parts_deploy() {
 	[[ -z $prev ]] || parts_containers | python3 "$RECIPES_DIR/volumes.py" resting "$APP_DIR/shared" "$BASES" || true
 	parts_copy "${!bases[@]}"
 	publish_ready
-	if [[ -e $APP_DIR/shared/switching ]] || { [[ -n $prev ]] && ! parts_consistent; }; then torn=1; fi
 	if ! parts_save || ! publish_begin "$prev"; then
-		# Смена версии не начиналась. Прошлую оборвали — отметка об этом остаётся.
-		((torn)) || rm -f "$APP_DIR/shared/switching"
 		parts_leftovers
 		die "не удалось запомнить работающую версию: проверьте, есть ли место на диске сервера"
 	fi
+	# После журнала: оборвись публикация между ними, снять отметку было бы некому.
+	: >"$APP_DIR/shared/switching" || true
 	if [[ -n $prev ]]; then
 		# Порт сайта на сервере один: новая служба не займёт его, пока прежняя не остановлена.
 		moved=$(parts get "$APP_DIR/shared/parts.json" site)
@@ -888,9 +889,9 @@ parts_deploy() {
 		if [[ -n $returned ]]; then
 			why+=". Она успела обновить файлы базы, а прежняя версия такие не открывает, поэтому вернули и прежнюю версию (${name}), и данные из копии, снятой"
 			why+=" $(parts_copied_at "$kept"). Записи, сделанные позже, не сохранились"
-			parts_answers || die "${why}. Прежняя версия ${BACK_TROUBLE}"
+			parts_answers "$prev" || die "${why}. Прежняя версия ${BACK_TROUBLE}"
 		fi
-		if ! parts_answers; then
+		if ! parts_answers "$prev"; then
 			why+=", а предыдущая (${name}) ${BACK_TROUBLE}"
 			((!stuck)) || why+=". Сервер будет пробовать запустить её раз в минуту"
 			# Встаёт дольше обычного, а данные целы: послушавшись совета вернуть копию, человек сам стёр бы новые записи.
@@ -904,8 +905,6 @@ parts_deploy() {
 		[[ -z $returned ]] || die "$why"
 		die "${why}, вернули предыдущую (${ROLLED_BACK})"
 	fi
-	# Тома новой версии уже в parts.json. После смены current их список принял бы за остатки и том с её зависимостями.
-	rm -f "$APP_DIR/shared/volumes.new"
 	parts_noted
 	release_works
 	parts_works
@@ -966,6 +965,8 @@ parts_restart() {
 	parts_owners "$log" || die "не удалось передать файлы в томах службам приложения: причина в $log на сервере"
 	parts_install || die "не удалось записать настройки запуска: проверьте, есть ли место на диске сервера"
 	rm -f "$APP_DIR/shared/volumes.new" "$APP_DIR/shared/switching" "$APP_DIR/shared/owners/"*@*
+	# Настройки снова от работающей версии и новее отложенных: служба возврата должна запускать их, а не прежние.
+	[[ $(unfinished phase) != publish ]] || unfinished_save phase=start || true
 	if ! parts_up "$log" --force-recreate --no-deps "${alive[@]}"; then
 		TROUBLE=$(parts_state) || TROUBLE=""
 		tail -5 "$WORK/up.log" >&2

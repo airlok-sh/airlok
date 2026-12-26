@@ -52,7 +52,8 @@ main() {
 	need_root
 	local name=${1:-} port="" path release where
 	[[ $name =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "некорректное имя приложения: ${name}"
-	APP_DIR=$APPS_ROOT/$name
+	# shellcheck disable=SC2034 # NAME читает lib.sh
+	APP_DIR=$APPS_ROOT/$name NAME=$name
 	[[ -f $APP_DIR/compose.yml && -L $APP_DIR/current ]] || die "приложение ${name} на этом сервере ещё не публиковали"
 	# Своей службой systemd: остановка агента между остановкой старого контейнера и запуском нового
 	# оставила бы приложение лежать. Перезапуск короткий, и его всегда доводим до конца.
@@ -73,9 +74,12 @@ main() {
 	step "Перезапуск ${name}"
 	if has_parts; then
 		parts_restart "$name"
+		unfinished_done
 		printf '\n%sГотово:%s приложение %s перезапущено\n' "$C_B" "$C_0" "$name"
 		return
 	fi
+	[[ $(unfinished phase) != publish ]] ||
+		die "публикация оборвалась, а настройки прежней версии вернуть не удалось: проверьте, есть ли место на диске сервера, и перезапустите снова"
 	compose up -d --force-recreate --no-deps app || die "контейнер приложения не создался"
 	# После переноса данных приложение остановлено целиком, вместе с задачами по расписанию:
 	# «Запустить снова» в дашборде — это перезапуск, и он поднимает всё остальное тоже.
@@ -89,6 +93,7 @@ main() {
 		where=$(app_tail "$APP_DIR/shared/deploy.log")
 		die "приложение не запустилось после перезапуска — причина ${where}. Если ему не хватает переменных окружения, задайте их $(env_where "$name") и перезапустите снова"
 	fi
+	unfinished_done
 	printf '\n%sГотово:%s приложение %s перезапущено\n' "$C_B" "$C_0" "$name"
 }
 

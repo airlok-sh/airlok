@@ -214,6 +214,7 @@ deploy
             os.makedirs(os.path.join(self.t, folder))
         self.write("deploy.sh", DEPLOY.replace('$(dirname "$0")', os.path.abspath(RECIPES)).removesuffix('main "$@"\n'))
         self.write("apps/shop/compose.yml", "image: old\n    ports:\n")
+        self.write("apps/shop/shared/port", "3100\n")
         for name, text in (("app", "old ok"), ("old", "ok"), ("new", "crash"), ("busy", "0"), ("calls", "")):
             self.write(name, text)
         os.symlink(os.path.join(self.t, "apps/shop/releases/old"), os.path.join(self.t, "apps/shop/current"))
@@ -261,8 +262,27 @@ deploy
         self.write("apps/shop/shared/compose.prev.yml", "image: old\n    ports:\n/apps/shop/releases/old:/app\n")
         self.write("apps/shop/compose.yml", "image: cut\n    ports:\n/apps/shop/releases/older:/app\n")
         self.write("apps/shop/shared/static.conf", "от оборванной")
-        self.deploy(STUBS='APP_STACK=static; static_conf() { basename "$RELEASE" >"$APP_DIR/shared/static.conf"; }')
-        self.assertEqual(self.read("apps/shop/shared/static.conf"), "old")
+        own = 'APP_STACK=static BUILD_OUTPUT=site; load_manifest() { BUILD_OUTPUT=public; }; static_conf() { echo "$(basename "$RELEASE") $BUILD_OUTPUT" >"${1:-$APP_DIR/shared/static.conf}"; }'
+        self.deploy(STUBS=own)
+        self.assertEqual(self.read("apps/shop/shared/static.conf"), "old public", "папка сайта — из настроек прежней версии")
+
+    def test_site_that_failed_to_become_a_worker(self):
+        """Порт прежней версии берём у неё: у новой, фоновой, его нет."""
+        out = self.deploy(STUBS="APP_KIND=worker; unset APP_PORT")
+        self.assertNotIn("unbound", out)
+        self.assertIn("итог: rolled_back", out)
+
+    def test_dashboard_hears_that_the_old_version_is_down(self):
+        """Итог команды агент берёт из последней строки с «Ошибка:»."""
+        self.write("nodb", "")
+        self.write("busy", "1")
+        self.write("app", "old down")
+        self.write("app-backup.sh", "#!/bin/sh\n")
+        os.chmod(os.path.join(self.t, "app-backup.sh"), 0o755)
+        out = self.deploy(journal=True, STUBS="DB_ENABLED=1 RECIPES_DIR=$T")
+        said = [line for line in out.splitlines() if "Ошибка:" in line][-1]
+        self.assertIn("база не запустилась", said)
+        self.assertIn("сервер будет пробовать запустить её раз в минуту", said)
 
     def test_docker_hub_is_named(self):
         self.write("busy", "1")
@@ -311,6 +331,25 @@ deploy
         out = self.deploy(journal=True, STUBS="docker() { echo true; }")
         self.assertIn("осталось на паузе после копии", out)
         self.assertEqual((self.read("app"), self.read("unfinished/shop").split()[0]), ("old ok", "phase=paused"))
+
+
+class DiagnoseTest(unittest.TestCase):
+    def test_copy_is_named_when_the_base_does_not_start(self):
+        """Прежняя база не открыла файлы, а вернуть данные служба не смогла: дальше решает человек, и ему нужна команда."""
+        with open(os.path.join(RECIPES, "healthcheck.sh"), encoding="utf-8") as f:
+            func = re.search(r"^diagnose\(\) \{\n.*?^\}$", f.read(), re.S | re.M).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            for journal, named in (("", True), ("phase=start\n", False)):
+                with self.subTest(journal=journal):
+                    os.makedirs(os.path.join(tmp, "unfinished"), exist_ok=True)
+                    if journal:
+                        with open(os.path.join(tmp, "unfinished/shop"), "w", encoding="utf-8") as f:
+                            f.write(journal)
+                    out = subprocess.run(["bash", "-c", func + """
+APPS_ROOT=$T/apps UNFINISHED_DIR=$T/unfinished; has_parts() { :; }; parts_down() { echo "служба db: падает"; }; parts_kept() { echo before-deploy/1; }
+diagnose shop"""], env={**os.environ, "T": tmp}, capture_output=True, text=True, timeout=20)
+                    self.assertIn("служба db: падает", out.stdout, out.stderr)
+                    self.assertEqual("sudo airlokctl backup restore shop before-deploy/1" in out.stdout, named)
 
 
 class DetachTest(unittest.TestCase):

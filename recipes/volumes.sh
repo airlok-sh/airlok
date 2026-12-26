@@ -86,7 +86,7 @@ freeze() {
 	FROZEN=("${bases[@]}" "${apps[@]}" "${stops[@]}")
 	FROZEN_SINCE=$SECONDS
 	((${#FROZEN[@]})) || return 0
-	unfinished_save phase=paused "containers=${bases[*]} ${apps[*]}" "stopped=${stops[*]}" || return 1
+	unfinished_save phase=paused "containers=${bases[*]} ${apps[*]}" "stopped=${stops[*]}" "$(unfinished_then)" || return 1
 	recover_later
 	# Служба, которая падает по кругу, паузу не примет, а проснуться может в любой миг.
 	((${#stops[@]} == 0)) || docker stop "${stops[@]}" >/dev/null 2>&1 || true
@@ -409,8 +409,8 @@ volumes_settle() {
 	case $phase in
 	unpacking)
 		volumes_drop airlok-restore
-		unfinished_done
-		return 0
+		unfinished_resume
+		return
 		;;
 	replacing)
 		volumes_stop || return 1
@@ -445,7 +445,7 @@ volumes_put() {
 	volumes_whole
 	volumes_forget
 	volumes_drop airlok-restore || die "не удалось убрать остатки прошлого восстановления. Данные остались прежними"
-	unfinished_save kind=volumes phase=unpacking "op=$OP" stage=airlok-restore || die "не удалось записать шаг работы на диск. Данные остались прежними"
+	unfinished_save kind=volumes phase=unpacking "op=$OP" stage=airlok-restore "$(unfinished_then)" || die "не удалось записать шаг работы на диск. Данные остались прежними"
 	recover_later
 	out=$(vols plan "$SHARED" "$NAME" "$VOLUMES" "$(id -u "app-$NAME"):$(id -g "app-$NAME")" "$OP" "$plan" "$@" 2>&1 >"$WORK/rows") || die "${out}. Данные остались прежними"
 	while IFS=$'\t' read -r name fresh; do

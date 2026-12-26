@@ -1096,8 +1096,10 @@ static_root() {
 # SPA-запасной index.html: страница с кэшем на год сломала бы сайт до очистки кэша браузера.
 #
 # Новый конфиг проверяет nginx того же образа: конфиг, который он не примет, положил бы сайт.
+#
+# static_conf [ФАЙЛ]
 static_conf() {
-	local root fallback="/index.html" conf=$APP_DIR/shared/static.conf new out
+	local root fallback="/index.html" conf=${1:-$APP_DIR/shared/static.conf} new out
 	root=$(static_root) || exit 1
 	[[ -f $RELEASE/$root/404.html ]] && fallback="=404"
 	new=$conf.new
@@ -1318,14 +1320,27 @@ of_current() {
 		grep -qE "(/releases/|airlok-${APP_NAME}:)$(basename "$(readlink -f "$APP_DIR/current")")([^A-Za-z0-9_-]|\$)" "$1"
 }
 
+# previous_static ФАЙЛ — настройки nginx работающей версии, собранные по ней самой: прежний агент их не откладывал, и static.conf мог остаться от
+# публикации, которую оборвали. Звать в подоболочке: меняет RELEASE и настройки приложения.
+previous_static() {
+	RELEASE=$(readlink -e "$APP_DIR/current") || return 1
+	load_manifest "$RELEASE"
+	[[ $APP_STACK == static ]] || return 1
+	static_conf "$1"
+}
+
 # save_compose — откат возвращает прежний compose.yml как есть (publish_back): новая версия могла собираться иначе, и по её настройкам прежнюю уже не
 # запустить.
 save_compose() {
-	local shared=$APP_DIR/shared
+	local shared=$APP_DIR/shared cut=0
 	# Прошлую публикацию оборвали, а настройки не вернули: compose.yml ещё от неё, а отложены нужные.
-	if ! of_current "$APP_DIR/compose.yml" && of_current "$shared/compose.prev.yml"; then return 0; fi
-	rm -f "$shared/static.prev.conf"
-	[[ ! -f $shared/static.conf ]] || replace_file "$shared/static.conf" "$shared/static.prev.conf" || return 1
+	if ! of_current "$APP_DIR/compose.yml" && of_current "$shared/compose.prev.yml"; then cut=1; fi
+	if [[ ! -f $shared/static.conf ]]; then
+		rm -f "$shared/static.prev.conf"
+	elif [[ -s $shared/static.prev.conf ]] || ! (previous_static "$shared/static.prev.conf") >/dev/null 2>&1; then
+		((cut)) || replace_file "$shared/static.conf" "$shared/static.prev.conf" || return 1
+	fi
+	((!cut)) || return 0
 	[[ ! -f $APP_DIR/compose.yml ]] || replace_file "$APP_DIR/compose.yml" "$shared/compose.prev.yml"
 }
 
@@ -1334,11 +1349,12 @@ app_up() { compose up -d --force-recreate --no-deps app >>"$1" 2>&1; }
 
 # previous_answers — прежняя версия отвечает. Что проверять, берём у неё самой: у новой могли быть другой адрес проверки и другой вид приложения.
 previous_answers() {
-	local i code path until=$((SECONDS + BACK_WAIT))
+	local i code port path until=$((SECONDS + BACK_WAIT))
 	grep -q '^    ports:' "$APP_DIR/compose.yml" || { wait_running; return; }
+	port=$(<"$APP_DIR/shared/port")
 	path=$(release_health "$RELEASE")
 	for ((i = 1; ; i++)); do
-		code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${APP_PORT}${path:-/}" || true)
+		code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${port}${path:-/}" || true)
 		! health_ok "$code" "$path" || return 0
 		((SECONDS < until)) && { ((i % 5)) || ! crashing; } || return 1
 		sleep 2
@@ -1353,8 +1369,6 @@ previous_back() {
 	# Ту же версию публикуют снова, например с другими переменными.
 	[[ $name != "$RELEASE_ID" ]] || same=1
 	RELEASE=$1 BACK_TROUBLE=""
-	# Прошлую публикацию оборвали при прежнем агенте, а он static.conf не откладывал.
-	[[ $APP_STACK != static || -s $APP_DIR/shared/static.prev.conf ]] || (static_conf) || true
 	if ! publish_back "$2"; then
 		PUBLISHING=0 BACK_TROUBLE="не вернулась: не удалось записать её настройки. Сервер попробует ещё раз через минуту"
 	elif ! app_up "$2"; then
@@ -1880,6 +1894,8 @@ put_back() {
 	PUBLISHING=0
 	BACK_TROUBLE="не запустилась"
 	DIE_MSG="${DIE_MSG:-публикация оборвалась}. Прежняя версия не запустилась, сервер будет пробовать запустить её раз в минуту"
+	# Итог для дашборда агент берёт из последней такой строки.
+	printf '%sОшибка:%s %s\n' "$C_RED" "$C_0" "$DIE_MSG" >&2
 }
 
 deploy_finished() {

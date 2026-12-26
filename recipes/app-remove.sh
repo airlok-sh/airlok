@@ -220,6 +220,8 @@ main() {
 	((WITH_DATA)) || hold_domains "$NAME"
 	stop_jobs
 	((WITH_DATA)) || last_backup
+	# Иначе служба возврата запустила бы убранное приложение снова.
+	((WITH_DATA)) || unfinished_done
 	stop_containers
 	remove_slice
 	remove_site

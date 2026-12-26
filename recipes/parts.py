@@ -20,6 +20,7 @@
     parts.py bases ПРЕЖНИЕ СЛУЖБЫ             — у каких баз сменился образ: служба, прежний, новый через табуляцию
     parts.py check РАБОТА ПАПКА…              — прочёл ли Docker в нашем файле то же самое (docker compose config в stdin) и только ли эти папки
     parts.py state СЛУЖБЫ                     — с какими службами беда (docker inspect в stdin): служба, вид, причина через табуляцию
+    parts.py report ПРИЛОЖЕНИЯ ИМЯ            — службы приложения для дашборда (docker inspect в stdin): JSON одной строкой
     parts.py done СЛУЖБЫ                      — записать в СЛУЖБЫ, какие из них закончили своё и больше не нужны (docker inspect в stdin)
     parts.py unwait COMPOSE КУДА СЛУЖБА…      — тот же compose, но этих служб никто не ждёт: им хватает быть запущенными
     parts.py remember СЛУЖБЫ ОТКУДА           — дописать в СЛУЖБЫ тома из ОТКУДА
@@ -39,6 +40,7 @@ from urllib.parse import urlsplit
 from composefile import around, clean_path, keeps_data, render, volume_name
 from dockerfile import guess_port
 from envkey import dotenv_line
+from secretmask import Mask
 
 # Что Docker дописывает к службе сам, когда читает файл.
 FILLED_IN = {"command", "entrypoint", "networks"}
@@ -46,6 +48,14 @@ FILLED_IN = {"command", "entrypoint", "networks"}
 SETTLED_SECONDS, SILENT_SECONDS = 10, 35
 # А тот, что уже падал, — тем более.
 FLAPPING_SECONDS = 60
+# Служба, которой автор не сказал ни перезапускаться, ни быть разовой, вышла без ошибки. Разовая справляется быстрее, а столько работают постоянные.
+WORKED_SECONDS = 600
+# Для дашборда падающая — и та, что держится по несколько минут: столько раз упала, а в среднем живёт не дольше этого.
+LOOP_TRIES, LOOP_SECONDS = 3, 600
+REPORT_STATES = {"waiting": "waiting", "new": "starting", "flaps": "flapping", "ended": "failed", "unhealthy": "unhealthy"}
+LEFT = 'закончила работу без ошибки и больше не запускается. Если она нужна всё время, поставьте ей в compose restart: always, а если разовая — restart: "no"'
+MAX_WHY = 300
+DOCKER_PID = "/run/docker.pid"
 MAX_SECRET = 64 << 10
 NGINX_CONF, NGINX_TEMPLATES = "/etc/nginx/conf.d", "/etc/nginx/templates"
 HERE = re.compile(r"localhost|.*\.localhost|127\.[0-9.]+|0\.0\.0\.0|::1?")
@@ -464,6 +474,11 @@ def settled(parts, containers):
     return [name for name, service in parts["services"].items() if over(name, service)]
 
 
+def falls(tries, site):
+    pause = "" if site else ". Если так задумано, пусть ждёт следующего захода внутри: sh -c \"while true; do КОМАНДА; sleep 60; done\""
+    return f"останавливается и запускается снова, уже {tries}-й раз{pause}"
+
+
 def trouble(parts, containers, now):
     """[(служба, вид, причина)]. down — не работает, waiting — не запускалась, потому что ждала другую, new — только что запустилась, flaps — уже
     падала и ещё не доказала, что работает, ended — разовая закончилась ошибкой, done — закончилась сама, unhealthy — работает, но не проходит
@@ -471,9 +486,11 @@ def trouble(parts, containers, now):
     found, states, working = [], by_service(containers), set()
     site = parts["site"] and parts["site"]["service"]
     for name, service in parts["services"].items():
+        # После оборванной публикации у закончившей службы остаётся контейнер, который создали и не запустили.
+        if name in parts["done"] and (name not in states or states[name]["State"].get("Status") == "created"):
+            continue
         if name not in states:
-            if name not in parts["done"]:
-                found.append((name, "down", "контейнера нет"))
+            found.append((name, "down", "контейнера нет"))
             continue
         state, tries = states[name]["State"], states[name].get("RestartCount") or 0
         code, running = state.get("ExitCode", 0), state.get("Running") and not state.get("Restarting")
@@ -497,8 +514,7 @@ def trouble(parts, containers, now):
                 once = "" if code or not again or name == site else '. Если это разовая служба, поставьте ей в compose restart: "no"'
                 found.append((name, "down", why + again + once))
         elif tries and age < FLAPPING_SECONDS:
-            pause = "" if name == site else ". Если так задумано, пусть ждёт следующего захода внутри: sh -c \"while true; do КОМАНДА; sleep 60; done\""
-            found.append((name, "flaps", f"останавливается и запускается снова, уже {tries}-й раз{pause}"))
+            found.append((name, "flaps", falls(tries, name == site)))
         elif age < (SILENT_SECONDS if silent else SETTLED_SECONDS):
             found.append((name, "new", "только что запустилась"))
         # Ноль неудач — это отметка после паузы: копия данных закончилась, а своей проверки у службы ещё не было.
@@ -510,6 +526,71 @@ def trouble(parts, containers, now):
         found = [(name, "down", f"остановилась с кодом {states[name]['State'].get('ExitCode', 0)}, а без неё приложение не работает")
                  for name in [n for n in main if not parts["services"][n]["once"]] or main if name in states]
     return found
+
+
+def memory_mb(pid):
+    """Память контейнера без кеша файлов, который система заберёт, когда понадобится; None — не узнать."""
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8") as f:
+            path = next(line[4:].rstrip("\n") for line in f if line.startswith("0::/"))
+        with open(f"/sys/fs/cgroup/{path}/memory.current", encoding="utf-8") as f:
+            used = int(f.read())
+        with open(f"/sys/fs/cgroup/{path}/memory.stat", encoding="utf-8") as f:
+            cache = next(int(line.split()[1]) for line in f if line.startswith("inactive_file "))
+        return max(used - cache, 0) >> 20
+    except (OSError, ValueError, StopIteration):
+        return None
+
+
+def loops(container, docker_at, now):
+    """Работает, но всё время падает: ещё не прожила вдвое дольше обычного. Счёт перезапусков Docker начинает заново, когда запускается сам."""
+    tries, started = container.get("RestartCount") or 0, moment(container["State"].get("StartedAt", ""))
+    if tries < LOOP_TRIES or not container["State"].get("Running"):
+        return False
+    lives = (started - max(moment(container.get("Created", "")), docker_at)) / tries
+    return lives <= LOOP_SECONDS and now.timestamp() - started < 2 * lives
+
+
+def report(parts, containers, now, docker_at=0):
+    """Службы приложения для дашборда: чем занята каждая, что с ней, с какого времени и сколько занимает памяти."""
+    states, out = by_service(containers), []
+    bad = {name: (kind, why) for name, kind, why in trouble(parts, containers, now)}
+    site = parts["site"] and parts["site"]["service"]
+    for name, service in parts["services"].items():
+        state, (kind, why) = states.get(name, {}).get("State") or {}, bad.get(name, ("", ""))
+        if kind in ("", "unhealthy") and name in states and loops(states[name], docker_at, now):
+            kind, why = "flaps", falls(states[name]["RestartCount"], name == site)
+        started, ended = moment(state.get("StartedAt", "")), moment(state.get("FinishedAt", ""))
+        if kind == "down":
+            what = "flapping" if state.get("Restarting") else "stopped"
+        elif kind == "done":
+            what, why = "stopped" if ended - started >= WORKED_SECONDS else "finished", LEFT
+        else:
+            what = REPORT_STATES.get(kind) or ("running" if state.get("Running") else "finished")
+            # Контейнера уже нет, и сколько она проработала, не узнать.
+            why = LEFT if what == "finished" and not service["once"] else why
+        since = {"running": started, "starting": started, "unhealthy": started, "stopped": ended, "failed": ended, "finished": ended}.get(what, 0)
+        memory = memory_mb(state["Pid"]) if state.get("Running") and state.get("Pid") else None
+        out.append({"name": name, "role": "site" if name == site else "once" if service["once"] else "store" if service["store"] else "", "state": what,
+                    **({"why": why[:MAX_WHY]} if why else {}), **({"since": int(since)} if since > 0 else {}),
+                    **({"mem_mb": memory} if memory is not None else {}), **({} if service["built"] else {"image": service["source"]})})
+    return out
+
+
+def app_report(root, app, containers, now):
+    """report без значений переменных: текст ошибки Docker бывает с куском команды запуска."""
+    folder, mask = os.path.join(root, app), Mask(app, root=root)
+    for container in containers:
+        mask.add_container(container["Id"], container["Config"].get("Env") or [])
+    for container in containers:
+        # До разбора: в причину текст ошибки попадает обрезанным, а половину секрета уже не узнать.
+        container["State"]["Error"] = mask(container["State"].get("Error") or "")
+    try:
+        docker_at = os.stat(DOCKER_PID).st_mtime
+    except OSError:
+        docker_at = 0
+    services = report(load(folder, "shared/parts.json"), containers, now, docker_at)
+    return [{**s, "image": mask(s["image"])} if "image" in s else s for s in services]
 
 
 def get(parts, key):
@@ -565,6 +646,8 @@ def main(argv):
     elif command == "state" and len(args) == 1:
         for row in trouble(load(args[0]), json.load(sys.stdin), datetime.now(timezone.utc)):
             print("\t".join(row))
+    elif command == "report" and len(args) == 2:
+        print(json.dumps({"app": args[1], "parts": app_report(*args, json.load(sys.stdin), datetime.now(timezone.utc))}, ensure_ascii=False))
     elif command == "done" and len(args) == 1:
         parts = load(args[0])
         parts["done"] = settled(parts, json.load(sys.stdin))

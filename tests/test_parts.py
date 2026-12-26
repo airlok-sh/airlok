@@ -1,6 +1,7 @@
 """Приложение из compose целиком: parts.py (данные) и parts.sh (публикация, откат, перезапуск) с поддельным Docker."""
 import copy
 import gzip
+import io
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 RECIPES = os.path.join(os.path.dirname(__file__), "..", "recipes")
 sys.path.insert(0, RECIPES)
@@ -373,6 +375,15 @@ class StateTest(unittest.TestCase):
             self.assertEqual(kinds, [("web", "down")])
             self.assertIn(want, reasons[0])
 
+    def test_torn_publish_leaves_containers_of_finished_services(self):
+        """Новую версию оборвали, прежняя вернулась. Закончившим службам Docker успел создать контейнеры, и запускать их никто не будет."""
+        created = {"Running": False, "Status": "created", "StartedAt": "0001-01-01T00:00:00Z"}
+        self.assertEqual(self.trouble(migrate=created)[0], [("migrate", "waiting")], "ещё не запускалась")
+        with mock.patch.dict(self.SAVED, done=["migrate"]):
+            self.assertEqual(self.trouble(migrate=created)[0], [])
+            self.assertEqual(self.trouble(migrate="нет")[0], [])
+            self.assertEqual(self.trouble(migrate={"ExitCode": 1})[0], [("migrate", "ended")])
+
     def test_nothing_works(self):
         """Бот с restart: "no" упал, и больше служб нет: «готово» тут было бы неправдой."""
         container = {"Config": {"Labels": {"com.docker.compose.service": "bot"}}, "State": {"Status": "exited", "ExitCode": 1}}
@@ -431,6 +442,95 @@ class StateTest(unittest.TestCase):
         looped = {"Config": {"Labels": {"com.docker.compose.service": "web"}}, "State": {"Status": "restarting", "Restarting": True, "ExitCode": 0}}
         self.assertIn('поставьте ей в compose restart: "no"', parts.trouble(saved, [looped], NOW)[0][2])
         self.assertEqual(self.trouble(web={"Running": False, "OOMKilled": True, "ExitCode": 137})[1], ["не хватило памяти, остановлена системой"])
+
+
+class ReportTest(unittest.TestCase):
+    """Что о службах узнает дашборд."""
+
+    def container(self, name, policy="unless-stopped", count=0, **state):
+        return {"Id": f"id-{name}", "Config": {"Labels": {"com.docker.compose.service": name}},
+                "HostConfig": {"RestartPolicy": {"Name": policy}}, "RestartCount": count,
+                "State": {"Status": "running", "Running": True, "ExitCode": 0, "StartedAt": "2026-12-25T10:00:00.5Z", "FinishedAt": "0001-01-01T00:00:00Z", **state}}
+
+    def report(self, *containers, done=(), **roles):
+        saved = {"site": {"service": "web"}, "done": list(done), "services": {
+            name: {"once": role == "once", "store": role == "store", "built": role != "store", "source": "postgres:16" if role == "store" else ""} for name, role in {"web": "", **roles}.items()}}
+        rows = parts.report(saved, [self.container("web"), *containers], NOW)
+        self.assertEqual({key: rows[0][key] for key in ("name", "role", "state")}, {"name": "web", "role": "site", "state": "running"})
+        return rows[1] if len(rows) > 1 else rows[0]
+
+    def test_works(self):
+        with mock.patch.object(parts, "memory_mb", {41: 84}.get):
+            self.assertEqual(self.report(self.container("db", Pid=41), db="store"), {"name": "db", "role": "store", "state": "running", "since": 1798192800, "mem_mb": 84, "image": "postgres:16"})
+            self.assertNotIn("mem_mb", self.report(self.container("db", Pid=42), db="store"), "память узнать не удалось")
+
+    def test_states(self):
+        ended = {"Running": False, "Status": "exited", "FinishedAt": "2026-12-25T11:13:00Z"}
+        for role, state, more, want, since in (
+                ("", {**ended, "ExitCode": 1}, {}, "stopped", True), ("", {**ended, "Status": "restarting", "Restarting": True, "ExitCode": 1}, {}, "flapping", False),
+                ("", {"StartedAt": "2026-12-25T11:59:30Z"}, {"count": 3}, "flapping", False), ("", {"StartedAt": "2026-12-25T11:59:55Z"}, {}, "starting", True),
+                ("", {"Health": {"Status": "unhealthy"}}, {}, "unhealthy", True), ("", {"Running": False, "Status": "created", "StartedAt": "0001-01-01T00:00:00Z"}, {}, "waiting", False),
+                ("once", {**ended, "ExitCode": 2}, {"policy": "no"}, "failed", True), ("once", ended, {"policy": "no"}, "finished", True), ("once", {}, {"policy": "no"}, "running", True)):
+            with self.subTest(want, state=state):
+                got = self.report(self.container("worker", **more, **state), worker=role)
+                self.assertEqual((got["state"], "since" in got), (want, since))
+                self.assertEqual("why" in got, want not in ("running", "finished"))
+
+    def test_worker_that_left_without_an_error(self):
+        """Docker её больше не запустит. Час работы — значит, служба была нужна постоянно, минута — похоже на разовую."""
+        ended = {"policy": "on-failure", "Running": False, "Status": "exited"}
+        for minute, want in (("11:13", "stopped"), ("10:01", "finished")):
+            # Ночная копия и перезапуск записывают такую службу в done, но работать она от этого не начала.
+            for done in ((), ("worker",)):
+                got = self.report(self.container("worker", **ended, FinishedAt=f"2026-12-25T{minute}:00Z"), done=done, worker="")
+                self.assertEqual(got["state"], want)
+                self.assertIn("restart: always", got["why"])
+        gone = self.report(done=("worker",), worker="")
+        self.assertEqual((gone["state"], "restart: always" in gone["why"]), ("finished", True), "контейнера уже нет")
+        torn = self.report(self.container("worker", Running=False, Status="created", StartedAt="0001-01-01T00:00:00Z"), done=("worker",), worker="")
+        self.assertEqual(torn, gone, "публикацию оборвали: контейнер создан, но не запущен")
+        self.assertNotIn("why", self.report(done=("migrate",), migrate="once"))
+        self.assertEqual(self.report(worker="")["state"], "stopped")
+
+    def test_falls_every_few_minutes(self):
+        """Минуту после запуска такая служба с виду здорова, и о ней не узнали бы никогда."""
+        def state(created, started, count, docker_at=0, **more):
+            worker = {**self.container("worker", count=count, StartedAt=f"2026-12-25T{started}:00Z", **more), "Created": f"2026-12-25T{created}:00Z"}
+            return parts.report({"site": None, "done": [], "services": {"worker": {"once": False, "store": False, "built": True, "source": ""}}}, [worker], NOW, docker_at)[0]
+        self.assertEqual(state("10:00", "11:57", 40)["state"], "flapping", "раз в три минуты")
+        self.assertIn("уже 40-й раз", state("10:00", "11:57", 40)["why"])
+        self.assertEqual(state("10:00", "11:57", 40, Health={"Status": "unhealthy"})["state"], "flapping")
+        self.assertEqual(state("10:00", "11:50", 40)["state"], "running", "держится втрое дольше обычного")
+        self.assertEqual(state("10:00", "11:57", 2)["state"], "running", "два падения — ещё не круг")
+        self.assertEqual(state("01:00", "11:57", 10)["state"], "running", "раз в час")
+        self.assertEqual(state("01:00", "11:57", 10, docker_at=parts.moment("2026-12-25T11:27:00"))["state"], "flapping", "после перезагрузки сервера счёт идёт заново")
+        self.assertEqual(state("11:00", "11:30", 0)["state"], "running")
+
+    def test_secret_on_the_edge_of_the_cut(self):
+        secret = "sk-0123456789abcdefghijklmnopqrstuvwxyz"
+        for before in range(150, 200, 7):
+            for more in ({"Status": "created"}, {"Status": "restarting", "Restarting": True}):
+                with tempfile.TemporaryDirectory() as root:
+                    os.makedirs(os.path.join(root, "shop/shared"))
+                    with open(os.path.join(root, "shop/shared/parts.json"), "w", encoding="utf-8") as f:
+                        json.dump({"site": None, "done": [], "services": {"bot": {"once": False, "store": False, "built": False, "source": f"registry/{secret}:1"}}}, f)
+                    bot = self.container("bot", Running=False, ExitCode=127, Error="ы" * before + secret + " хвост", **more)
+                    bot["Config"]["Env"] = [f"OPENAI_KEY={secret}"]
+                    row = parts.app_report(root, "shop", [bot], NOW)[0]
+                self.assertNotIn("sk-0", row["why"] + row["image"])
+                self.assertLessEqual(len(row["why"]), 300)
+                self.assertIn("Docker не запустил её", row["why"])
+
+    def test_memory_without_file_cache(self):
+        files = {"/proc/7/cgroup": "0::/airlok.slice/docker-1.scope\n", "/sys/fs/cgroup/airlok.slice/docker-1.scope/memory.current": "104857600\n",
+                 "/sys/fs/cgroup/airlok.slice/docker-1.scope/memory.stat": "anon 1\ninactive_file 20971520\n"}
+
+        def fake(path, **_):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.StringIO(files[path])
+        with mock.patch("builtins.open", fake):
+            self.assertEqual((parts.memory_mb(7), parts.memory_mb(8)), (80, None))
 
 
 class ModeTest(unittest.TestCase):

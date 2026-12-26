@@ -758,7 +758,7 @@ class HeartbeatTest(unittest.TestCase):
             self.source = f.read()
         self.code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", self.source, re.S).group(1)
 
-    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None, copies=None, apps=None):
+    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None, copies=None, apps=None, services=""):
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         with tempfile.TemporaryDirectory() as tmp:
@@ -767,6 +767,8 @@ class HeartbeatTest(unittest.TestCase):
                 paths.append(os.path.join(tmp, name))
                 with open(paths[-1], "w", encoding="utf-8") as f:
                     json.dump(value or {}, f)
+            with open(os.path.join(tmp, "services"), "w", encoding="utf-8") as f:
+                f.write(services)
             folder = os.path.join(tmp, "copies")
             for name, text in (copies or {}).items():
                 os.makedirs(folder, exist_ok=True)
@@ -774,7 +776,7 @@ class HeartbeatTest(unittest.TestCase):
                     f.write(text)
             for path in apps or ():
                 os.makedirs(os.path.join(tmp, "apps", path))
-            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy, folder, os.path.join(tmp, "apps")],
+            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy, os.path.join(tmp, "services"), folder, os.path.join(tmp, "apps")],
                                  capture_output=True, text=True, check=True)
         return json.loads(out.stdout)
 
@@ -806,7 +808,7 @@ class HeartbeatTest(unittest.TestCase):
     def test_reports_caps(self):
         code = self.code
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state"]', code)
         beat = self.beat()
         self.assertIn("release_links", beat["caps"])
         self.assertNotIn("ai_agent", beat, "без агента поля нет: дашборд не покажет пустой блок")
@@ -814,6 +816,56 @@ class HeartbeatTest(unittest.TestCase):
     def test_reports_apps_from_compose(self):
         self.assertEqual(self.beat()["compose_apps"], [], "поле есть всегда: без него дашборд не отличит «таких нет» от прежнего агента")
         self.assertEqual(self.beat(apps=("shop/shared/parts.json", "shop/current", "blog/current", "half/shared/parts.json"))["compose_apps"], ["shop"])
+
+    def test_reports_services_of_compose(self):
+        self.assertNotIn("compose_parts", self.beat(), "нечего сказать — дашборд оставит прежнее")
+        shop = {"app": "shop", "parts": [{"name": "web", "role": "site", "state": "running"}]}
+        for strict in ("0", "1"):
+            self.assertEqual(self.beat(strict=strict, services=json.dumps(shop) + "\n")["compose_parts"], [shop])
+        self.assertNotIn("compose_parts", self.beat(services='{"app"'), "недописанное отметку не роняет")
+
+    def test_services_are_asked_only_when_docker_and_app_are_free(self):
+        funcs = [re.search(r"^%s\(\) \{\n.*?^\}$" % name, self.source, re.S | re.M).group(0) for name in ("parts_report", "parts_unsettled")]
+        with open(LIB, encoding="utf-8") as f:
+            funcs.append(re.search(r"(?m)^conf_value\(\) .*$", f.read()).group(0))
+        with tempfile.TemporaryDirectory() as tmp:
+            apps, unfinished = os.path.join(tmp, "apps"), os.path.join(tmp, "unfinished")
+            os.makedirs(unfinished)
+            for name in ("busy", "empty", "hung", "moved", "plain", "restoring", "shop", "starting", "torn", "unpublished"):
+                os.makedirs(os.path.join(apps, name, "shared"))
+                if name != "plain":
+                    open(os.path.join(apps, name, "shared/parts.json"), "w").close()
+                if name != "unpublished":
+                    os.symlink("releases/r1", os.path.join(apps, name, "current"))
+                    os.makedirs(os.path.join(apps, name, "releases/r1"))
+            for path in ("torn/shared/switching", "moved/shared/moved-out"):
+                open(os.path.join(apps, path), "w").close()
+            for name, phase in (("restoring", "replacing"), ("starting", "start")):
+                with open(os.path.join(unfinished, name), "w") as f:
+                    f.write(f"phase={phase}\n")
+            script = f"""
+APPS_ROOT={apps} UNFINISHED_DIR={unfinished}
+has_parts() {{ [[ -f $APPS_ROOT/$1/shared/parts.json ]]; }}
+app_busy() {{ [[ $1 == busy ]]; }}
+systemctl() {{ [[ ${{OS:-}} == 1 ]]; }}
+timeout() {{ shift; "$@"; }}
+docker() {{
+	[[ ${{FAIL:-}} != "$1" ]] || return 1
+	if [[ $1 == ps ]]; then [[ $* == *project=empty* ]] || sed 's/.*project=\\([a-z]*\\) .*working_dir=\\(.*\\)/\\1-1 \\1-2/' <<<"$*"
+	elif [[ $2 == hung-1 ]]; then echo "[]"; return 1
+	else echo "[$*]"; fi
+}}
+parts() {{ echo "${{*/$APPS_ROOT/APPS}}: $(cat)"; }}
+{chr(10).join(funcs)}
+parts_report; echo ---
+FAIL=ps parts_report; FAIL=inspect parts_report; echo ---
+OS=1 parts_report; APPS_ROOT={tmp}/none parts_report
+"""
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stderr, "")
+        # hung — Docker завис на одном его контейнере: остальные приложения от этого не замолчали.
+        self.assertEqual(out.stdout.split("\n"), ["report APPS empty: []", "report APPS shop: [inspect shop-1 shop-2]", "report APPS starting: [inspect starting-1 starting-2]", "---",
+                                                  "report APPS empty: []", "---", ""])
 
     def test_reports_copies_left_on_server(self):
         self.assertNotIn("local_backups", self.beat())

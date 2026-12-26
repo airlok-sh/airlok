@@ -181,8 +181,17 @@ def local_backups(folder):
     return out
 
 
-version, password, letsencrypt, env_key, ssh_report, os_report, strict, ai_report, ctl, policy, copies, apps_root = sys.argv[1:13]
-backups = local_backups(copies)
+# lines — файл, где в каждой строке по JSON; нет его — пусто.
+def lines(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+    except (OSError, ValueError):
+        return []
+
+
+version, password, letsencrypt, env_key, ssh_report, os_report, strict, ai_report, ctl, policy, parts_report, copies, apps_root = sys.argv[1:14]
+backups, parts = local_backups(copies), lines(parts_report)
 mem = {}
 with open("/proc/meminfo") as f:
     for line in f:
@@ -231,8 +240,9 @@ print(json.dumps({
     "strict": strict == "1",
     # Что умеет агент. release_links — ссылки за пределы проекта не доходят до сборки: без этого
     # дашборд не даёт участникам проекта публиковать на сервер.
-    # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh). parts_data — копирует, восстанавливает и перевозит тома приложений из compose.
-    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data"]
+    # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh). parts_data — копирует, восстанавливает и перевозит тома приложений из compose,
+    # parts_state — присылает состояние их служб.
+    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state"]
             # Человеку на сервере можно советовать команды airlokctl.
             + (["airlokctl"] if ctl == "1" else []),
     "compose_apps": compose_apps(apps_root),
@@ -247,6 +257,8 @@ print(json.dumps({
     **({"ai_agent": ai_agent} if isinstance(ai_agent, dict) and ai_agent else {}),
     # Только состояние: что в копии есть и чего нет. Поэтому и в строгом режиме.
     **({"local_backups": backups} if backups else {}),
+    # Тоже только состояние. Приложения, которое сейчас публикуют или копируют, здесь нет: дашборд оставит прежнее.
+    **({"compose_parts": parts} if parts else {}),
 }))
 '
 
@@ -261,12 +273,39 @@ claim_copies() {
 	done
 }
 
+# parts_report — что со службами приложений из compose. Каждое спрашиваем отдельно и с пределом времени: контейнер, на котором Docker завис, не должен ни
+# скрыть остальные приложения, ни задержать отметку. Обычно ответ приходит за доли секунды. Docker ответил не обо всех службах — о приложении молчим:
+# остальные выглядели бы пропавшими.
+parts_report() {
+	local dir name ids seen until=$((SECONDS + 20))
+	# Обновление системы перезапускает Docker.
+	! systemctl is-active --quiet airlok-os-upgrade || return 0
+	for dir in "$APPS_ROOT"/*/; do
+		dir=${dir%/} name=$(basename "$dir")
+		has_parts "$name" && [[ -e $dir/current ]] || continue
+		((SECONDS < until)) || return 0
+		ids=$(timeout 10 docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$name" --filter "label=com.docker.compose.project.working_dir=$dir" 2>/dev/null) || return 0
+		seen="[]"
+		# shellcheck disable=SC2086 # номера контейнеров, по одному в строке
+		[[ -z $ids ]] || seen=$(timeout 3 docker inspect $ids 2>/dev/null) || continue
+		# Проверяем после: публикация могла начаться, пока Docker отвечал.
+		app_busy "$name" || parts_unsettled "$name" || parts report "$APPS_ROOT" "$name" <<<"$seen"
+	done
+}
+
+# parts_unsettled ИМЯ — публикацию, копию или перенос оборвали, и службы стоят временно. phase=start — уже нет: осталось только запустить, а раз
+# не запускаются, об этом и надо сказать.
+parts_unsettled() {
+	local shared=$APPS_ROOT/$1/shared
+	[[ -e $shared/switching || -e $shared/moved-out ]] || [[ -e $UNFINISHED_DIR/$1 && $(conf_value "$UNFINISHED_DIR/$1" phase) != start ]]
+}
+
 # Отметка «сервер на связи» с его состоянием: о сайтах healthcheck сообщает только при
 # изменениях, и без неё молчащий исправный сервер выглядел бы в дашборде пропавшим. В ней же —
 # опись SSH-ключей и новые входы: тело бывает в сотни килобайт, поэтому идёт из файла.
 heartbeat() {
 	local conf password=null le=false key="" strict=0 body=$STATE_DIR/heartbeat.json ssh=$STATE_DIR/ssh-report.json os=$STATE_DIR/os-report.json
-	local ai=$STATE_DIR/ai-report.json copies=$COPIES_SENDING ctl=0 policy="" code
+	local ai=$STATE_DIR/ai-report.json services=$STATE_DIR/parts-report.json copies=$COPIES_SENDING ctl=0 policy="" code
 	if strict_mode; then
 		strict=1
 		policy=$(python3 "$RECIPES_DIR/strict.py" answers 2>/dev/null) || policy=""
@@ -288,12 +327,14 @@ heartbeat() {
 	fi
 	timeout 120 python3 "$RECIPES_DIR/osupdates.py" report "$STATE_DIR" >"$os" 2>/dev/null || echo '{}' >"$os"
 	timeout 60 python3 "$RECIPES_DIR/aiagent.py" report >"$ai" 2>/dev/null || echo '{}' >"$ai"
+	# В причине может быть кусок команды запуска — файл только для root.
+	install -m 600 /dev/null "$services" && parts_report >"$services" 2>/dev/null
 	claim_copies
-	python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" "$APPS_ROOT" >"$body" || return
+	python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" "$services" "$copies" "$APPS_ROOT" >"$body" || return
 	code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	# Дашборд старше описи ключей не примет большое тело: отмечаемся без неё, опись уйдёт позже.
 	if [[ $code == 413 ]]; then
-		python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" "$APPS_ROOT" >"$body" || return
+		python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" "$services" "$copies" "$APPS_ROOT" >"$body" || return
 		code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	elif [[ $code == 2?? ]] && ! ((strict)); then
 		python3 "$RECIPES_DIR/sshkeys.py" report-sent "$STATE_DIR"

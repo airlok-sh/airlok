@@ -288,9 +288,6 @@ find_port() {
 	LISTEN_PORT=$found
 }
 
-# Копия и перенос данных умеют только базу и папки, которые завёл сам Airlok.
-PARTS_NO_COPY="приложение запущено из compose, а данные таких приложений Airlok пока не копирует и не переносит: они в томах Docker на этом сервере"
-
 # conf_set ФАЙЛ КЛЮЧ ЗНАЧЕНИЕ — заменить или добавить KEY=value, остальное не трогать.
 # Значение проверяет вызывающий: переводов строк и мусора в файле быть не должно.
 conf_set() {
@@ -897,14 +894,17 @@ pause_app() {
 	docker pause "${ids[@]}" >/dev/null 2>&1 || true
 }
 
-# unpause_app — снять с паузы то, что поставил pause_app; контейнер, который приостановил человек, не трогаем.
+# unpause_app — снять с паузы то, что поставил pause_app или freeze (volumes.sh), и запустить остановленное; контейнер, который приостановил человек,
+# не трогаем.
 unpause_app() {
-	local ids try state
+	local ids stopped try state
 	[[ $(unfinished phase) == paused ]] || return 0
 	read -ra ids <<<"$(unfinished containers)"
+	read -ra stopped <<<"$(unfinished stopped)"
 	for try in 1 2 3; do
-		docker unpause "${ids[@]}" >/dev/null 2>&1 || true
-		state=$(docker inspect -f '{{.State.Paused}}' "${ids[@]}" 2>/dev/null) || true
+		((${#ids[@]} == 0)) || docker unpause "${ids[@]}" >/dev/null 2>&1 || true
+		((${#stopped[@]} == 0)) || docker start "${stopped[@]}" >/dev/null 2>&1 || true
+		state=$( ((${#ids[@]} == 0)) || docker inspect -f '{{.State.Paused}}' "${ids[@]}" 2>/dev/null) || true
 		if [[ $state != *true* ]] && docker info >/dev/null 2>&1; then
 			unfinished_done
 			return 0
@@ -929,11 +929,11 @@ disk_room() {
 mb() { echo "$((($1 + 1048575) / 1048576)) МБ"; }
 
 # write_gz ФАЙЛ ПРЕДЕЛ КОМАНДА… — сжать вывод команды в ФАЙЛ. Больше ПРЕДЕЛА байт он не станет: ulimit остановит
-# gzip раньше, чем кончится диск. Упёрлись в предел — 2 и пустой ФАЙЛ, другая неудача — 1.
+# gzip раньше, чем кончится диск. Упёрлись в предел — 2 и пустой ФАЙЛ, другая неудача — 1. GZIP_FAST=1 — вдвое быстрее, архив больше на 2–8%.
 write_gz() {
 	local out=$1 limit=$(($2 / 1024))
 	shift 2
-	(ulimit -f "$limit" && "$@" | gzip >"$out") && return 0
+	(ulimit -f "$limit" && "$@" | gzip "-$((${GZIP_FAST:-0} ? 1 : 6))" >"$out") && return 0
 	(($(stat -c %s "$out" 2>/dev/null || echo 0) >= limit * 1024)) || return 1
 	: >"$out"
 	return 2

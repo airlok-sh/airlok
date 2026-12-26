@@ -21,6 +21,7 @@
     parts.py check РАБОТА ПАПКА…              — прочёл ли Docker в нашем файле то же самое (docker compose config в stdin) и только ли эти папки
     parts.py state СЛУЖБЫ                     — с какими службами беда (docker inspect в stdin): служба, вид, причина через табуляцию
     parts.py done СЛУЖБЫ                      — записать в СЛУЖБЫ, какие из них закончили своё и больше не нужны (docker inspect в stdin)
+    parts.py unwait COMPOSE КУДА СЛУЖБА…      — тот же compose, но этих служб никто не ждёт: им хватает быть запущенными
     parts.py remember СЛУЖБЫ ОТКУДА           — дописать в СЛУЖБЫ тома из ОТКУДА
     parts.py address РАБОТА АДРЕС             — куда сайт отправляет посетителя: 1, если этот адрес открывается только внутри, и переменные, где он записан
     parts.py get СЛУЖБЫ release|site|volumes|done|alive — значения из parts.json, по одному в строке; alive — все службы, кроме done
@@ -88,13 +89,15 @@ def floating(image):
 
 
 def ready(plan, before, back):
-    """back — версия, к которой возвращаются: её образы, кроме баз, берём те же, что были. Базу новый образ уже мог перевести в свой формат."""
+    """back — версия, к которой возвращаются: её образы, кроме баз, берём те же, что были. Базу новый образ уже мог перевести в свой формат. По той же причине
+    образ базы сам не обновляется, пока его имя в compose не сменят: 1 — без прежнего образа публиковать нельзя, 3 — можно взять новый."""
     def used(parts):
         return {s["source"]: s["image"] for s in parts.get("services", {}).values() if not s["built"]}
 
     was, then = used(before), {source: image for source, image in used(back).items() if not keeps_data(source)}
     images = dict.fromkeys(s["image"] for s in plan["services"].values() if not s["build"])
-    return [(image, then.get(image) or was.get(image, ""), 2 if image in then else int(image in was and floating(image))) for image in images]
+    same = {image: 1 if floating(image) else 3 for image in images if image in was and keeps_data(image)}
+    return [(image, then.get(image) or was.get(image, ""), 2 if image in then else same.get(image, 0)) for image in images]
 
 
 def inspected(work, name):
@@ -298,13 +301,18 @@ def build(work, folder, options):
     mountpoints(json.loads(text), options["release"])
     before = known(options["known"])
     sums, notes = seeds(plan, options["release"], before)
+    stores = {m["name"] for s in full["services"].values() if keeps_data(s["image"] or s["base"]) for m in s["mounts"] if m["type"] == "volume"}
     parts = {
         "release": options["release_id"], "file": plan["file"], "site": plan["site"] and {"service": plan["site"]["service"], "port": app["site_port"]},
-        "services": {name: {"built": bool(s["build"]), "source": s["image"], "image": images[name], "once": s["once"], "store": keeps_data(s["image"] or s["base"])}
+        "services": {name: {"built": bool(s["build"]), "source": s["image"], "base": s["base"], "image": images[name], "once": s["once"],
+                            "store": keeps_data(s["image"] or s["base"])}
                      for name, s in plan["services"].items()},
         "done": before.get("done", []) if before.get("release") == options["release_id"] else [],
-        # Том службы, которой в новой версии нет, остаётся за приложением: в нём данные.
-        "volumes": sorted({*full["volumes"], *before.get("volumes", [])}), "seeds": {**before.get("seeds", {}), **sums},
+        # Том службы, которой в новой версии нет, остаётся за приложением: в нём данные. stores — тома баз, uses — кому какой том нужен сейчас.
+        "volumes": sorted({*full["volumes"], *before.get("volumes", [])}),
+        "stores": sorted({*stores, *(set(before.get("stores", [])) - set(full["volumes"]))}),
+        "uses": {name: [s for s, service in full["services"].items() if any(m["type"] == "volume" and m["name"] == name for m in service["mounts"])] for name in full["volumes"]},
+        "seeds": {**before.get("seeds", {}), **sums},
         "owners": {**before.get("owners", {}), **{name: own for name, own in writers(json.loads(text), plan).items() if name in full["volumes"]}},
     }
     save(json.dumps(parts, ensure_ascii=False, indent=2) + "\n", work, "parts.json")
@@ -336,9 +344,21 @@ def volumes(work):
 
 
 def bases(before, parts):
-    """[(служба, прежний образ, новый)] для баз: новая версия переводит файлы в свой формат, и прежняя их уже не откроет."""
-    was = {name: s["source"] for name, s in before.get("services", {}).items()}
-    return [(name, was[name], s["source"]) for name, s in parts["services"].items() if s["store"] and s["source"] and was.get(name, s["source"]) not in ("", s["source"])]
+    """[(служба, прежний образ, новый)] для баз, которым достался другой образ: он может перевести файлы в свой формат, и прежний их уже не откроет."""
+    def label(service):
+        return service["source"] or service.get("base") or "свой"
+
+    def stores(saved, name):
+        return {volume for volume, names in saved.get("uses", {}).items() if name in names}
+
+    was, found = before.get("services", {}), []
+    for name, s in parts["services"].items():
+        # Службу могли переименовать: прежнюю узнаём и по тому.
+        old = [was[n] for n in was if n == name or was[n]["store"] and stores(before, n) & stores(parts, name)] if s["store"] else []
+        other = next((o for o in old if label(o) != label(s) or not o["built"] and not s["built"] and o["image"] != s["image"]), None)
+        if other:
+            found.append((name, label(other), label(s)))
+    return found
 
 
 def address(plan, url):
@@ -481,7 +501,8 @@ def trouble(parts, containers, now):
             found.append((name, "flaps", f"останавливается и запускается снова, уже {tries}-й раз{pause}"))
         elif age < (SILENT_SECONDS if silent else SETTLED_SECONDS):
             found.append((name, "new", "только что запустилась"))
-        elif (state.get("Health") or {}).get("Status") == "unhealthy":
+        # Ноль неудач — это отметка после паузы: копия данных закончилась, а своей проверки у службы ещё не было.
+        elif (state.get("Health") or {}).get("Status") == "unhealthy" and state["Health"].get("FailingStreak", 1):
             found.append((name, "unhealthy", "не проходит свою проверку (healthcheck)"))
     main = [name for name, service in parts["services"].items() if not service["store"] and not around(service["source"].lower())] or list(parts["services"])
     if site not in working and not working & set(main) and not any(kind in ("down", "waiting") for _, kind, _ in found):
@@ -548,10 +569,17 @@ def main(argv):
         parts = load(args[0])
         parts["done"] = settled(parts, json.load(sys.stdin))
         save(json.dumps(parts, ensure_ascii=False, indent=2) + "\n", args[0])
+    elif command == "unwait" and len(args) > 2:
+        compose = load(args[0])
+        for service in compose["services"].values():
+            for name, wait in service.get("depends_on", {}).items():
+                if name in args[2:] and wait["condition"] == "service_healthy":
+                    wait["condition"] = "service_started"
+        save(json.dumps(compose, ensure_ascii=False), args[1])
     elif command == "remember" and len(args) == 2:
         parts = load(args[0])
         other = known(args[1])
-        parts["volumes"] = sorted({*parts["volumes"], *other.get("volumes", [])})
+        parts.update({key: sorted({*parts.get(key, []), *other.get(key, [])}) for key in ("volumes", "stores")})
         parts.update({key: {**other.get(key, {}), **parts[key]} for key in ("seeds", "owners")})
         save(json.dumps(parts, ensure_ascii=False, indent=2) + "\n", args[0])
     elif command == "get" and len(args) == 2:

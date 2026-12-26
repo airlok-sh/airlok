@@ -323,6 +323,37 @@ class ServerTest(unittest.TestCase):
         self.ctl("update", "system")
         self.assertRegex(self.called(), r"systemd-run .*--unit=airlok-os-upgrade .*os-upgrade\.sh upgrade\n")
 
+    def test_copies_of_app_from_compose(self):
+        self.app("stack", {"parts.json": "{}"})
+        folder = os.path.join(self.root, "srv/apps/stack/shared/backups")
+        for name in ("20261222-100000.db.tar.gz", "20261222-100000.data.tar.gz", "20261223-100000-manual.db.tar.gz"):
+            with open(os.path.join(folder, name), "wb") as f:
+                f.truncate(3 << 20)
+        shown = self.ctl("backup")
+        self.fits(shown)
+        self.assertEqual(shown.count("20261222-100000"), 1, "две части — одна копия")
+        self.says("базы 3.0 МБ, остальные данные 3.0 МБ", shown)
+        self.says("в терминале", self.ctl("backup", "restore", "stack", code=1))
+        self.says("копии 20260101-000000 у stack нет", self.ctl("backup", "restore", "stack", "20260101-000000", code=1))
+        self.says("запущенных из compose", self.ctl("backup", "restore", "shop", code=1))
+        self.says("запущенных из compose", self.ctl("backup", "undo", "shop", code=1))
+        self.script(os.path.join(self.recipes, "app-data.sh"), f'#!/bin/bash\necho "app-data.sh $*" >>{self.calls}\n')
+        self.says("возвращать нечего", self.ctl("backup", "undo", "stack", code=1))
+        undo = os.path.join(self.root, "srv/apps/stack/shared/undo.json")
+        for undone, text in ((False, "Записанное после него с сайта пропадёт"), (True, "снова поставит данные из копии")):
+            with open(undo, "w", encoding="utf-8") as f:
+                json.dump({"at": 1798000000, "undone": undone}, f)
+            self.says("в терминале", self.ctl("backup", "undo", "stack", code=1))
+            screen, code = self.terminal(("Имя: ", "stack\r"), args=("backup", "undo", "stack"))
+            self.says(text, screen)
+            self.assertEqual((code, "app-data.sh undo stack\n" in self.called()), (0, True))
+            self.says("после него пропадёт" if not undone else "останутся на сервере ещё сутки", self.terminal(("Имя: ", "нет\r"), args=("backup", "restore", "stack"))[0])
+
+    def test_app_from_compose_without_volumes(self):
+        self.app("stack", {"parts.json": '{"volumes": []}'})
+        self.says("у его служб нет томов", self.ctl("backup", "now", "stack", code=1))
+        self.assertNotIn("stack: копия", self.ctl("doctor", code=1))
+
     def test_dangerous_needs_a_terminal(self):
         for args in (("remove", "shop"), ("remove", "shop", "--with-data"), ("repo", "bind", "shop", "owner/other")):
             self.says("в терминале", self.ctl(*args, stdin=b"shop\n", code=1))

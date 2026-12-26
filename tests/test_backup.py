@@ -153,7 +153,7 @@ class Server:
         self.unfinished = os.path.join(self.root, "lib/unfinished")
         for d in (self.recipes, self.fake, self.store, self.data, self.backups, *(os.path.join(self.root, d) for d in ("run", "lib", "sbin", "units", "bin"))):
             os.makedirs(d)
-        for name in ("lib.sh", "app-backup.sh", "app-data.sh", "app-remove.sh", "github-deploy.sh", "appdata.py"):
+        for name in ("lib.sh", "parts.sh", "volumes.sh", "app-backup.sh", "app-data.sh", "app-remove.sh", "github-deploy.sh", "appdata.py"):
             with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
                 src = f.read()
             for path, ours in (("/etc/systemd/system", "units"), ("/usr/local/sbin", "sbin"), ("/var/lib/airlok", "lib"), ("/srv/apps", "srv"), ("/run/", "run/")):

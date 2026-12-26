@@ -336,7 +336,10 @@ if kind == "data_move":
         emit("bad", cid, "нет ссылки на копию базы в хранилище")
     if m["op"] == "restore" and not urls[0] and not urls[2]:
         emit("bad", cid, "нет ссылки на копию в хранилище")
-    emit("ok", cid, "data_move", m["op"], app, *urls)
+    flags = [m.get(key, False) for key in ("volumes", "nightly")]
+    if not all(isinstance(flag, bool) for flag in flags):
+        emit("bad", cid, "поля volumes и nightly должны быть true или false")
+    emit("ok", cid, "data_move", m["op"], app, *urls, *("1" if flag else "0" for flag in flags))
 if kind == "restart":
     r = cmd.get("restart")
     if not isinstance(r, dict):
@@ -400,11 +403,11 @@ if domain and not DOMAIN.fullmatch(domain):
     emit("bad", cid, "некорректный домен")
 # Нет поля — у дашборда нет ключа сервера или он старый: файл переменных не трогаем.
 has_env = save_env(d.get("env"))
-# Приложение переезжает: после публикации дашборд перенесёт его данные (app-data.sh import).
-moved = d.get("moved", False)
-if not isinstance(moved, bool):
-    emit("bad", cid, "поле moved должно быть true или false")
-emit("ok", cid, "deploy", app, repo, sha, ref, root, " ".join(title.split())[:200], token, domain, has_env, git_auth, "1" if moved else "0")
+# Приложение переезжает: после публикации дашборд перенесёт его данные (app-data.sh import); compose — это тома служб.
+moved, compose = d.get("moved", False), d.get("compose", False)
+if not isinstance(moved, bool) or not isinstance(compose, bool):
+    emit("bad", cid, "поля moved и compose должны быть true или false")
+emit("ok", cid, "deploy", app, repo, sha, ref, root, " ".join(title.split())[:200], token, domain, has_env, git_auth, "compose" if compose else "1" if moved else "0")
 '
 
 # Тело запроса к дашборду в JSON: режим progress — хвост лога и этапы идущей выкатки,
@@ -968,14 +971,16 @@ run_ssh_password() {
 # run_data_move — данные приложения: выгрузить и загрузить при переезде, запустить остановленное
 # снова, сделать копию базы или восстановить её. Ссылки на хранилище — только в окружении app-data.sh.
 run_data_move() {
-	local id=$1 op=$2 app=$3 MASK_APP=$3 db_url=$4 files_url=$5 data_url=$6 log=$CMD_LOG parts=$RUN_DIR/copy-parts rc status=failed message=""
+	local id=$1 op=$2 app=$3 MASK_APP=$3 db_url=$4 files_url=$5 data_url=$6 volumes=${7:-0} nightly=${8:-0} log=$CMD_LOG parts=$RUN_DIR/copy-parts rc status=failed message=""
 	echo "команда ${id}: данные ${app} — ${op}"
 	install -m 600 /dev/null "$log"
 	rm -f "$parts"
-	AIRLOK_DB_URL=$db_url AIRLOK_FILES_URL=$files_url AIRLOK_DATA_URL=$data_url AIRLOK_PARTS_FILE=$parts timeout --kill-after=60 "$DATA_TIMEOUT" \
+	AIRLOK_DB_URL=$db_url AIRLOK_FILES_URL=$files_url AIRLOK_DATA_URL=$data_url AIRLOK_PARTS_FILE=$parts AIRLOK_VOLUMES=$volumes AIRLOK_NIGHTLY=$nightly timeout --kill-after=60 "$DATA_TIMEOUT" \
 		"$RECIPES_DIR/app-data.sh" "$op" "$app" </dev/null >"$log" 2>&1 &
 	recipe_wait $!
 	rc=$?
+	# На остановку по времени рецепт мог ответить, что данные уже заменены: тогда это итог, а не сбой.
+	((rc != 124)) || ! grep -q '^Готово: ' "$log" || rc=0
 	if ((rc == 124 || rc == 137)); then
 		message="работа с данными не уложилась в $((DATA_TIMEOUT / 60)) минут и была остановлена"
 	fi
@@ -1477,7 +1482,7 @@ handle() {
 	ai_setup) run_ai_setup "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" "${f[9]:-}" "${f[10]:-}" "${f[11]:-}" "${f[12]:-}" "${f[13]:-}"; rm -f "$AI_RULES" "$AI_TOKEN" "$AI_MCP" ;;
 	ai_login) run_ai_login "${f[1]}" "${f[3]}" "${f[4]:-}" ;;
 	ai_session) run_ai_session "${f[1]}" "${f[3]}" "${f[4]:-}" "${f[5]:-}" "${f[6]:-}" "${f[7]:-}" "${f[8]:-}" ;;
-	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" ;;
+	data_move) start_long "${f[1]}" "$app" run_data_move "${f[1]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" "${f[8]}" "${f[9]}" ;;
 	os_upgrade)
 		if [[ ${f[3]} == reboot ]]; then
 			run_os_reboot "${f[1]}"

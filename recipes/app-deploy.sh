@@ -1254,13 +1254,20 @@ EOF
 compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_DIR" "$@" </dev/null; }
 
 backup_setup() {
-	# Приложение раньше запускалось иначе, а данные служб из compose эта копия не видит.
-	[[ $APP_STACK != compose ]] || systemctl disable --now "airlok-backup@${APP_NAME}.timer" >/dev/null 2>&1 || true
-	((DB_ENABLED || DATA_ENABLED)) || return 0
+	((DB_ENABLED || DATA_ENABLED)) || { has_parts && [[ -n $(parts get "$APP_DIR/shared/parts.json" volumes) ]]; } || return 0
 	step "Бэкапы"
 	"$RECIPES_DIR/app-backup.sh" --install
-	systemctl enable --now "airlok-backup@${APP_NAME}.timer" >/dev/null 2>&1
-	ok "ежедневная копия в ${APP_DIR}/shared/backups, хранится 7 копий; копии перед публикацией — отдельно"
+	if ! systemctl enable --now "airlok-backup@${APP_NAME}.timer" >/dev/null 2>&1; then
+		has_parts || return 1
+		# Приложение из compose к этому времени уже работает.
+		note "внимание: ночные копии не включились. Включить: sudo systemctl enable --now airlok-backup@${APP_NAME}.timer"
+		return
+	fi
+	if has_parts; then
+		ok "ежедневная копия в ${APP_DIR}/shared/backups: до 7 ночных, а все копии вместе — не больше четверти диска"
+	else
+		ok "ежедневная копия в ${APP_DIR}/shared/backups, хранится 7 копий; копии перед публикацией — отдельно"
+	fi
 	note "копии лежат на этом же сервере: если пропадёт сервер, пропадут и они"
 }
 
@@ -1954,6 +1961,9 @@ built_as() {
 	elif [[ ${AIRLOK_MOVED:-} == 1 ]]; then
 		# Следом дашборд перенесёт сюда базу и файлы, а положить их умеем только туда, где их держит сам Airlok.
 		echo docker
+	elif [[ ${AIRLOK_MOVED:-} == compose ]]; then
+		# А эти данные — из томов служб.
+		echo compose
 	elif [[ -f $APP_DIR/compose.yml ]]; then
 		# Публиковали, но данных у него нет или оно ни разу не заработало: способ можно сменить.
 		! has_data || ! app_lives || echo "$way"
@@ -1984,6 +1994,9 @@ main() {
 	local name=$APP_NAME
 	AIRLOK_BUILT_AS=$(built_as)
 	export AIRLOK_BUILT_AS
+	# Данные приедут следом, и лечь им будет некуда. Старое место пока работает.
+	[[ ${AIRLOK_MOVED:-} != 1 || $AIRLOK_BUILT_AS != compose ]] && [[ ${AIRLOK_MOVED:-} != compose || $AIRLOK_BUILT_AS == compose ]] ||
+		die "на этом сервере остались данные прежнего приложения ${APP_NAME}, и запускалось оно иначе, чем то, что переезжает. Выберите для переезда другое имя или удалите прежние данные"
 	parts_work
 	load_manifest "$src"
 	APP_NAME=$name
@@ -2028,8 +2041,10 @@ main() {
 	[[ $APP_STACK != compose ]] || parts_secrets
 	build
 	[[ $APP_STACK != compose ]] || parts_pull
-	backup_setup
+	# Есть ли у приложения из compose тома, известно после публикации.
+	[[ $APP_STACK == compose ]] || backup_setup
 	deploy
+	[[ $APP_STACK != compose ]] || backup_setup
 	save_source
 	cron_setup
 	if [[ $APP_KIND == worker ]]; then

@@ -30,6 +30,10 @@
   remove ИМЯ [--with-data]  убрать приложение с сервера
   backup                    копии на сервере
   backup now ИМЯ            сделать копию
+  backup restore ИМЯ [КОПИЯ]
+                            вернуть данные из копии;
+                            пока для приложений из compose
+  backup undo ИМЯ           отменить это: сутки после
   update                    версии и обновления
   update agent [КОММИТ]     обновить агента
   update system             поставить обновления системы
@@ -97,6 +101,8 @@ LOCK_DIR = "/run"
 # Проверка сайтов идёт раз в минуту.
 HEALTH_FRESH = 300
 BACKUP_FRESH = 2 * 86400
+# Столько прежние данные лежат после восстановления (UNDO_KEEP в volumes.sh).
+UNDO_KEEP = 86400
 # Переменную длиннее 128 КБ вместе с именем Linux программе не передаст, и приложение не запустится.
 MAX_VALUE = 120 * 1024
 # Строку длиннее терминал Linux молча обрежет.
@@ -318,7 +324,7 @@ def backups(app):
     for folder in ("", BEFORE_DEPLOY):
         try:
             with os.scandir(os.path.join(strict.shared_file(app, "backups"), folder)) as files:
-                found += [(f.stat(follow_symlinks=False), folder + f.name) for f in files if f.name.endswith((".sql.gz", ".data.tar.gz"))]
+                found += [(f.stat(follow_symlinks=False), folder + f.name) for f in files if f.name.endswith((".sql.gz", ".db.tar.gz", ".data.tar.gz"))]
         except OSError:
             continue
     return sorted(((st.st_mtime, name, st.st_size) for st, name in found if stat.S_ISREG(st.st_mode)), reverse=True)
@@ -1079,6 +1085,8 @@ def cmd_backup(args, as_json):
     action = args[0] if args else "list"
     if action == "now":
         return make_backup(need_app(plain(args, 2)[1]))
+    if action in ("restore", "undo"):
+        return bring_back(action, *plain(args, 2, 3 if action == "restore" else 2)[1:])
     if action != "list":
         raise CtlError(f"нет такой команды: backup {action}. Все команды: airlokctl help")
     plain(args, 0, 1)
@@ -1091,17 +1099,92 @@ def cmd_backup(args, as_json):
     for app, files in found.items():
         if files:
             print(f"{app}:")
-        for when, name, size in files:
+        for when, name, size in [] if from_compose(app) else files:
             say(f"  {moment(when)}  {'база' if name.endswith('.sql.gz') else '/data'}, {file_size(size)}"
                 f"{', перед публикацией' if name.startswith(BEFORE_DEPLOY) else ''}")
+        for copy, when, sizes in whole_copies(files) if from_compose(app) else []:
+            what = ", ".join(f"{title} {file_size(sizes[part])}" for part, title in (("db", "базы"), ("data", "остальные данные")) if part in sizes)
+            say(f"  {copy}")
+            say(f"    {moment(when)}, {what}", "    ")
     if any(found.values()):
         say("Файлы лежат в /srv/apps/ИМЯ/shared/backups на этом же сервере, снятые перед публикацией — там же в before-deploy: пропадёт сервер — пропадут и копии.")
     return 0
 
 
+def from_compose(app):
+    return os.path.exists(strict.shared_file(app, "parts.json"))
+
+
+def whole_copies(files):
+    """[(имя копии, время, {часть: размер})] — у приложения из compose копия это два архива с одного момента."""
+    found = {}
+    for when, name, size in files:
+        copy, _, part = name.removesuffix(".tar.gz").rpartition(".")
+        if name.endswith((".db.tar.gz", ".data.tar.gz")):
+            found.setdefault(copy, (when, {}))[1][part] = size
+    return [(copy, when, sizes) for copy, (when, sizes) in found.items()]
+
+
+def bring_back(action, app, copy=None):
+    need_app(app)
+    if not from_compose(app):
+        raise CtlError("пока так можно вернуть только данные приложений, запущенных из compose. Копию базы другого приложения восстанавливает дашборд")
+    before = put_aside(app)
+    if action == "undo":
+        if before is None:
+            raise CtlError("возвращать нечего: данные этого приложения из копии не восстанавливали, или прошло больше суток")
+        when = moment(before["at"])
+        confirm_name(app, f"Прежние данные {app} уже возвращены {when}. Эта команда снова поставит данные из копии, а нынешние останутся рядом ещё на сутки." if before["undone"]
+                     else f"Вернутся данные, которые были у {app} до восстановления ({when}). Записанное после него с сайта пропадёт, но сутки полежит рядом: та же команда "
+                          "поставит его снова.")
+        return run(recipe("app-data.sh"), "undo", app)
+    copies = whole_copies(backups(app))
+    chosen = next((c for c in copies if copy in (None, c[0])), None)
+    if chosen is None:
+        raise CtlError(f"копии {copy} у {app} нет. Какие есть: airlokctl backup" if copy else f"копий {app} на сервере нет")
+    confirm_name(app, f"Данные {app} заменятся копией от {moment(chosen[1])}{'' if len(chosen[2]) == 2 else ', в ней только ' + ('базы' if 'db' in chosen[2] else 'остальные данные')}. "
+                      f"На время замены приложение остановится. " + (
+                          f"Рядом останутся данные, которые были до прошлого восстановления ({moment(before['at'])}), а записанное после него пропадёт. Нужно оно — сначала "
+                          f"снимите копию: airlokctl backup now {app}" if before and not before["undone"]
+                          else f"Нынешние данные останутся на сервере ещё сутки, вернуть их: airlokctl backup undo {app}"))
+    return run(recipe("app-data.sh"), "restore-local", app, chosen[0])
+
+
+def put_aside(app):
+    """Прежние данные, которые после восстановления лежат рядом с нынешними (undo.json); None — их нет."""
+    path = strict.shared_file(app, "undo.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            found = json.load(f)
+        return {"at": float(found["at"]), "undone": bool(found["undone"])} if time.time() - os.stat(path).st_mtime < UNDO_KEEP else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def has_volumes(app):
+    try:
+        with open(strict.shared_file(app, "parts.json"), encoding="utf-8") as f:
+            return bool(json.load(f)["volumes"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
+def partial(app):
+    """Последняя копия вышла неполной: её состав сервер пишет для дашборда."""
+    code, folder = lib('echo "$COPIES_DIR"')
+    try:
+        with open(os.path.join(folder, app), encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f.read().splitlines()[1:]]
+        return any(row["status"] not in ("done", "absent") or row.get("missed") for row in rows)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def make_backup(app):
-    if os.path.exists(strict.shared_file(app, "parts.json")):
-        raise CtlError(f"{app} запущено из compose, а данные таких приложений Airlok пока не копирует: они в томах Docker на этом сервере")
+    if from_compose(app) and not published(app):
+        raise CtlError(f"приложение {app} убрано, но данные его служб целы: они в томах Docker {app}_… Опубликуйте его снова, и копия снимется")
+    if from_compose(app) and not has_volumes(app):
+        raise CtlError(f"у {app} нечего копировать: у его служб нет томов")
     if not published(app) or not os.path.exists(BACKUP):
         raise CtlError(f"у {app} нечего копировать: нет ни базы, ни папки /data")
     before = {name for _, name, _ in backups(app)}
@@ -1112,10 +1195,11 @@ def make_backup(app):
     fresh = [name for _, name, _ in backups(app) if name not in before]
     if not fresh:
         raise CtlError(f"у {app} нечего копировать: нет ни базы, ни папки /data")
-    say("Готово:")
-    for name in fresh:
+    say("Копия неполная, чего в ней нет — выше:" if partial(app) else "Готово:")
+    for name in sorted(fresh):
         print(f"  {clean(strict.shared_file(app, 'backups'))}/{clean(name)}")
-    say("Хранятся 7 ночных копий, 7 сделанных руками и 3 перед публикацией, более старые удаляются.")
+    say("Хранятся до 7 ночных копий, 7 сделанных руками и 3 перед публикацией, а вместе они занимают не больше четверти диска. Две последние остаются всегда."
+        if from_compose(app) else "Хранятся 7 ночных копий, 7 сделанных руками и 3 перед публикацией, более старые удаляются.")
     return 0
 
 
@@ -1312,8 +1396,8 @@ def checks():
             yield False, f"{a.name}: есть свежая проверка сайта", f"{recipe('notify.sh')} install-healthcheck"
         elif a.state != "absent":
             yield a.state == "up", f"{a.name} отвечает", f"airlokctl logs {a.name}"
-        if os.path.exists(strict.shared_file(a.name, "db.env")) and a.state != "absent":
-            yield a.backup is not None and time.time() - a.backup < BACKUP_FRESH, f"{a.name}: копия базы свежая", f"airlokctl backup now {a.name}"
+        if (has_volumes(a.name) if from_compose(a.name) else os.path.exists(strict.shared_file(a.name, "db.env"))) and a.state != "absent":
+            yield a.backup is not None and time.time() - a.backup < BACKUP_FRESH, f"{a.name}: копия {'данных' if from_compose(a.name) else 'базы'} свежая", f"airlokctl backup now {a.name}"
         if name == "strict":
             yield bool(a.repo), f"{a.name}: репозиторий записан", f"airlokctl repo bind {a.name} владелец/имя"
         loose = [path for path in glob.glob(strict.shared_file(a.name, "*.env")) if os.lstat(path).st_mode & 0o077]
@@ -1341,7 +1425,7 @@ COMMANDS = {"status": cmd_status, "policy": cmd_policy, "approvals": cmd_approva
             "restart": cmd_restart, "remove": cmd_remove, "backup": cmd_backup, "update": cmd_update, "panel": cmd_panel, "log": cmd_log,
             "doctor": cmd_doctor}
 # Команды, которые меняют сервер: ответа в JSON у них нет.
-CHANGES = {"policy": ("enable", "disable", "set"), "repo": ("allow", "deny", "bind"), "domain": ("bind",), "env": ("set", "unset"), "backup": ("now",),
+CHANGES = {"policy": ("enable", "disable", "set"), "repo": ("allow", "deny", "bind"), "domain": ("bind",), "env": ("set", "unset"), "backup": ("now", "restore", "undo"),
            "update": ("agent", "system"), "panel": ("install", "open", "close", "link", "update", "remove"), "restart": (), "remove": (),
            "approve": (), "deny": ()}
 
@@ -1515,8 +1599,9 @@ def env_screen():
 
 def backup_screen():
     do("backup")
-    if choose(["Сделать копию сейчас"]) and (app := pick_app()):
-        do("backup", "now", app)
+    choice = choose(["Сделать копию сейчас", "Вернуть данные из копии", "Отменить возврат данных"])
+    if choice and (app := pick_app()):
+        do("backup", ("now", "restore", "undo")[choice - 1], app)
 
 
 def update_screen():

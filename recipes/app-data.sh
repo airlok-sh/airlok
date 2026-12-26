@@ -50,8 +50,7 @@ start_app() {
 		volumes_alive
 		volumes_start || return 1
 	else
-		drop_unstarted "$NAME"
-		start_again compose up -d || return 1
+		drop_unstarted "$NAME" && start_again compose up -d || return 1
 	fi
 	start_cron_timers "$NAME"
 	ok "приложение запущено"

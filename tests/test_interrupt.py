@@ -467,6 +467,23 @@ docker() { if [[ $1 == inspect ]]; then printf 'old\\n\\n'; else echo "$*"; fi; 
         out = subprocess.run(["bash", "-c", script, "bash", LIB], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.stdout, "start old\nубрали shop\nup\n", out.stderr)
 
+    def test_volume_declared_by_the_image(self):
+        """Имя такого тома знает только контейнер. Удалить отказавший до того, как есть новый, — открыть сайт без данных."""
+        docker = """echo "$*" >>"$T/calls"
+case $* in "ps "*) printf 'c1\nc2\nc3\nc4\n' ;; "inspect "*) printf 'c1 app\nc2 app\nc3 \nc4 db\n' ;; esac
+"""
+        script = """source "$1"; APP_DIR=$T/apps/shop
+has_parts() { [[ $1 == shop && $KIND == parts ]]; }
+compose() { echo "compose $*" >>"$T/calls"; [[ $KIND != broken ]]; }
+start_clean echo "запуск"
+"""
+        replace = "compose up --no-start --force-recreate --no-deps app db"
+        for kind, want in (("plain", (0, "запуск", ["rm -f c3", replace])), ("broken", (1, "", ["rm -f c3", replace])), ("parts", (0, "запуск", ["rm -f c1 c2 c3 c4"]))):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as t:
+                out = subprocess.run(["bash", "-c", script, "bash", LIB], env={**Fakes(t, {"docker": docker}).env(t), "KIND": kind}, capture_output=True, text=True, timeout=30)
+                calls = [line for line in lines(os.path.join(t, "calls")) if not line.startswith(("ps ", "inspect "))]
+                self.assertEqual((out.returncode, out.stdout.strip(), calls), want, out.stderr)
+
     def test_does_not_start_at_all(self):
         starts, waited, _ = self.start(up="return 1", ends="работает: true, код 1, CUT=1")
         self.assertEqual(starts, 2)
@@ -501,14 +518,14 @@ exit 3
 source "$1"
 {func(DATA, "recover")}{func(DATA, "start_app")}
 NAME=shop APP_DIR=$T UNFINISHED_DIR=$T; : >"$T/shop"
-app_lock() {{ :; }}; has_parts() {{ return 1; }}; drop_unstarted() {{ :; }}; start_cron_timers() {{ :; }}
+app_lock() {{ :; }}; has_parts() {{ return 1; }}; drop_unstarted() {{ [[ $READY == 1 ]]; }}; start_cron_timers() {{ :; }}
 settle() {{ start_app; }}; start_again() {{ echo "CUT=$CUT: $*"; }}
 recover
 """
-        with tempfile.TemporaryDirectory() as t:
-            out = subprocess.run(["bash", "-c", script, "bash", LIB], env={**os.environ, "T": t}, capture_output=True, text=True, timeout=30)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("CUT=1: compose up -d\n", out.stdout)
+        for ready, want in (("1", (0, "CUT=1: compose up -d")), ("0", (1, ""))):
+            with self.subTest(ready=ready), tempfile.TemporaryDirectory() as t:
+                out = subprocess.run(["bash", "-c", script, "bash", LIB], env={**os.environ, "T": t, "READY": ready}, capture_output=True, text=True, timeout=30)
+                self.assertEqual((out.returncode, next((line for line in out.stdout.splitlines() if line.startswith("CUT=")), "")), want, out.stderr)
 
 
 @unittest.skipUnless(server_shell(), "нужен bash 4+, как на сервере")

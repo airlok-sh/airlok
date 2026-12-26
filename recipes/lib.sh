@@ -853,12 +853,16 @@ replace_file() {
 }
 
 # drop_unstarted ИМЯ — убрать контейнеры, которые не запустились: был занят порт, не поднялась сеть. Со второй попытки Docker запустил бы такой контейнер
-# без сети: он «работает», а сайт не отвечает.
+# без сети: он «работает», а сайт не отвечает. У обычного приложения контейнер заменяет Compose: он отдаёт новому и безымянный том, который объявил образ, а
+# про такой том помнит только сам контейнер. Не заменил — запускать нельзя.
 drop_unstarted() {
-	local ids=()
-	mapfile -t ids < <(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.project.working_dir=$APPS_ROOT/$1" 2>/dev/null |
-		xargs -r docker inspect -f '{{if and (not .State.Running) .State.Error}}{{.Id}}{{end}}' 2>/dev/null | awk NF)
+	local id service ids=() services=()
+	while read -r id service; do
+		if [[ -z $service ]] || has_parts "$1"; then ids+=("$id"); elif [[ " ${services[*]} " != *" $service "* ]]; then services+=("$service"); fi
+	done < <(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.project.working_dir=$APPS_ROOT/$1" 2>/dev/null |
+		xargs -r docker inspect -f '{{if and (not .State.Running) .State.Error}}{{.Id}} {{if ne (index .Config.Labels "com.docker.compose.oneoff") "True"}}{{index .Config.Labels "com.docker.compose.service"}}{{end}}{{end}}' 2>/dev/null | awk NF)
 	((${#ids[@]} == 0)) || docker rm -f "${ids[@]}" >/dev/null 2>&1 || true
+	((${#services[@]} == 0)) || compose up --no-start --force-recreate --no-deps "${services[@]}"
 }
 
 # publish_ready — журнал приложения можно занять. Копия не смогла снять паузу — без её списка контейнеров снять будет некому.
@@ -994,7 +998,7 @@ start_stopped() {
 
 # start_clean КОМАНДА… — запустить приложение без остатков прошлой попытки. start_stopped поднимает готовые контейнеры, и убирать их нельзя.
 start_clean() {
-	[[ $1 == start_stopped ]] || drop_unstarted "${APP_DIR##*/}"
+	[[ $1 == start_stopped ]] || drop_unstarted "${APP_DIR##*/}" || return 1
 	"$@"
 }
 

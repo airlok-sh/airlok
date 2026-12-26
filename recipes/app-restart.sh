@@ -50,7 +50,7 @@ restart_finished() {
 
 main() {
 	need_root
-	local name=${1:-} port="" path release where
+	local name=${1:-} port="" path release where waited why docker
 	[[ $name =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "некорректное имя приложения: ${name}"
 	# shellcheck disable=SC2034 # NAME читает lib.sh
 	APP_DIR=$APPS_ROOT/$name NAME=$name
@@ -74,16 +74,22 @@ main() {
 	step "Перезапуск ${name}"
 	if has_parts; then
 		parts_restart "$name"
-		unfinished_done
 		printf '\n%sГотово:%s приложение %s перезапущено\n' "$C_B" "$C_0" "$name"
 		return
 	fi
 	[[ $(unfinished phase) != publish ]] ||
 		die "публикация оборвалась, а настройки прежней версии вернуть не удалось: проверьте, есть ли место на диске сервера, и перезапустите снова"
-	compose up -d --force-recreate --no-deps app || die "контейнер приложения не создался"
+	# Оборвут, пока Docker останавливает приложение, — запустит служба возврата.
+	waited=$(unfinished phase) docker=$(docker_age)
+	unfinished_save phase=start && recover_later || true
+	why="контейнер приложения не создался"
 	# После переноса данных приложение остановлено целиком, вместе с задачами по расписанию:
 	# «Запустить снова» в дашборде — это перезапуск, и он поднимает всё остальное тоже.
-	compose up -d || die "службы приложения не запустились"
+	# А если саму команду убили (код от 128), Docker остановит контейнер и без неё, и поднять его сможет только служба возврата.
+	compose up -d --force-recreate --no-deps app && why="службы приложения не запустились" && compose up -d && why="" ||
+		{ (($? < 128)) || waited=start; }
+	restart_ended "$why" "$waited" "$docker"
+	[[ -z $why ]] || die "$why"
 	start_cron_timers "$name"
 	# Порт наружу публикуют только сайты: у фонового приложения его нет.
 	grep -q '^    ports:' "$APP_DIR/compose.yml" && port=$(<"$APP_DIR/shared/port")
@@ -93,7 +99,6 @@ main() {
 		where=$(app_tail "$APP_DIR/shared/deploy.log")
 		die "приложение не запустилось после перезапуска — причина ${where}. Если ему не хватает переменных окружения, задайте их $(env_where "$name") и перезапустите снова"
 	fi
-	unfinished_done
 	printf '\n%sГотово:%s приложение %s перезапущено\n' "$C_B" "$C_0" "$name"
 }
 

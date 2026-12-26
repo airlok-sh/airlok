@@ -436,13 +436,15 @@ parts_noted() {
 	printf '%s\n%s\n' "$daemon" "$now" >"$APP_DIR/shared/running" || true
 }
 
-# parts_settled — записать в parts.json, какие службы своё уже сделали: ни откат, ни перезапуск их не повторят. Видно это по контейнерам, но пока есть
-# shared/switching, судить по ним нельзя: смену версии оборвали, и службы остановили мы сами, или они от другой версии.
+# parts_settled — записать в parts.json, какие службы своё уже сделали: ни откат, ни перезапуск их не повторят. Видно это по контейнерам, но не всегда:
+# - shared/switching — смену версии оборвали, и контейнеры могут быть от другой. Пока она есть, нельзя и восстанавливать данные;
+# - shared/held и moved-out — службы остановили мы сами, для перезапуска или переезда: бот, которому велели закончить, выглядит как разовая служба,
+#   которая сделала своё. Снимает отметку запуск всего приложения.
 parts_settled() {
-	# После выгрузки для переезда стоят все: бот, которому велели закончить, выглядит как разовая служба, которая сделала своё.
+	local held=0
 	[[ ! -e $APP_DIR/shared/switching && ! -e $APP_DIR/shared/moved-out ]] || return 0
-	parts_revive
-	parts_containers | parts "done" "$APP_DIR/shared/parts.json" || true
+	if [[ -e $APP_DIR/shared/held ]]; then held=$(stat -c %Y "$APP_DIR/shared/held") || return 0; else parts_revive; fi
+	parts_containers | parts "done" "$APP_DIR/shared/parts.json" "$held" || true
 }
 
 # parts_drop_done ФАЙЛ — убрать контейнеры служб, которые при версии из этого parts.json своё уже сделали: они остались от другой версии.
@@ -524,6 +526,9 @@ parts_compose_up() {
 	# Сначала в свой файл: в журнале уже могут быть строки самих служб, а в строгом режиме им нельзя в вывод публикации.
 	timeout "$PARTS_UP_WAIT" docker compose -f "$1" -p "$APP_NAME" --env-file /dev/null --project-directory "$APP_DIR" \
 		up -d --pull never "${@:3}" >"$WORK/up.log" 2>&1 </dev/null || rc=$?
+	# Отказала одна служба, а другие Docker в это время ещё останавливает. Если же вышло время (124), он всё давно остановил.
+	# shellcheck disable=SC2034 # читает lib.sh
+	((rc == 0 || rc == 124)) || CUT=1
 	cat "$WORK/up.log" >>"$2"
 	return "$rc"
 }
@@ -666,7 +671,8 @@ parts_back() {
 		fi
 		parts_drop_done "$shared/parts.prev.json"
 		mapfile -t names < <(parts get "$shared/parts.prev.json" alive)
-		parts_up "$2" --no-deps "${names[@]}" || rc=1
+		start_again parts_up "$2" --no-deps "${names[@]}" || rc=1
+		if ((rc)); then : >"$shared/held" || true; else rm -f "$shared/held"; fi
 		parts_leftovers
 		rm -f "$shared/switching"
 		return "$rc"
@@ -675,17 +681,20 @@ parts_back() {
 	rm -f "$APP_DIR/compose.yml"
 	if [[ ! -f $shared/parts.prev.json ]]; then rm -f "$shared/parts.json"; else put "$shared/parts.prev.json" "$shared/parts.json" || true; fi
 	parts_leftovers
-	rm -f "$shared/switching"
+	rm -f "$shared/switching" "$shared/held"
 	return 0
 }
 
-# parts_proven — базы открыли свои файлы и держатся: на чужих файлах они падают не сразу, а сайт тем временем отвечает. Нет — причина в WHY, код 1 — упала,
-# 2 — так и не запустилась.
+# parts_proven [ВРЕМЯ] — базы открыли свои файлы и держатся: на чужих файлах они падают не сразу, а сайт тем временем отвечает. Нет — причина в WHY,
+# код 1 — упала на своих файлах, 2 — не запустилась по другой причине. ВРЕМЯ — когда начали запуск, если docker compose в нём отказал.
 parts_proven() {
-	local until=$((SECONDS + PARTS_UP_WAIT)) said reason service
-	WHY="базы не запустились за $((PARTS_UP_WAIT / 60)) минут"
+	local since=${1:-0} limit=$PARTS_UP_WAIT until said reason service
+	# Базы после отказа может не быть вовсе, и ждать её долго незачем.
+	((!since)) || limit=60
+	until=$((SECONDS + limit))
+	WHY="базы не запустились за $((limit / 60)) мин"
 	while ((SECONDS < until)); do
-		said=$(parts_containers | python3 "$RECIPES_DIR/volumes.py" proven "$APP_DIR/shared" "${BASES:-$WORK/bases.json}") || said="wait"
+		said=$(parts_containers | python3 "$RECIPES_DIR/volumes.py" proven "$APP_DIR/shared" "${BASES:-$WORK/bases.json}" "$since") || said="wait"
 		case $said in
 		ok) return 0 ;;
 		wait) sleep 2 ;;
@@ -693,6 +702,10 @@ parts_proven() {
 			service=${said#служба }
 			reason=$(app_reason "${service%% *}")
 			WHY="база не открыла эти файлы (${said}${reason:+, ${reason}})"
+			[[ $(compose logs --no-log-prefix --tail 50 "${service%% *}" 2>/dev/null | grep -ciE 'no space left on device|cannot allocate memory') == 0 ]] || {
+				WHY="базе не хватило места на диске или памяти (${said})"
+				return 2
+			}
 			return 1
 			;;
 		esac
@@ -765,6 +778,9 @@ parts_copy() {
 	note "внимание: копия данных перед публикацией не снялась: ${why}"
 }
 
+# parts_undo_hint — данные, которые заменила копия, ещё сутки лежат рядом.
+parts_undo_hint() { echo ". То, что было до возврата, сервер хранит ещё сутки: sudo airlokctl backup undo ${APP_NAME}"; }
+
 # parts_kept — копия, снятая до того, как файлы базы увидел новый образ. Лежит, пока работающая версия не доказала, что открывает свои файлы.
 parts_kept() {
 	local copy
@@ -792,7 +808,7 @@ parts_data_back() {
 parts_works() {
 	local shared=$APP_DIR/shared
 	# volumes.new — только после смены current: оборвись публикация до неё, новые тома остались бы ничьими, и следующая приняла бы их за чужие.
-	rm -f "$shared/volumes.new" "$shared/switching" "$shared/keep-copy" "$shared/bases.json" "$shared/owners/"*@*
+	rm -f "$shared/volumes.new" "$shared/switching" "$shared/held" "$shared/keep-copy" "$shared/bases.json" "$shared/owners/"*@*
 	# Сразу: контейнер разовой службы может удалить docker system prune, и перезапуск повторил бы её.
 	parts_settled
 	put "$shared/parts.json" "$(readlink -f "$APP_DIR/current").parts.json" || true
@@ -800,7 +816,7 @@ parts_works() {
 }
 
 parts_deploy() {
-	local prev="" log=$APP_DIR/shared/deploy.log moved="" why="" failed=0 name from to returned="" kept="" opened=0 before stuck=0
+	local prev="" log=$APP_DIR/shared/deploy.log moved="" why="" failed=0 name from to returned="" kept="" opened=0 before stuck=0 began
 	local -A bases=()
 	LOCAL_PORT="" LOOPS=""
 	step "Запуск"
@@ -862,33 +878,41 @@ parts_deploy() {
 		[[ -n $why ]] || why=$(parts_why "$log") || why="причину узнать не удалось, смотрите $log на сервере"
 		[[ -n $prev || -n $AIRLOK_BUILT_AS || -f $RELEASE/airlok.yml ]] ||
 			why+=". Если compose в проекте только для разработки, укажите в airlok.yml, как запускать приложение: app.stack: docker (по Dockerfile), node, python или go"
-		parts_back "$prev" "$log" || stuck=1
+		began=$(date +%s)
+		parts_back "$prev" "$log" || stuck=$began
 		if [[ -z $prev ]]; then
 			publish_end
 			die "$why"
 		fi
 		why="новая версия не запустилась (${why})" name=$(release_id "$prev") kept=$(parts_kept)
 		if [[ -n $kept ]]; then
-			parts_proven || opened=$?
+			parts_proven "$stuck" || opened=$?
 			# Молчит сайт или база ещё запускается — не повод трогать данные: возвращаем их, только если она упала на своих файлах.
 			if ((opened == 1)); then
 				# Восстановление данных ведёт в журнале свою запись.
 				publish_end
-				! parts_data_back "$kept" || returned=1 opened=0
+				if parts_data_back "$kept"; then
+					returned=1 opened=0
+				elif ((stuck)); then
+					# Данные ещё раз не возвращаем, а запускать надо: помешать могло и место на диске.
+					publish_retry
+				fi
 			fi
-			((opened)) || rm -f "$APP_DIR/shared/keep-copy"
+			# После отказа отвечать мог и контейнер, которого скоро не станет.
+			((opened || stuck)) && [[ -z $returned ]] || rm -f "$APP_DIR/shared/keep-copy"
 		fi
 		if publish_open; then
 			# Порт или сеть могли помешать ненадолго.
 			if ((stuck)); then publish_retry; else publish_undone; fi
 		fi
 		if ((opened)); then
+			((!stuck)) || WHY+=". Сервер будет пробовать запустить её раз в минуту"
 			why+=", а предыдущая (${name}) после возврата работает не вся: ${WHY}. Файлы базы новая версия могла перевести в свой формат: исправьте ошибку и опубликуйте"
 			die "${why} снова, с новым образом базы. Данные до публикации — в копии: sudo airlokctl backup restore ${APP_NAME} ${kept}"
 		fi
 		if [[ -n $returned ]]; then
 			why+=". Она успела обновить файлы базы, а прежняя версия такие не открывает, поэтому вернули и прежнюю версию (${name}), и данные из копии, снятой"
-			why+=" $(parts_copied_at "$kept"). Записи, сделанные позже, не сохранились"
+			why+=" $(parts_copied_at "$kept"). Записи, сделанные позже, не сохранились$(parts_undo_hint)"
 			parts_answers "$prev" || die "${why}. Прежняя версия ${BACK_TROUBLE}"
 		fi
 		if ! parts_answers "$prev"; then
@@ -921,7 +945,7 @@ parts_deploy() {
 # parts_restart ИМЯ — та же версия с новыми переменными: службы получают их из compose.yml, поэтому он собирается заново по коду выпуска. Не
 # собрался — остаётся прежний, и приложение работает как работало.
 parts_restart() {
-	local log=$APP_DIR/shared/deploy.log name=$1 why alive=() release service kept
+	local log=$APP_DIR/shared/deploy.log name=$1 why alive=() release service kept waited docker failed=1
 	LOCAL_PORT="" LOOPS=""
 	RELEASE=$(readlink -f "$APP_DIR/current")
 	release=$(basename "$RELEASE")
@@ -964,13 +988,20 @@ parts_restart() {
 	: >"$APP_DIR/shared/switching" || true
 	parts_owners "$log" || die "не удалось передать файлы в томах службам приложения: причина в $log на сервере"
 	parts_install || die "не удалось записать настройки запуска: проверьте, есть ли место на диске сервера"
+	: >"$APP_DIR/shared/held" || true
 	rm -f "$APP_DIR/shared/volumes.new" "$APP_DIR/shared/switching" "$APP_DIR/shared/owners/"*@*
-	# Настройки снова от работающей версии и новее отложенных: служба возврата должна запускать их, а не прежние.
-	[[ $(unfinished phase) != publish ]] || unfinished_save phase=start || true
-	if ! parts_up "$log" --force-recreate --no-deps "${alive[@]}"; then
+	# Настройки на диске новее отложенных публикацией: служба возврата должна запускать их, а не прежние.
+	waited=$(unfinished phase) docker=$(docker_age)
+	unfinished_save phase=start && recover_later || true
+	if parts_up "$log" --force-recreate --no-deps "${alive[@]}" || { ((${CUT:-0})) && start_again parts_up "$log" --no-deps "${alive[@]}"; }; then
+		rm -f "$APP_DIR/shared/held"
+		failed=""
+	else
 		TROUBLE=$(parts_state) || TROUBLE=""
 		tail -5 "$WORK/up.log" >&2
-	elif parts_wait "$log" "$PARTS_WAIT" restart && ! parts_loops; then
+	fi
+	restart_ended "$failed" "$waited" "$docker"
+	if [[ -z $failed ]] && parts_wait "$log" "$PARTS_WAIT" restart && ! parts_loops; then
 		mv -f "$APP_DIR/shared/parts.next.env" "$APP_DIR/shared/parts.env"
 		parts_clean
 		rm -f "$APP_DIR/shared/keep-copy"

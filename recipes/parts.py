@@ -450,16 +450,18 @@ def finished(container):
     return state.get("Status") == "exited" and not state.get("ExitCode") and container.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") in ("on-failure", "no", "")
 
 
-def settled(parts, containers):
-    """Службы, которые закончили своё. Их контейнеров может уже не быть, или их создали заново и не запустили: тогда верим записанному раньше."""
+def settled(parts, containers, held=0):
+    """Службы, которые закончили своё. Их контейнеров может уже не быть, или их создали заново и не запустили: тогда верим записанному раньше.
+    held — когда приложение остановили мы сами: своим считаем только конец той разовой службы, которую запускали уже после этого."""
     states = by_service(containers)
     # Работают разве что базы — значит, приложение остановил человек: обработчик, которому велели закончить, выходит без ошибки, как и разовая служба.
-    stopped = not any(states[name]["State"].get("Running") for name, service in parts["services"].items() if name in states and not service["store"])
+    stopped = held or not any(states[name]["State"].get("Running") for name, service in parts["services"].items() if name in states and not service["store"])
 
     def over(name, service):
         if name not in states or states[name]["State"].get("Status") == "created" or stopped and not service["once"]:
             return name in parts["done"]
-        return finished(states[name])
+        ended = finished(states[name])
+        return name in parts["done"] if ended and moment(states[name]["State"].get("StartedAt", "")) < held else ended
 
     return [name for name, service in parts["services"].items() if over(name, service)]
 
@@ -565,9 +567,9 @@ def main(argv):
     elif command == "state" and len(args) == 1:
         for row in trouble(load(args[0]), json.load(sys.stdin), datetime.now(timezone.utc)):
             print("\t".join(row))
-    elif command == "done" and len(args) == 1:
+    elif command == "done" and len(args) == 2:
         parts = load(args[0])
-        parts["done"] = settled(parts, json.load(sys.stdin))
+        parts["done"] = settled(parts, json.load(sys.stdin), int(args[1]))
         save(json.dumps(parts, ensure_ascii=False, indent=2) + "\n", args[0])
     elif command == "unwait" and len(args) > 2:
         compose = load(args[0])

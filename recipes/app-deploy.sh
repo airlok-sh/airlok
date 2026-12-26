@@ -1347,6 +1347,9 @@ save_compose() {
 # app_up ЛОГ — новый контейнер по compose.yml. Пересоздаём всегда: папка релиза могла быть пересобрана под тем же коммитом.
 app_up() { compose up -d --force-recreate --no-deps app >>"$1" 2>&1; }
 
+# app_back ЛОГ — снова запустить прежнюю версию. Оборванный docker compose оставляет два контейнера, прежний и новый, и первый запуск бывает занят только ими.
+app_back() { app_up "$1" || { ((${CUT:-0})) && app_up "$1"; }; }
+
 # previous_answers — прежняя версия отвечает. Что проверять, берём у неё самой: у новой могли быть другой адрес проверки и другой вид приложения.
 previous_answers() {
 	local i code port path until=$((SECONDS + BACK_WAIT))
@@ -1371,7 +1374,7 @@ previous_back() {
 	RELEASE=$1 BACK_TROUBLE=""
 	if ! publish_back "$2"; then
 		PUBLISHING=0 BACK_TROUBLE="не вернулась: не удалось записать её настройки. Сервер попробует ещё раз через минуту"
-	elif ! app_up "$2"; then
+	elif ! app_back "$2"; then
 		publish_retry
 		BACK_TROUBLE="тоже не запустилась. Сервер будет пробовать запустить её раз в минуту"
 	else
@@ -1878,14 +1881,16 @@ claim_domain() {
 # put_back ЛОГ — публикация упала между сменой настроек и своим откатом: настройки снова прежние, и приложение запущено. Не вышло — журнал остаётся, и
 # доделает служба airlok-recover.
 put_back() {
+	local base=0
 	if publish_back "$1"; then
 		if has_parts || [[ ! -L $APP_DIR/current ]]; then
 			publish_undone
 			return 0
 		fi
-		((!DB_ENABLED)) || compose up -d --no-deps db >>"$1" 2>&1 || true
+		# Базу могла впервые включить новая версия, а в прежних настройках её нет. В подоболочке: start_again снимает CUT, а он ещё нужен app_back.
+		! grep -qs '^  db:' "$APP_DIR/compose.yml" || (start_again compose up -d --no-deps db) >>"$1" 2>&1 || base=1
 		# Прежний контейнер работает — не трогаем: с новыми переменными он пересоздался бы.
-		if ((!${SWAPPED:-0})) && [[ -n $(compose ps -q --status running app 2>/dev/null) ]] || app_up "$1"; then
+		if { ((!${SWAPPED:-0})) && [[ -n $(compose ps -q --status running app 2>/dev/null) ]] || app_back "$1"; } && ((!base)); then
 			publish_undone
 			return 0
 		fi
@@ -1935,6 +1940,7 @@ deploy_finished() {
 # on_term — публикацию остановили. До копии базы и смены контейнера — прерываем: контейнер сборки и
 # недособранный релиз убирает deploy_finished. Дальше — доводим до конца (job_phase в deploy).
 on_term() {
+	CUT=1
 	if job_finishing "$PUBLISH_UNIT"; then
 		note "публикацию остановили во время смены версии — доводим её до конца"
 		return 0

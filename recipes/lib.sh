@@ -904,7 +904,9 @@ publish_back() {
 	local NAME=$APP_NAME prev shared=$APP_DIR/shared
 	prev=$(unfinished prev)
 	if [[ -L $APP_DIR/current && $(readlink -f "$APP_DIR/current") != "$prev" ]]; then
-		# Новая версия успела заработать, и настройки — от неё.
+		# Новая версия успела заработать, и настройки — от неё. Служб никто не останавливал, и ждать нечего: разовая, которая закончила бы за это время,
+		# запустилась бы ещё раз.
+		CUT=0
 		! has_parts || parts_works
 		return 0
 	fi
@@ -912,14 +914,22 @@ publish_back() {
 	# А если current пропал, приложение уже убрали.
 	[[ -n $prev && -L $APP_DIR/current ]] || return 0
 	if has_parts; then
-		parts_back "$prev" "$1"
-		return
+		parts_back "$prev" "$1" || return 1
+		return 0
 	fi
 	[[ -s $shared/compose.prev.yml ]] && replace_file "$shared/compose.prev.yml" "$APP_DIR/compose.yml" || return 1
 	[[ ! -s $shared/static.prev.conf ]] || replace_file "$shared/static.prev.conf" "$shared/static.conf"
 }
 
 unfinished_done() { rm -f "${UNFINISHED_DIR:?}/$NAME" "$UNFINISHED_DIR/$NAME.xid" "$UNFINISHED_DIR/.$NAME.tmp"; }
+
+# docker_age — когда запущен Docker. Одного docker info мало: пока Docker перезапускается, systemd держит вопрос до ответа нового. Поэтому и сравнивать
+# время надо после вопроса.
+docker_age() { stat -c %Y /run/docker.pid 2>/dev/null || true; }
+
+# restart_ended ОТКАЗ БЫЛО DOCKER — перезапуск закончен. Отказал — человек это видит, и пробовать раз в минуту незачем. Но если служба возврата пробовала
+# и до него (БЫЛО) или Docker уже не тот (DOCKER — docker_age до перезапуска), запись остаётся.
+restart_ended() { [[ -n $1 ]] && { [[ -n $2 ]] || ! docker info >/dev/null 2>&1 || [[ $(docker_age) != "$3" ]]; } || unfinished_done; }
 
 # unfinished_then — строки в журнал копии или восстановления: до них приложение ждало запуска или возврата версии, и сделать это надо после них.
 unfinished_then() {
@@ -933,7 +943,7 @@ unfinished_then() {
 unfinished_resume() {
 	local next prev
 	next=$(unfinished next) prev=$(unfinished prev)
-	[[ -n $next ]] || { unfinished_done; return; }
+	[[ -n $next ]] || { unfinished_done; return 0; }
 	unfinished_save "phase=$next" "prev=$prev" || return 1
 	recover_later || true
 }
@@ -972,6 +982,57 @@ recover_later() {
 	systemctl start --no-block "airlok-recover@${NAME}.service"
 }
 
+# running_among КОНТЕЙНЕРЫ… — какие из них есть: строками «id true|false», работает ли.
+running_among() { docker inspect -f '{{.Id}} {{.State.Running}}' "$@" 2>/dev/null || true; }
+
+# start_stopped КОНТЕЙНЕРЫ… — поднять остановленные нами. Кому Docker уже отказал, того не трогаем: со второй попытки он запустил бы его без сети.
+start_stopped() {
+	local ids=()
+	mapfile -t ids < <(docker inspect -f '{{if not .State.Error}}{{.Id}}{{end}}' "$@" 2>/dev/null | awk NF)
+	((${#ids[@]} == 0)) || docker start "${ids[@]}"
+}
+
+# start_clean КОМАНДА… — запустить приложение без остатков прошлой попытки. start_stopped поднимает готовые контейнеры, и убирать их нельзя.
+start_clean() {
+	[[ $1 == start_stopped ]] || drop_unstarted "${APP_DIR##*/}"
+	"$@"
+}
+
+# start_again КОМАНДА… — запустить приложение, если работу с ним оборвали (CUT=1). Docker доводит начатую остановку до конца и без того, кто о ней
+# попросил: ждёт, пока приложение выйдет само, потом гасит его. До тех пор контейнер числится работающим, и просьбу запустить его Docker пропускает.
+# Поэтому ждём, пока этот срок выйдет, и что остановилось, запускаем снова.
+start_again() {
+	local old=() said until rc=0
+	if ((!${CUT:-0})); then
+		# Код — числом: зовут и из ловушки выхода, а там голый return отдал бы код команды, на которой всё оборвалось.
+		"$@" || return 1
+		return 0
+	fi
+	said=$(own_containers "${APP_DIR##*/}" "$APP_DIR") || return 1
+	# shellcheck disable=SC2086 # id контейнеров без пробелов
+	mapfile -t old < <(running_among $said | awk '$2 == "true" {print $1}')
+	until=$((SECONDS + $(docker inspect -f '{{.Config.StopTimeout}}' "${old[@]}" 2>/dev/null | awk '{t = /^[0-9]+$/ ? $1 : 10; if (t > m) m = t} END {print m + 3}')))
+	# Отказ ещё не итог: сайт ждёт базу, а она в этот миг гаснет.
+	start_clean "$@" || rc=1
+	while ((${#old[@]})); do
+		# Те, что пересоздал сам запуск, из ответа пропадают. Но так же молчит и Docker, который сейчас перезапускают.
+		said=$(running_among "${old[@]}")
+		[[ -n $said ]] || { docker info >/dev/null 2>&1 && said=$(running_among "${old[@]}"); } || return 1
+		if [[ $said == *false* ]]; then
+			note "приложение ещё останавливалось после обрыва: запускаем снова"
+			rc=0
+			start_clean "$@" || rc=1
+		fi
+		mapfile -t old < <(awk '$2 == "true" {print $1}' <<<"$said")
+		((SECONDS < until)) || break
+		sleep 1
+	done
+	# Оборванный docker compose оставляет два контейнера, прежний и новый, и запуск бывает занят только ими. А когда отказ пришёл не сразу, дело не в них:
+	# служба не поднимается, и второе такое же ожидание только держало бы замок.
+	((rc == 0)) || { ((SECONDS < until + 60)) && start_clean "$@"; } || return 1
+	CUT=0
+}
+
 # running_app — работающие контейнеры приложения: само и разовые, в которых идут задачи. Нужны NAME и APP_DIR.
 running_app() {
 	docker ps -q --no-trunc --filter status=running --filter "label=com.docker.compose.project=$NAME" \
@@ -997,11 +1058,11 @@ unpause_app() {
 	read -ra stopped <<<"$(unfinished stopped)"
 	for try in 1 2 3; do
 		((${#ids[@]} == 0)) || docker unpause "${ids[@]}" >/dev/null 2>&1 || true
-		((${#stopped[@]} == 0)) || docker start "${stopped[@]}" >/dev/null 2>&1 || true
+		((${#stopped[@]} == 0)) || start_again start_stopped "${stopped[@]}" >/dev/null 2>&1 || true
 		state=$( ((${#ids[@]} == 0)) || docker inspect -f '{{.State.Paused}}' "${ids[@]}" 2>/dev/null) || true
 		if [[ $state != *true* ]] && docker info >/dev/null 2>&1; then
-			unfinished_resume
-			return
+			unfinished_resume || return 1
+			return 0
 		fi
 		sleep "$try"
 	done

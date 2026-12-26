@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -425,6 +426,17 @@ class StateTest(unittest.TestCase):
         works = parts.settled(saved, [container("web", Status="running", Running=True), *stopped[1:]])
         self.assertEqual((works, parts.get({**saved, "done": works}, "idle")), (["worker", "seed"], ["worker"]))
 
+    def test_after_we_stopped_everything(self):
+        """held: бот, остановленный нами, с виду не отличается от закончившей службы. О разовой, запущенной уже после этого, её контейнер говорит правду."""
+        def container(name, code=0, started="11:00:10"):
+            return {"Config": {"Labels": {"com.docker.compose.service": name}}, "HostConfig": {"RestartPolicy": {"Name": "no" if name == "seed" else "on-failure"}},
+                    "State": {"Status": "running" if name == "web" else "exited", "Running": name == "web", "ExitCode": code, "StartedAt": f"2026-12-25T{started}.5Z"}}
+        held = parts.moment("2026-12-25T11:00:10")
+        saved = {"site": None, "services": {name: {"once": name == "seed", "built": True, "store": False, "source": ""} for name in ("web", "worker", "seed")}}
+        for done, seed, want in (([], {}, ["seed"]), (["seed"], {"code": 1}, []), ([], {"started": "11:00:09"}, []), (["seed"], {"started": "11:00:09"}, ["seed"])):
+            with self.subTest(done=done, seed=seed):
+                self.assertEqual(parts.settled({**saved, "done": done}, [container("web"), container("worker"), container("seed", **seed)], held), want)
+
     def test_reasons(self):
         self.assertEqual(self.trouble(web={"Running": False, "Restarting": True, "ExitCode": 2})[1], ["остановилась с кодом 2 и перезапускается по кругу"])
         saved = {**self.SAVED, "site": None}
@@ -585,12 +597,17 @@ elif args[:2] == ["volume", "rm"]:
 elif args[:2] == ["volume", "ls"]: sys.stdout.write("".join(n + "\n" for n in os.listdir(path("volumes")) if os.path.exists(path("fresh", n)) or "--filter" not in args))
 elif args[0] == "create": sys.exit(0 if "-v" in args else 1)
 elif args[0] == "inspect" and "FailingStreak" in " ".join(args): print("db " + read("rested"))
+elif args[0] == "inspect" and "{{.Id}} {{.State.Running}}" in " ".join(args):
+    # Docker доводит остановку, начатую до обрыва.
+    left = int(read("dying") or 0)
+    write(str(left - 1), "dying")
+    print("cid-web", "false" if left == 1 else "true")
 elif args[0] == "inspect" and "-f" in args: print("172.18.0.2 ")
 elif args[0] == "inspect": print(json.dumps([service(cid) for cid in args[1:]]))
 elif args[0] == "compose":
     args, options = args[1:], {}
     while args[0].startswith("-"): options[args[0]] = args[1]; args = args[2:]
-    file, names = options["-f"], [a for a in args[1:] if not a.startswith("-") and a not in ("never", "json", "30", "200")]
+    file, names = options["-f"], [a for a in args[1:] if not a.startswith("-") and a not in ("never", "json", "30", "50", "200")]
     ours = json.load(open(file, encoding="utf-8")) if os.path.exists(file) else {"services": {}}
     running = os.listdir(path("svc"))
     if args[0] == "config" and "--services" in args: print("\n".join(ours["services"]))
@@ -612,7 +629,7 @@ elif args[0] == "compose":
             once = name in read("finish").split()
             if once: write(read("runs") + name + "\n", "runs")
             bad = any(line.split()[0] == name and line.split()[1] in s["image"] for line in read("bad").splitlines())
-            write(json.dumps({"Config": {"Labels": {"com.docker.compose.service": name}}, "HostConfig": {"RestartPolicy": {"Name": s["restart"].partition(":")[0]}}, "Image": s["image"], "State": {"Status": "exited" if once else "running", "Running": not bad and not once, "Restarting": bad, "ExitCode": int(bad), "StartedAt": "2020-01-01T00:00:00Z"}}), "svc", name)
+            write(json.dumps({"Config": {"Image": s["image"], "Labels": {"com.docker.compose.service": name}}, "HostConfig": {"RestartPolicy": {"Name": s["restart"].partition(":")[0]}}, "Image": s["image"], "State": {"Status": "exited" if once else "running", "Running": not bad and not once, "Restarting": bad, "ExitCode": int(bad), "StartedAt": "2020-01-01T00:00:00Z"}}), "svc", name)
         write("200" if any(s.get("ports") and service(n)["State"]["Running"] for n, s in ours["services"].items() if os.path.exists(path("svc", n))) else "000", "site")
     elif args[0] == "ps": print("\n".join("cid-" + n for n in names or running))
     elif args[0] in ("down", "rm"):
@@ -642,7 +659,11 @@ secrets; base_images; prepare_release "$T/src"; parts_secrets; build; parts_pull
 # Что делает служба airlok-recover.
 RECOVER = f"""source <(sed 's/^main .*//; s#$(dirname "$0")#{os.path.abspath(RECIPES)}#' "{os.path.abspath(RECIPES)}/app-data.sh"); APPS_ROOT=$T/apps NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T
 WORK=$T/work STAGE=$T/none; clean_work() {{ rm -rf "$T/work"; }}; eval "$STUBS"; [[ ! -e $UNFINISHED_DIR/shop ]] || settle"""
-RESTART = 'source "$T/deploy.sh"\nAPPS_ROOT=$T/apps NAME=shop APP_NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T PARTS_WAIT=4 PARTS_GRACE=1; id() { echo 0; }\nparts_restart shop'
+RESTART = 'source "$T/deploy.sh"\neval "$STUBS"; APPS_ROOT=$T/apps NAME=shop APP_NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T PARTS_WAIT=4 PARTS_GRACE=1; id() { echo 0; }\nparts_restart shop'
+
+
+# Запустить не вышло, а обработчика, если его вид после остановки записан, уже остановили.
+REFUSED = 'parts_up() { mkdir -p "$WORK"; : >"$WORK/up.log"; [[ ! -e $T/stopped ]] || cp "$T/stopped" "$FAKE/svc/worker"; return 1; }'
 
 
 def server():
@@ -744,6 +765,80 @@ class DeployTest(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             return f.read().split("\n")[0]
 
+    def marks(self):
+        """Чем закончили: журнал, «смену версии оборвали», «службы остановили мы сами»."""
+        return (self.journal(), *(os.path.exists(os.path.join(self.app, "shared", name)) for name in ("switching", "held")))
+
+    def with_bot(self):
+        """r1, у которой обработчик на просьбу выйти отвечает кодом 0, как разовая служба. Возвращает его вид после остановки."""
+        document = copy.deepcopy(COMPOSE)
+        document["services"]["worker"] = {"image": "worker:1"}
+        self.compose(document)
+        self.write("fake/images/worker:1", "")
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        state = json.loads(self.read("fake/svc/worker"))
+        state["State"].update(Status="exited", Running=False)
+        self.write("stopped", json.dumps(state))
+
+    def bot_works(self):
+        self.assertTrue(json.loads(self.read("fake/svc/worker"))["State"]["Running"])
+        self.assertEqual(json.loads(self.read("apps/shop/shared/parts.json"))["done"], [])
+        self.assertEqual(self.marks(), ("", False, False))
+
+    def job(self, **state):
+        """Состояние разовой службы job: меняет его и возвращает, сколько раз её запускали."""
+        found = json.loads(self.read("fake/svc/job"))
+        found["State"].update(state)
+        self.write("fake/svc/job", json.dumps(found))
+        return self.read("fake/runs").count("job")
+
+    def with_job(self, awaited=False):
+        document = copy.deepcopy(COMPOSE)
+        document["services"]["job"] = {"build": ".", "command": "python job.py", "restart": "no", "depends_on": ["db"]}
+        if awaited:
+            document["services"]["web"]["depends_on"] = {"db": {"condition": "service_started"}, "job": {"condition": "service_completed_successfully"}}
+        self.compose(document)
+        self.write("fake/finish", "job")
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.assertEqual(json.loads(self.read("apps/shop/shared/parts.json"))["done"], ["job"])
+
+    def test_killed_after_the_new_version_works(self):
+        """Службы никто не останавливал. Закончи разовая работу, пока возврат ждёт их остановки, второй запуск вставил бы те же данные ещё раз."""
+        self.publish("r1")
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("parts_works", "kill -KILL $$"))
+        self.write("fake/calls", "")
+        self.write("fake/dying", "2")
+        self.run_sh(RECOVER, STUBS="CUT=1")
+        self.assertEqual(len([call for call in self.read("fake/calls").splitlines() if " up -d " in call]), 1)
+        self.works_on("r2")
+
+    def test_migration_failed_on_the_returned_data(self):
+        """Данные вернули, а миграция на них упала: пропусти её перезапуск, новый код работал бы на старой схеме базы."""
+        self.with_job(awaited=True)
+        start = RECOVER.replace("[[ ! -e $UNFINISHED_DIR/shop ]] || settle", 'volumes_open; volumes_alive; volumes_run all || echo "отказ"')
+        stubs = "volumes_open() { APP_NAME=$NAME SHARED=$APP_DIR/shared VOLUMES=$FAKE/volumes; }; " + self.stub("parts_compose_up", 'real "$@"; CUT=1; return 1')
+        self.assertIn("отказ", self.run_sh(start, STUBS=stubs))
+        self.assertEqual(self.marks(), ("", False, True))
+        before = self.job(ExitCode=1, StartedAt="2099-01-01T00:00:00Z")
+        self.run_sh(RESTART)
+        self.assertEqual(self.job(), before + 1)
+        self.assertEqual(self.marks(), ("", False, False))
+        self.run_sh(RESTART)
+        self.assertEqual(self.job(), before + 1, "со второго раза она прошла")
+
+    def test_old_data_returned_after_a_failed_migration(self):
+        """Копия не подошла, и вернулись прежние данные: на них разовая служба своё уже сделала."""
+        self.with_job()
+        before = self.job(ExitCode=1, StartedAt="2099-01-01T00:00:00Z")
+        self.write("journal", "kind=volumes\nphase=replacing\nop=restore\nrun=all\nservices=web db\nstage=airlok-restore\nvolumes=\n")
+        shutil.copy(os.path.join(self.t, "journal"), "/var/lib/airlok/unfinished/shop")
+        self.run_sh(RECOVER, STUBS="volumes_open() { APP_NAME=$NAME SHARED=$APP_DIR/shared VOLUMES=$FAKE/volumes; }")
+        self.assertEqual(self.marks(), ("", False, False))
+        self.run_sh(RESTART)
+        self.assertEqual((self.read("fake/runs").count("job"), json.loads(self.read("apps/shop/shared/parts.json"))["done"]), (before, ["job"]))
+
     def test_old_version_is_started_again_later(self):
         """Порт был занят и для новой версии, и для прежней: служба airlok-recover пробует раз в минуту, пока он не освободится."""
         self.publish("r1")
@@ -756,6 +851,72 @@ class DeployTest(unittest.TestCase):
         self.works_on("r1")
         self.assertEqual(self.journal(), "")
 
+    def test_old_version_was_being_stopped(self):
+        """Публикацию убили, пока Docker останавливал прежнюю версию: до конца остановки служба числится работающей, и одного запуска мало."""
+        self.publish("r1")
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("parts_install", 'real "$@"; kill -KILL $$'))
+        self.write("fake/dying", "3")
+        self.write("fake/foreign", f"cid-web\tshop_web\t{self.app}\n")
+        self.write("fake/calls", "")
+        # Дальше проверяют базы: застав их остановку, служба решила бы, что они не открыли свои файлы.
+        out = self.run_sh(RECOVER, STUBS="CUT=1; start_app() { echo 'версию вернули'; }")
+        self.assertRegex(out, "(?s)ещё останавливалось после обрыва.*версию вернули")
+        self.assertEqual(len([call for call in self.read("fake/calls").splitlines() if " up -d " in call]), 2)
+        self.works_on("r1")
+
+    def test_new_version_is_refused_while_another_service_stops(self):
+        """Никого не убивали: docker compose отказал из-за одной службы, а другую Docker в это время ещё останавливал."""
+        self.publish("r1")
+        self.write("fake/dying", "3")
+        self.write("fake/foreign", f"cid-web\tshop_web\t{self.app}\n")
+        refuse = 'if [[ $* == *" up "* && ! -e $T/refused ]]; then : >"$T/refused"; return 1; fi; command timeout "$@"'
+        out = self.publish("r2", 1, STUBS=self.stub("timeout", refuse))
+        self.assertRegex(out, "(?s)ещё останавливалось после обрыва.*вернули предыдущую")
+        self.works_on("r1")
+        self.assertEqual(self.journal(), "")
+
+    def test_restart_killed_in_the_middle(self):
+        """Обработчика остановил сам перезапуск, и вышел он с кодом 0: служба возврата не должна счесть его разовым."""
+        self.with_bot()
+        self.run_sh(RESTART, -signal.SIGKILL, STUBS=self.stub("parts_up", 'cp "$T/stopped" "$FAKE/svc/worker"; kill -KILL $$'))
+        self.assertEqual(self.marks(), ("phase=start", False, True))
+        self.run_sh(RECOVER, STUBS="CUT=1")
+        self.bot_works()
+
+    def test_refused_restart(self):
+        """Перезапуск не удался, а бот уже остановлен. Данные из копии восстановить можно, и следующий перезапуск бота поднимет."""
+        self.with_bot()
+        self.run_sh(RESTART, 1, STUBS=REFUSED)
+        self.assertEqual(self.marks(), ("", False, True))
+        self.run_sh(RESTART)
+        self.bot_works()
+
+    def test_restart_after_a_refused_recovery(self):
+        """Публикацию убили, служба возврата прежнюю версию не запустила, а перезапуск — да."""
+        self.with_bot()
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("parts_up", "kill -KILL $$"))
+        self.run_sh(RECOVER, 1, STUBS=REFUSED)
+        self.assertEqual(self.marks(), ("phase=publish", False, True))
+        self.run_sh(RESTART)
+        self.bot_works()
+
+    def test_refused_start_after_a_restore(self):
+        """Данные заменили, а запустить службы не вышло: остановленный для этого бот работу не закончил."""
+        self.with_bot()
+        start = RECOVER.replace("[[ ! -e $UNFINISHED_DIR/shop ]] || settle", "APP_NAME=shop SHARED=$APP_DIR/shared; volumes_alive; volumes_run alive")
+        self.run_sh(start, 1, STUBS=REFUSED)
+        self.assertEqual(self.marks(), ("", False, True))
+        self.run_sh(start)
+        self.bot_works()
+
+    def test_long_refusal(self):
+        """docker compose ждал базу, пока не вышло всё время: второй раз столько же не ждём."""
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("fake/calls", "")
+        self.run_sh(RESTART, 1, STUBS=self.stub("timeout", 'if [[ $* == *" up "* ]]; then echo up >>"$T/ups"; return 124; fi; command timeout "$@"'))
+        self.assertEqual(self.read("ups"), "up\n")
+
     def test_restart_settings_are_newer_than_the_kept_ones(self):
         """Прежняя версия после обрыва не поднялась со старым ключом, а с новым её перезапустили: служба не должна вернуть старый."""
         self.publish("r1")
@@ -765,10 +926,18 @@ class DeployTest(unittest.TestCase):
         self.write("apps/shop/shared/port", "3100")
         self.write("apps/shop/shared/panel.env", "TOKEN=novyi-klyuch\n")
         self.run_sh(RESTART)
-        self.assertEqual(self.journal(), "phase=start")
+        self.assertEqual(self.journal(), "")
         self.run_sh(RECOVER)
         self.works_on("r1")
         self.assertEqual(json.loads(self.read("apps/shop/compose.yml"))["services"]["web"]["environment"]["TOKEN"], "novyi-klyuch")
+
+    def test_worker_stopped_by_a_failed_publication(self):
+        """Обработчик по просьбе Docker вышел с кодом 0, а запустить прежнюю версию сразу не удалось: закончившим работу он от этого не стал."""
+        self.with_bot()
+        self.publish("r2", 1, STUBS=REFUSED)
+        self.assertEqual(self.marks(), ("phase=start", False, True))
+        self.run_sh(RECOVER)
+        self.bot_works()
 
     def test_removed_after_a_cut_publication(self):
         """Приложение убрали, а журнал публикации остался: снова запускать его нечего."""
@@ -836,6 +1005,45 @@ class DeployTest(unittest.TestCase):
         self.assertFalse(os.path.exists(journal))
         self.assertFalse(os.path.exists(os.path.join(self.app, "shared/keep-copy")))
         self.works_on("r1")
+
+    def test_killed_and_the_old_base_stops_the_start(self):
+        """Сайт ждёт здоровую базу, а она упала на переведённых файлах: docker compose отказывает, и данные надо вернуть всё равно."""
+        self.publish("r1")
+        self.new_base()
+        self.publish("r2", -signal.SIGKILL, STUBS=self.copies(self.copied()) + "\n" + self.stub("parts_wait", "kill -KILL $$"))
+        copy_mark = os.path.join(self.app, "shared/keep-copy")
+        back = 'parts_data_back() { echo "вернули $1"; return $BACK; }; notify() { :; }; parts_proven() { echo "запускали с $1"; return $PROVEN; }\n' + REFUSED
+        for proven in ("2", "0"):
+            out = self.run_sh(RECOVER, 1, STUBS=back, PROVEN=proven, BACK="0")
+            self.assertRegex(out, r"запускали с \d{10}\n")
+            self.assertNotIn("вернули", out)
+            self.assertEqual((self.journal(), os.path.exists(copy_mark)), ("phase=publish", True), "отвечать могла и база новой версии")
+        shutil.copy("/var/lib/airlok/unfinished/shop", os.path.join(self.t, "cut"))
+        self.assertIn("вернули before-deploy/1\n", self.run_sh(RECOVER, 1, STUBS=back, PROVEN="1", BACK="1"))
+        self.assertEqual((self.journal(), os.path.exists(copy_mark)), ("phase=start", True), "помешать могло место на диске: запускаем и дальше")
+        shutil.copy(os.path.join(self.t, "cut"), "/var/lib/airlok/unfinished/shop")
+        out = self.run_sh(RECOVER, STUBS=back, PROVEN="1", BACK="0")
+        self.assertIn("ещё сутки: sudo airlokctl backup undo shop", out)
+        self.assertEqual((self.journal(), os.path.exists(copy_mark)), ("", False))
+
+    def test_which_base_is_really_broken(self):
+        """Служба возврата судит по настоящим контейнерам. Остановленную нами базу и базу без места на диске копией не заменяет."""
+        self.publish("r1")
+        was = self.images()["db"]
+        image = json.loads(self.read("apps/shop/compose.yml"))["services"]["db"]["image"]
+        self.new_base()
+        self.publish("r2", -signal.SIGKILL, STUBS=self.copies(self.copied()) + "\n" + self.stub("parts_wait", "kill -KILL $$"))
+        self.assertNotEqual(self.images()["db"], was)
+        broken = {"Status": "restarting", "Running": False, "Restarting": True, "ExitCode": 1, "StartedAt": "2099-01-01T00:00:00Z"}
+        stopped = {**broken, "Status": "exited", "Restarting": False, "ExitCode": 0}
+        refused = 'parts_up() { mkdir -p "$WORK"; : >"$WORK/up.log"; cp "$T/db" "$FAKE/svc/db"; return 1; }; sleep() { SECONDS=$((SECONDS + 20)); }; notify() { :; }\n'
+        back = refused + 'parts_data_back() { echo "вернули $1"; }\n' + self.stub("compose", 'if [[ $1 == logs ]]; then echo "$LOGS"; else real "$@"; fi')
+        for state, logs, returned in ((stopped, "", False), (broken, "could not write lock file: No space left on device", False), (broken, "incompatible with server", True)):
+            with self.subTest(state=state["Status"], logs=logs):
+                self.write("db", json.dumps({**json.loads(self.read("fake/svc/db")), "RestartCount": 6, "State": state, "Config": {"Image": image, "Labels": {"com.docker.compose.service": "db"}}}))
+                out = self.run_sh(RECOVER, 0 if returned else 1, STUBS=back, LOGS=logs)
+                self.assertEqual("вернули before-deploy/1" in out, returned, out)
+                self.assertEqual(self.journal(), "" if returned else "phase=publish")
 
     def copies(self, backup, data="exit 1"):
         """Рецепты с поддельными копией и восстановлением: их проверяет tests.test_volumes."""
@@ -957,6 +1165,23 @@ cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\
         self.assertIn("работает не вся: база не открыла эти файлы", out)
         self.assertIn("Данные до публикации — в копии: sudo airlokctl backup restore shop before-deploy/2", out)
         self.assertEqual(self.read("apps/shop/shared/keep-copy"), "before-deploy/2\n", "данные вернуть не вышло, и эту копию не вытеснят следующие попытки")
+
+    def test_data_comes_back_though_the_old_version_did_not_start(self):
+        """Прежняя база упала на новых файлах, и docker compose отказал сразу. Отметка об обрыве не дала бы вернуть данные."""
+        self.publish("r1")
+        self.new_base()
+        stubs = self.copies(self.copied(), '[[ -e $T/apps/shop/shared/switching ]] && exit 1; touch "$T/restored"')
+        broken = "parts_up() { : >\"$WORK/up.log\"; return 1; }; parts_proven() { WHY='база не открыла эти файлы'; return 1; }; parts_answers() { return 0; }"
+        self.assertIn("и данные из копии", self.publish("r2", 1, STUBS=stubs + "\n" + broken))
+        self.assertTrue(os.path.exists(os.path.join(self.t, "restored")))
+
+    def test_data_did_not_come_back(self):
+        """Ни запуск, ни возврат данных не удались: помешать могло место на диске. Копию не забываем, а запускать пробуем и дальше."""
+        self.publish("r1")
+        self.new_base()
+        broken = REFUSED + "; parts_proven() { WHY='база не открыла эти файлы'; return 1; }"
+        self.assertIn("backup restore shop before-deploy/1", self.publish("r2", 1, STUBS=self.copies(self.copied()) + "\n" + broken))
+        self.assertEqual((self.journal(), os.path.exists(os.path.join(self.app, "shared/keep-copy"))), ("phase=start", True))
 
     def test_rollback(self):
         self.publish("r1")

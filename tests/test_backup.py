@@ -51,14 +51,19 @@ case "$*" in
 		esac
 	done
 	[ -n "$commit" ] && { echo "$value" >"$FAKE/db"; echo 77 >"$FAKE/committed"; } ;;
-*" stop app"*) echo stopped >"$FAKE/app" ;;
+*" stop app"*) if [ -e "$FAKE/cut" ]; then rm "$FAKE/cut"; echo 3 >"$FAKE/dying"; kill -TERM "$(cut -d" " -f6 "/proc/$$/stat")"; else echo stopped >"$FAKE/app"; fi ;;
 *"up -d --wait db"*) [ ! -e "$FAKE/db-down" ] ;;
-*"up -d"*) echo running >"$FAKE/app" ;;
+*"up -d"*) left=$(cat "$FAKE/busy" 2>/dev/null || echo 0); [ "$left" -gt 0 ] && { echo $((left - 1)) >"$FAKE/busy"; exit 1; }
+	echo running >"$FAKE/app" ;;
 "ps -q"*) [ "$(state)" = running ] && echo c0ffee
 	[ -e "$FAKE/task" ] && echo cafe ;;
 "stop cafe") rm "$FAKE/task" ;;
 "pause "*) echo paused >"$FAKE/app" ;;
 "unpause "*) [ "$(state)" = paused ] && echo running >"$FAKE/app" ;;
+"ps -a "*) [ ! -e "$FAKE/dying" ] || printf 'c0ffee\tshop_app\t%s\n' "${FAKE%/fake}/srv/shop" ;;
+*StopTimeout*) echo 1 ;;
+"inspect -f {{.Id}}"*) left=$(cat "$FAKE/dying"); [ "$left" = 1 ] && echo stopped >"$FAKE/app"; [ "$left" -gt 0 ] && echo $((left - 1)) >"$FAKE/dying"
+	[ "$(state)" = running ] && echo "c0ffee true" || echo "c0ffee false" ;;
 "inspect "*) [ "$(state)" = paused ] && echo true || echo false ;;
 "volume inspect"*) exit 1 ;;
 esac
@@ -614,6 +619,28 @@ class LockTest(ServerCase):
         self.ok(self.server.shell("app_lock shop deploy 1; nginx_lock"))
         for path in (self.server.lock, os.path.join(self.server.root, "run/airlok-nginx.lock")):
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600, "flock хватает и чтения")
+
+
+class StartTest(ServerCase):
+    def test_after_a_failed_move(self):
+        """Порт ещё занят. Итог один на обе попытки: дашборд по нему решает, просить ли человека запустить приложение самому."""
+        s = self.server
+        for busy, code, left in ((1, 0, []), (2, 1, ["shop"])):
+            with self.subTest(busy=busy):
+                s.write(os.path.join(s.fake, "app"), "stopped")
+                s.write(os.path.join(s.fake, "busy"), str(busy))
+                out = s.run("app-data.sh", "resume", "shop")
+                self.assertEqual((out.returncode, s.state[1]), (code, left), out.stdout + out.stderr)
+                self.assertEqual(out.stdout.endswith("Готово: приложение снова запущено\n"), code == 0, out.stdout)
+        self.ok(s.run("app-data.sh", "recover", "shop"))
+        self.assertEqual(s.state, (WAS, []))
+
+    def test_stopped_in_the_middle_of_the_stop(self):
+        """Рецепт получил сигнал, пока Docker останавливал приложение: тот доведёт остановку до конца, и запускать надо после неё."""
+        s = self.server
+        s.write(os.path.join(s.fake, "cut"), "")
+        self.assertEqual(s.run("app-data.sh", "export", "shop").returncode, 143)
+        self.assertEqual((s.state, s.read(os.path.join(s.fake, "dying"))), ((WAS, []), "0"))
 
 
 class RestoreTest(ServerCase):

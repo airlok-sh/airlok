@@ -366,11 +366,13 @@ class PlanTest(Case):
     def test_other_postgres(self):
         about = self.about()
         about["volumes"][-1]["pg"] = [15]
+        self.assertEqual(self.plan(db=self.archive(about))[0]["volumes"][-1]["name"], "pg", "файлы перевела новая версия, а образ у приложения снова прежний")
+        about["volumes"][-1]["image"] = "postgres@sha256:0"
         self.refused("PostgreSQL 15", db=self.archive(about))
 
     def test_postgres_with_other_sorting(self):
         about = self.about()
-        row, mine = {**about["volumes"][-1], "uid": 999}, {"pg": [16], "uid": 70, "source": "postgres:16-alpine"}
+        row, mine = {**about["volumes"][-1], "uid": 999}, {"pg": [16], "uid": 70, "image": "postgres@sha256:0", "source": "postgres:16-alpine"}
         self.assertIn("по-разному сортирует строки", volumes.fits(row, mine))
         self.assertEqual(volumes.fits(row, {**mine, "uid": 0}), "", "папку новый образ ещё не занял")
         self.assertEqual(volumes.fits(row, {**mine, "uid": 999}), "")
@@ -569,6 +571,25 @@ class ProvenTest(unittest.TestCase):
         self.assertEqual(self.proven(seconds=2, count=3)[0], "служба cache остановилась с кодом 0")
         self.assertEqual(volumes.proven(PARTS, [], self.NOW, {})[0], "wait")
 
+    def test_after_a_refused_start(self):
+        """docker compose отказал: контейнер мог остаться от другой версии, или остановили его мы. Вернуть копию вместо целых данных хуже, чем подождать."""
+        cache = container("cache", state={"StartedAt": (self.NOW - timedelta(seconds=60)).isoformat()}, config={"Image": "redis@sha256:2"})
+        since = self.NOW.timestamp() - 30
+        for want, state in (
+                ("служба db остановилась с кодом 1", {"status": "restarting", "code": 1, "count": 5}), ("служба db остановилась с кодом 2", {"status": "exited", "code": 2}),
+                ("ok", {"seconds": 60}), ("wait", {"count": 9}), ("wait", {"status": "exited"}), ("wait", {"status": "exited", "code": 137}),
+                ("wait", {"status": "restarting", "code": 143, "count": 5}), ("wait", {"status": "exited", "code": 1, "seconds": 40}),
+                ("wait", {"status": "exited", "code": 1, "image": "postgres@sha256:9"}), ("wait", {"seconds": 60, "image": "postgres@sha256:9"}), ("wait", {"status": "exited", "code": 1, "OOMKilled": True}),
+                ("wait", {"status": "exited", "code": 1, "Error": "network not found"})):
+            with self.subTest(state=state):
+                state, extra = dict(state), {key: state[key] for key in ("OOMKilled", "Error") if key in state}
+                image = state.pop("image", "postgres@sha256:1")
+                db = self.base("db", **{"seconds": 5, **{key: value for key, value in state.items() if key not in extra}})
+                db["Config"]["Image"] = image
+                db["State"].update(extra)
+                self.assertEqual(volumes.proven(PARTS, [db, cache], self.NOW, {}, since)[0], want)
+        self.assertEqual(volumes.proven(PARTS, [cache], self.NOW, {}, since)[0], "wait", "контейнера ещё нет")
+
     def test_one_base_waits_for_another(self):
         """Очередь выходит, пока Postgres проигрывает журнал: её падения — не о файлах."""
         said, memory = self.proven(seconds=20, cache={"seconds": 2, "count": 8})
@@ -711,7 +732,7 @@ class UnpackTest(Case):
 
 # Docker с тремя контейнерами: сайт, база и Redis. Состояние — в $FAKE/docker.json, вызовы — в $FAKE/calls. База запускается, только если в её томе не «битые».
 DOCKER = r"""
-import fcntl, json, os, subprocess, sys
+import fcntl, json, os, signal, subprocess, sys
 fake, args = os.environ["FAKE"], sys.argv[1:]
 line = " ".join(args)
 with open(f"{fake}/calls", "a") as f:
@@ -740,6 +761,15 @@ def full(c):
             "State": {"Status": s["status"], "Paused": s["status"] == "paused", "Restarting": s["status"] == "restarting", "Running": s["status"] in ("running", "paused", "restarting"),
                       "ExitCode": 0, "StartedAt": f"2026-01-01T00:00:{s['starts']:02}Z"},
             "Mounts": [{"Type": "volume", "Name": f"shop_{s['volume']}", "RW": not s.get("reads")}]}
+# Рецепту приходит сигнал, а контейнеры ещё останавливаются: погаснут на третьем вопросе о них.
+def cut(names):
+    if not os.path.exists(f"{fake}/cut"):
+        return False
+    os.unlink(f"{fake}/cut")
+    for c in names: state[c]["dying"] = 3
+    keep()
+    os.kill(os.getsid(0), signal.SIGTERM)
+    return True
 live = [c for c in state if state[c]["status"] not in ("exited", "created")]
 if args[0] == "info":
     print(root)
@@ -750,14 +780,27 @@ elif args[0] == "ps":
             want = [c for c in want if "volume=shop_" + state[c]["volume"] == word]
         if word.startswith("label="):
             want = [c for c in want if c in ("web", "db", "cache")]
-    print("\n".join(("shop_" if "{{.Names}}" in line else "id") + c for c in want))
+    dying = any("dying" in s for s in state.values())
+    print("\n".join(f"id{c}\tshop_{c}\t{app}" if "{{.ID}}" in line and dying else ("shop_" if "{{.Names}}" in line else "id") + c for c in want))
 elif args[0] == "inspect":
     ids = [a[2:] for a in args[1:] if a.startswith("id")]
     if "-f" not in args:
         print(json.dumps([full(c) for c in ids]))
     for c in ids if "-f" in args else []:
+        if "{{.Id}} {{.State.Running}}" in line and state[c].get("dying"):
+            state[c]["dying"] -= 1
+            if not state[c]["dying"]: state[c]["status"] = "exited"
+            keep()
         s = full(c)["State"]
+        if ".State.Error" in line or "StopTimeout" in line:
+            print("id" + c if ".State.Error" in line else 1)
+            continue
+        if "{{.Id}} {{.State.Running}}" in line:
+            print("id" + c, str(s["Running"]).lower())
+            continue
         print(*(["id" + c, str(s["Paused"]).lower(), str(s["Running"]).lower(), s["StartedAt"], state[c]["count"]] if ".State.StartedAt" in line else [str(s["Paused"]).lower()]))
+elif args[0] == "stop" and cut(a[2:] for a in args[1:] if a.startswith("id")):
+    pass
 elif args[0] in ("pause", "unpause", "stop", "start"):
     for c in (a[2:] for a in args[1:] if a.startswith("id")):
         was = state[c]["status"]
@@ -780,6 +823,8 @@ elif args[0] == "volume" and args[1] == "create":
 elif args[0] == "compose":
     if " ps -aq" in line:
         print("\n".join("id" + c for c in ("web", "db", "cache")))
+    elif " stop" in line and cut(("web", "db", "cache")):
+        pass
     elif " stop" in line:
         for c in ("web", "db", "cache"): state[c]["status"] = "exited"
         if os.path.exists(f"{fake}/joins"): state["reader"] = {"status": "running", "starts": 1, "count": 0, "volume": "pg", "reads": True}
@@ -903,6 +948,15 @@ class CopyTest(RecipeCase):
         s.docker(web={"status": "restarting"})
         self.ok(s.run("app-backup.sh", "shop"))
         self.assertEqual([c for c in s.calls("stop", "start", "pause")], ["stop idweb", "pause iddb idcache", "start idweb"])
+        self.quiet(["прежнее", "прежнее"])
+
+    def test_cut_while_a_service_is_stopping(self):
+        """Копию остановили, когда Docker ещё гасил службу, которая ходит по кругу. Поднять её надо после того, как она погаснет."""
+        s = self.server
+        s.docker(web={"status": "restarting"})
+        s.write(os.path.join(s.fake, "cut"), "")
+        self.assertEqual(s.run("app-backup.sh", "shop").returncode, 143)
+        self.assertEqual([c for c in s.calls("stop", "start")], ["stop idweb", "start idweb", "start idweb"])
         self.quiet(["прежнее", "прежнее"])
 
     def test_service_that_woke_up(self):
@@ -1127,7 +1181,7 @@ class RestoreTest(RecipeCase):
         self.failed(s.run("app-data.sh", "restore-local", "shop", "../../x"), "некорректное имя копии")
         self.failed(s.run("app-data.sh", "import", "shop"), "не умеет перевозить")
         s.write(os.path.join(s.shared, "switching"), "")
-        self.failed(s.run("app-data.sh", "restore-local", "shop"), "публикация новой версии оборвалась")
+        self.failed(s.run("app-data.sh", "restore-local", "shop"), "публикация или перезапуск оборвались")
         self.assertEqual([c for c in s.calls("stop", "pause", "compose") if " stop" in c or "pause" in c], [])
 
     def test_reader_does_not_keep_the_app_down(self):
@@ -1142,6 +1196,15 @@ class RestoreTest(RecipeCase):
         s.write(os.path.join(s.fake, "joins"), "")
         self.failed(s.run("app-data.sh", "restore-local", "shop"), "контейнер, запущенный не Airlok: shop_reader")
         self.assertEqual((s.values, {name: s.docker()[name] for name in self.running}, s.left), (["новое", "новое"], self.running, []))
+
+    def test_move_cut_while_services_are_stopping(self):
+        """Перенос остановили, когда Docker ещё гасил службы: одного запуска мало, до него они не дошли."""
+        s = self.server
+        s.write(os.path.join(s.fake, "cut"), "")
+        self.assertEqual(s.run("app-data.sh", "export", "shop", AIRLOK_VOLUMES="1").returncode, 143)
+        self.assertEqual(len([c for c in s.calls("compose") if " up -d" in c]), 2)
+        self.quiet(["прежнее", "прежнее"])
+        self.assertFalse(os.path.exists(os.path.join(s.shared, "held")))
 
     def test_bot_after_a_failed_move(self):
         """Боту велели закончить, и он вышел без ошибки. Возврат старого места запускает и его."""
@@ -1181,7 +1244,7 @@ class RestoreTest(RecipeCase):
                 again = server.run("app-data.sh", "recover", "shop")
                 return op, sig, at, out, again, server.values, server.docker(), server.left
 
-        points = [("restore-local", sig, at) for sig, step in ((signal.SIGKILL, 8), (signal.SIGTERM, 15)) for at in range(1, 150, step)] + [("copy", signal.SIGKILL, at) for at in range(1, 90, 11)]
+        points = [("restore-local", sig, at) for sig, step in ((signal.SIGKILL, 8), (signal.SIGTERM, 15)) for at in range(1, 200, step)] + [("copy", signal.SIGKILL, at) for at in range(1, 90, 11)]
         outcomes = set()
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             for op, sig, at, out, again, values, state, left in pool.map(lambda a: attempt(*a), points):

@@ -391,6 +391,53 @@ class StrictTest(InstallCase):
             self.install()
             self.minimal()
 
+    def profile(self, *opts, policy=None, knows=True):
+        """Что install.sh передал strict.py: рецепт пишет свои аргументы в файл."""
+        self.script = self.patched(("! -e /usr/local/bin/airlokctl", "! -e " + self.origin))
+        shutil.rmtree(os.path.join(self.tmp, "opt/airlok"), ignore_errors=True)
+        path = os.path.join(self.tmp, "etc/airlok/policy.env")
+        if policy is None:
+            subprocess.run(["rm", "-f", path], check=True)
+        else:
+            self.write("etc/airlok/policy.env", policy)
+        self.write("strict-args", "")
+        self.write("origin/recipes/strict.py", "%s\nimport os, sys\nopen(os.environ['STATE'] + '/strict-args', 'w').write(' '.join(sys.argv[1:]))\n"
+                   % ("# --profile" if knows else ""))
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "x", "--allow-empty"], cwd=self.origin, check=True)
+        code, out, err = self.install(*opts)
+        self.minimal() if "--strict" in opts or "--profile" in opts else self.dash.events.clear()
+        with open(os.path.join(self.tmp, "strict-args"), encoding="utf-8") as f:
+            return code, f.read(), out + err
+
+    def test_profile_reaches_strict_py(self):
+        for name in ("closed", "confirm"):
+            self.assertEqual(self.profile("--strict", "--profile", name)[:2], (0, "enable --profile " + name))
+        self.assertEqual(self.profile("--strict", "--profile", "confirm", "--allow-repo", "me/repo")[:2],
+                         (0, "enable --profile confirm --allow-repo me/repo"))
+
+    def test_command_without_profile_works_as_before(self):
+        self.assertEqual(self.profile()[:2], (0, ""))
+        self.assertEqual(self.profile("--strict")[:2], (0, "enable"))
+        self.assertEqual(self.profile("--strict", knows=False)[:2], (0, "enable"))
+
+    def test_second_run_keeps_rules_of_server(self):
+        code, args, out = self.profile("--strict", "--profile", "confirm", policy="AIRLOK_MODE=strict\nPROFILE=closed\n")
+        self.assertEqual((code, args), (0, "enable"))
+        self.assertIn("правила остались прежними", out)
+        self.assertEqual(self.profile("--strict", "--profile", "confirm", policy="AIRLOK_MODE=normal\n")[:2], (0, "enable --profile confirm"))
+
+    def test_mistake_in_profile(self):
+        for opts in (("--strict", "--profile"), ("--strict", "--profile", "custom"), ("--strict", "--profile", "--allow-repo"), ("--profile", "confirm")):
+            code, args, _ = self.profile(*opts)
+            self.assertEqual((code, args), (1, ""), opts)
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, "opt/airlok")), opts)
+
+    def test_old_recipes_do_not_know_profile(self):
+        code, args, out = self.profile("--strict", "--profile", "confirm", knows=False)
+        self.assertEqual((code, args), (1, ""))
+        self.assertIn("recipes/update.sh", out)
+        self.assertNotIn("Docker", out, "до пакетов дело не дошло")
+
     def test_careful_events_do_not_turn_strict_mode_on(self):
         # Осторожность — только в том, что отправляется. Без строгого режима --allow-repo — ошибка.
         for policy, code in (("AIRLOK_MODE=normal\n", 1), ("AIRLOK_MODE=strict\n", 0)):

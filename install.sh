@@ -11,6 +11,8 @@
 #   --no-firewall          не ставить и не включать ufw. Без опции он включается только при первой установке, и в нём
 #                          открыты SSH, 80, 443 и все порты, которые уже слушают снаружи
 #   --strict               строгий режим: дашборд не получит доступа к серверу (recipes/strict.py)
+#   --profile closed|confirm  правила строгого режима: «Закрытый» (без опции — он) или «С подтверждением». Если строгий режим
+#                          на сервере уже включён, опция его правил не меняет: для этого есть sudo airlokctl policy
 #   --allow-repo РЕПОЗИТОРИЙ  что можно публиковать в строгом режиме: владелец/имя или https://хост/путь.git
 #   --ai claude,codex,gemini  подготовить сервер под ИИ-агента: пользователь ai и эти инструменты (recipes/ai-agent.sh)
 #   --ai-sudo              дать пользователю ai sudo без пароля
@@ -77,7 +79,7 @@ report_start() {
 	command -v curl >/dev/null || return 0
 	# До разбора опций: в строгом режиме лишнее не должно уйти и тогда, когда сама команда с ошибкой. Какой режим
 	# записан, не разбираем: файл мог быть испорчен.
-	if [[ -e $POLICY_CONF || -L $POLICY_CONF || " $* " == *" --strict"* || " $* " == *" --allow-repo"* ]]; then
+	if [[ -e $POLICY_CONF || -L $POLICY_CONF || " $* " == *" --strict"* || " $* " == *" --allow-repo"* || " $* " == *" --profile"* ]]; then
 		strict=1 what="только шаг и код ошибки"
 	else
 		facts=$(report_facts) || facts=""
@@ -460,6 +462,20 @@ update_clone() {
 	git -C "$DIR" merge -q --ff-only "$rev" || die "не удалось обновить ${DIR}: есть локальные правки? git -C ${DIR} status"
 }
 
+# strict_summary — чем кончилось включение строгого режима: вывод strict.py к этому времени уже далеко вверху.
+strict_summary() {
+	local ctl="sudo airlokctl"
+	[[ -z $kept_profile ]] || echo "  строгий режим здесь уже был включён: его правила остались прежними, --profile ${kept_profile} их не меняет"
+	if [[ ! -e /usr/local/bin/airlokctl ]]; then
+		echo "  строгий режим: настройки — sudo ${DIR}/recipes/strict.py show, журнал команд — /var/log/airlok-commands.log"
+		return
+	fi
+	echo "  строгий режим: что можно дашборду — ${ctl} policy, сменить правила — ${ctl} policy enable closed или confirm"
+	grep -q '^ALLOW_REPO=.' "$POLICY_CONF" 2>/dev/null ||
+		echo "  разрешить дашборду публиковать репозиторий: ${ctl} repo allow владелец/имя"
+	echo "  переменные приложений задают здесь же: ${ctl} env set ИМЯ ПЕРЕМЕННАЯ"
+}
+
 report_start "$@" || true
 install_mark step start
 [[ $EUID -eq 0 ]] || die_as not_root "запустите через sudo"
@@ -472,7 +488,8 @@ if [[ -n ${1:-} && ${1:-} != --* ]]; then
 	[[ $dashboard =~ $DASHBOARD_RE ]] || die_as bad_option "адрес дашборда — без пути, например https://app.airlok.ru, а здесь ${dashboard}"
 fi
 letsencrypt=0 le_email="" keys_only=0 strict=0 allow=() ai="" ai_opts=() panel=0
-strict_mode && strict=1
+profile="" was_strict=0
+strict_mode && strict=1 was_strict=1
 while (($#)); do
 	case $1 in
 	--letsencrypt)
@@ -485,6 +502,11 @@ while (($#)); do
 	--ssh-keys-only) keys_only=1 ;;
 	--no-firewall) export AIRLOK_FIREWALL=off ;;
 	--strict) strict=1 ;;
+	--profile)
+		[[ ${2:-} =~ ^(closed|confirm)$ ]] || die_as bad_option "после --profile — closed или confirm"
+		profile=$2
+		shift
+		;;
 	--allow-repo)
 		[[ -n ${2:-} ]] || die_as bad_option "после --allow-repo нужен репозиторий"
 		allow+=(--allow-repo "$2")
@@ -503,6 +525,7 @@ while (($#)); do
 	shift
 done
 ((strict || !${#allow[@]})) || die_as bad_option "--allow-repo работает только вместе с --strict"
+((strict)) || [[ -z $profile ]] || die_as bad_option "--profile работает только вместе с --strict"
 [[ -n $ai || ${#ai_opts[@]} -eq 0 ]] || die_as bad_option "--ai-sudo и --ai-bypass работают только вместе с --ai"
 # Проверяем до установки: опечатка в email не должна обнаружиться через десять минут.
 if [[ -n $le_email && ! $le_email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
@@ -554,12 +577,21 @@ else
 	fresh_clone
 fi
 
+# Повторный запуск не ослабляет правила, которые человек уже поменял на сервере.
+kept_profile=""
+if ((was_strict)) && [[ -n $profile ]]; then
+	kept_profile=$profile profile=""
+fi
+# Рецепты в строгом режиме остаются на своём коммите, а прежний strict.py о профилях не знает.
+[[ -z $profile ]] || grep -q -- '--profile' "$DIR/recipes/strict.py" ||
+	die_as start/bad_option "на сервере старая версия Airlok, она не знает --profile: обновите её (sudo ${DIR}/recipes/update.sh) и запустите команду ещё раз"
+
 install_mark step packages
 "$DIR/recipes/server-base.sh" --skip-ssh
 
 # До подключения к дашборду: агент не должен успеть выполнить ни одной лишней команды.
 if ((strict)); then
-	python3 "$DIR/recipes/strict.py" enable "${allow[@]}" || {
+	python3 "$DIR/recipes/strict.py" enable ${profile:+--profile "$profile"} "${allow[@]}" || {
 		code=$?
 		# Разбирает --allow-repo он, поэтому опечатка в репозитории всплывает только здесь.
 		install_mark fail start/bad_option
@@ -607,7 +639,7 @@ if [[ -n $dashboard ]]; then
 	echo "  или кнопкой «Опубликовать» в дашборде: ${dashboard}"
 fi
 if ((strict)); then
-	echo "  строгий режим: настройки — sudo ${DIR}/recipes/strict.py show, журнал команд — /var/log/airlok-commands.log"
+	strict_summary
 fi
 if ((!letsencrypt)) && ! grep -qx 'LETSENCRYPT=1' /etc/airlok/server.env 2>/dev/null; then
 	echo "  настоящий сертификат вместо самоподписанного: sudo ${DIR}/recipes/server-base.sh letsencrypt"

@@ -56,6 +56,8 @@ export function defaultName(host) {
 const NO_CURL = 96
 const NO_INSTALLER = 97
 const AI_TOOLS = /^(claude|codex|gemini)(,(claude|codex|gemini))*$/
+// Как в install.sh; третий профиль, «Свой», складывается из правил на самом сервере.
+const PROFILE = /^(closed|confirm)$/
 const AI_CONNECT = 'sudo /opt/airlok/recipes/ai-agent.sh connect'
 
 // installCommand — что выполнить на сервере. Токена и номера попытки в ней нет: строку команды видно в ps всю
@@ -63,14 +65,17 @@ const AI_CONNECT = 'sudo /opt/airlok/recipes/ai-agent.sh connect'
 // разрешает не везде.
 // Скрипт сначала скачивается в переменную: bash -c "$(curl …)" при сбое curl выполнил бы пустую
 // строку и вернул 0, будто установка прошла.
-export function installCommand(origin, { letsencrypt = false, email = '', keysOnly = false, root = true, ai = '', aiSudo = false, aiBypass = false, telemetry = true } = {}) {
+export function installCommand(origin, { letsencrypt = false, email = '', keysOnly = false, root = true, ai = '', aiSudo = false, aiBypass = false, telemetry = true, strict = false, profile = '' } = {}) {
   if (!ORIGIN.test(origin)) throw new ServerError(`Странный адрес дашборда: ${origin}`)
   if (email && !EMAIL.test(email)) throw new ServerError(`Это не похоже на email: ${email}`)
   if (ai && !AI_TOOLS.test(ai)) throw new ServerError(`--ai — список через запятую: claude, codex, gemini. Здесь: ${ai}`)
   if ((aiSudo || aiBypass) && !ai) throw new ServerError('--ai-sudo и --ai-bypass работают только вместе с --ai')
+  if (profile && !PROFILE.test(profile)) throw new ServerError(`--profile — closed (закрытый) или confirm (с подтверждением). Здесь: ${profile}`)
+  if (profile && !strict) throw new ServerError('--profile работает только вместе с --strict')
   let run = `bash -c "${telemetry ? 'read -r AIRLOK_INSTALL_ID' : 'export AIRLOK_TELEMETRY=off'}; $s" install ${origin}`
   if (letsencrypt) run += email ? ` --letsencrypt ${email}` : ' --letsencrypt'
   if (ai) run += ` --ai ${ai}${aiSudo ? ' --ai-sudo' : ''}${aiBypass ? ' --ai-bypass' : ''}`
+  if (strict) run += ` --strict${profile ? ` --profile ${profile}` : ''}`
   // Вход по ключу CLI подтверждает сам (confirmKeysOnly): установщику не нужно звать человека во второе окно.
   if (keysOnly) run = `env AIRLOK_SSH_CONFIRM=cli ${run} --ssh-keys-only`
   // sudo -n: спросить пароль sudo негде, stdin занят токеном. Скачивание идёт без sudo.
@@ -181,6 +186,7 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
   const remote = installCommand(origin, {
     letsencrypt: Boolean(opts.letsencrypt || opts.email), email: opts.email ?? '', keysOnly: Boolean(opts['ssh-keys-only']), root: target.user === 'root',
     ai, aiSudo: Boolean(opts['ai-sudo']), aiBypass: Boolean(opts['ai-bypass']), telemetry,
+    strict: Boolean(opts.strict), profile: opts.profile ?? '',
   })
   const echo = (chunk) => io.err(chunk.toString('utf8').replace(/\n$/, ''))
 
@@ -201,7 +207,8 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
 
   let keysOnly = false
   if (opts['ssh-keys-only']) keysOnly = await confirmKeysOnly(target, usedKey, port, io, sys)
-  const device = await connectDevice(api, server.id, usedKey, home, io, sys)
+  // В строгом режиме сервер принял бы это за просьбу дашборда о SSH-ключе и отказал бы или спросил человека.
+  const device = opts.strict ? '' : await connectDevice(api, server.id, usedKey, home, io, sys)
 
   io.err('\nЖду, когда агент выйдет на связь…')
   const online = await waitOnline(api, server.id, sys)
@@ -215,6 +222,9 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
   if (keysOnly) io.err('Вход по паролю закрыт: на сервер пускает только по ключу.')
   if (device) io.err(`Доступ этого компьютера — устройство «${device}»: открыть другим или закрыть можно в ${origin}/devices`)
   if (aiConnect) io.err(`ИИ-агент готов. Войти в Claude и включить Remote Control (в своём терминале, не через ИИ-агента): ${aiConnect}`)
+  if (opts.strict) {
+    io.err('Сервер в строгом режиме. Правила меняют только на нём самом: sudo airlokctl policy. Разрешить репозиторий: sudo airlokctl repo allow владелец/имя')
+  }
   const osUpdates = online ? await offerOSUpdates(api, server.id, server.name, opts, io, sys) : null
   if (opts.json) io.out(JSON.stringify({ status: online ? 'ok' : 'pending', server: server.name, server_id: server.id, host: target.host, ssh: login, password_login_closed: keysOnly, device, os_updates: osUpdates, ...(aiConnect ? { ai_connect: aiConnect } : {}) }))
   return online ? 0 : 1
@@ -240,8 +250,8 @@ const askYes = async (io, question) => ['y', 'yes', 'д', 'да'].includes((awai
 async function waitOSFacts(api, id, sys) {
   const deadline = Date.now() + OS_FACTS_WAIT_MS
   for (;;) {
-    const updates = (await api.servers()).find((x) => x.id === id)?.facts?.os_updates
-    if (updates) return updates
+    const facts = (await api.servers()).find((x) => x.id === id)?.facts
+    if (facts?.os_updates) return facts
     if (Date.now() > deadline) return null
     await sys.sleep(3000)
   }
@@ -250,14 +260,19 @@ async function waitOSFacts(api, id, sys) {
 // offerOSUpdates — хостер часто отдаёт сервер без обновлений. В терминале спрашиваем и ставим; ИИ-агент
 // и скрипт получают сводку и команду: решает человек. null — сведений нет, агент ещё не прислал их.
 async function offerOSUpdates(api, id, name, opts, io, sys) {
-  const updates = await waitOSFacts(api, id, sys)
-  if (!updates) return null
+  const facts = await waitOSFacts(api, id, sys)
+  if (!facts) return null
+  const updates = facts.os_updates
   const text = osUpdatesText(updates)
   if (!text && !updates.reboot_required) {
     io.err('✓ Обновления системы уже стоят.')
     return updates
   }
   if (text) io.err(`\n${text} Хостер обычно их не ставит, а через старые версии взламывают.`)
+  if (facts.strict && facts.policy?.os_upgrade !== 'allow') {
+    io.err(`${text ? 'Поставить их' : 'Чтобы обновления заработали, серверу нужна перезагрузка. Выполнить её'} можно на самом сервере: ${text ? 'sudo airlokctl update system' : 'sudo reboot'}`)
+    return updates
+  }
   if (!io.interactive || opts.json) {
     io.err(text ? `Поставить: npx @airlok/cli server upgrade ${name} — или кнопкой в «Серверах». Сайты продолжат работать.` : osRebootHint(name))
     return updates

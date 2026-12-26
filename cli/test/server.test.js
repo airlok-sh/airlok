@@ -76,6 +76,14 @@ test('installFailure tells a missing curl, a failed download and a sudo password
   }
 })
 
+test('installCommand turns strict mode on with a known profile only', () => {
+  assert.equal(installCommand('https://app.airlok.ru', { strict: true, profile: 'confirm' }), `${FETCH}${RUN} https://app.airlok.ru --strict --profile confirm`)
+  assert.match(installCommand('https://app.airlok.ru', { strict: true, keysOnly: true }), / --strict --ssh-keys-only$/)
+  assert.throws(() => installCommand('https://x.ru', { strict: true, profile: 'custom' }), /closed .*или confirm/)
+  assert.throws(() => installCommand('https://x.ru', { strict: true, profile: 'confirm;id' }), /--profile/)
+  assert.throws(() => installCommand('https://x.ru', { profile: 'closed' }), /только вместе с --strict/)
+})
+
 test('installInput puts the attempt before the token', () => {
   assert.equal(installInput('token', { installId: 'ID' }), 'ID\ntoken\n')
   assert.equal(installInput('token'), '\ntoken\n', 'номера нет — строка пустая: установщик ждёт токен второй')
@@ -192,7 +200,7 @@ function fakeSystem(dash, replies) {
       if (reply.online) {
         for (const s of dash.state.servers) {
           s.last_seen_at = '2026-10-28T10:00:00Z'
-          s.facts = { os_updates: dash.state.osUpdates ?? { total: 0, security: 0, reboot_required: false } }
+          s.facts = { ...dash.state.facts, os_updates: dash.state.osUpdates ?? { total: 0, security: 0, reboot_required: false } }
         }
       }
       if (out && reply.output) out(Buffer.from(reply.output))
@@ -236,6 +244,29 @@ test('server connect with a working key installs without asking anything', async
   assert.deepEqual(dash.state.devices.map((d) => [d.public_key, d.server_ids]), [['ssh-ed25519 AAAA', ['id-1.2.3.4']]],
     'ключ этого компьютера — устройство с доступом к новому серверу')
   assert.ok(!io.outLines.concat(io.errLines).join('\n').includes('airlok_srv_secret'))
+})
+
+test('server connect in strict mode leaves keys and updates to the server', async (t) => {
+  const dash = await fakeDashboard()
+  t.after(dash.close)
+  dash.state.osUpdates = { total: 3, security: 1, reboot_required: false }
+  const run = async (profile, policy) => {
+    dash.state.servers.length = 0
+    dash.state.facts = { strict: true, policy }
+    const sys = fakeSystem(dash, [{ code: 0 }, { code: 0, online: true }])
+    const io = captureIO()
+    const env = { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }
+    assert.equal(await main(['server', 'connect', 'root@1.2.3.4', '--strict', '--profile', profile, '--json'], io, env, sys), 0, io.errLines.join('\n'))
+    assert.match(sys.calls[1].args.at(-1), new RegExp(` --strict --profile ${profile}$`))
+    assert.equal(JSON.parse(io.outLines[0]).device, '')
+    return io.errLines.join('\n')
+  }
+  const closed = await run('closed', { os_upgrade: 'deny' })
+  assert.match(closed, /sudo airlokctl repo allow/)
+  assert.match(closed, /на самом сервере: sudo airlokctl update system/)
+  assert.doesNotMatch(closed, /server upgrade/)
+  assert.match(await run('confirm', { os_upgrade: 'allow' }), /server upgrade 1\.2\.3\.4/)
+  assert.deepEqual(dash.state.devices, [], 'ключ не превращается в просьбу дашборда')
 })
 
 test('server connect without a key refuses to ask for the password outside a terminal', async (t) => {

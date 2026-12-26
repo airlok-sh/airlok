@@ -1511,7 +1511,7 @@ class HandleTest(unittest.TestCase):
             for cmd in ({"kind": "update"}, self.deploy(), self.deploy(env=env), {"kind": "restart", "restart": {"app": "shop"}}):
                 out = self.handle(cmd)
                 self.assertNotIn("RUN ", out, cmd)
-                self.assertIn("strict.py enable", out, cmd)
+                self.assertIn("sudo airlokctl policy", out, cmd)
 
     def test_allow_does_not_guess_an_unclear_mode(self):
         path = os.path.join(self.tmp.name, "strict.py")

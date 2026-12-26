@@ -224,7 +224,7 @@ class RecipesTest(FindingsTest):
         # Видно только во время установки.
         "apt_busy": None, "apt_failed": None, "service_failed": None,
         # Дело в команде или токене, а не в сервере.
-        "not_root": None, "bad_option": None, "token_rejected": None,
+        "not_root": None, "bad_option": None, "start/bad_option": None, "token_rejected": None,
     }
 
     # Установка здесь не остановится, но сломает то, что работает.

@@ -150,7 +150,7 @@ class HubHintTest(unittest.TestCase):
 
     def test_deploy_failures_carry_hint(self):
         for start in ("сборка по ${DOCKER_FILE} не удалась", "сборка не удалась, полный лог",
-                      "база не запустилась", "приложение не запустилось"):
+                      "база не запустилась"):
             with self.subTest(start):
                 line = next(l for l in DEPLOY.splitlines() if 'die "' + start in l)
                 self.assertIn("hub_hint", line)

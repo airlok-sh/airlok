@@ -639,6 +639,9 @@ mkdir -p "$APP_DIR/releases" "$APP_DIR/shared"
 secrets; base_images; prepare_release "$T/src"; parts_secrets; build; parts_pull; deploy
 """
 
+# Что делает служба airlok-recover.
+RECOVER = f"""source <(sed 's/^main .*//; s#$(dirname "$0")#{os.path.abspath(RECIPES)}#' "{os.path.abspath(RECIPES)}/app-data.sh"); APPS_ROOT=$T/apps NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T
+WORK=$T/work STAGE=$T/none; clean_work() {{ rm -rf "$T/work"; }}; eval "$STUBS"; [[ ! -e $UNFINISHED_DIR/shop ]] || settle"""
 RESTART = 'source "$T/deploy.sh"\nAPPS_ROOT=$T/apps APP_NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T PARTS_WAIT=4 PARTS_GRACE=1; id() { echo 0; }\nparts_restart shop'
 
 
@@ -719,6 +722,42 @@ class DeployTest(unittest.TestCase):
         self.works_on("r2")
         self.assertEqual(self.read("fake/volumes/shop_dir-data/seed.txt"), "изменил человек")
         self.assertFalse([name for name in os.listdir(self.t) if name.startswith("airlok-parts")], "папка со значениями переменных удалена")
+
+    def test_killed_in_the_middle(self):
+        """Обрыв на любом шаге смены версии: служба airlok-recover возвращает работающую версию, без людей."""
+        self.publish("r1")
+        for step in ("parts_owners", "parts_install", "parts_up", "parts_wait", "release_works"):
+            for after in (False, True):
+                with self.subTest(step=step, after=after):
+                    # Только при публикации: возвращает прежнюю версию тот же parts_up.
+                    body = 'real "$@"; kill -KILL $$' if after else "kill -KILL $$"
+                    self.publish("r2", -signal.SIGKILL, STUBS=self.stub(step, body))
+                    self.run_sh(RECOVER)
+                    self.works_on("r2" if (step, after) == ("release_works", True) else "r1")
+                    self.assertFalse(os.path.exists(os.path.join(self.app, "shared/switching")))
+                    self.publish("r1")
+
+    def test_killed_after_the_base_was_converted(self):
+        """Прежний образ базы не открывает файлы, которые перевёл новый: служба возвращает и версию, и копию, снятую до него."""
+        self.publish("r1")
+        self.new_base()
+        kill = self.stub("parts_wait", "kill -KILL $$")
+        self.publish("r2", -signal.SIGKILL, STUBS=self.copies(self.copied()) + "\n" + kill)
+        journal = "/var/lib/airlok/unfinished/shop"
+        tried = """parts_proven() { WHY='база не открыла эти файлы'; return 1; }; parts_data_back() { [[ ! -e $UNFINISHED_DIR/shop ]] && [[ $(cat "$BASES") == *rest* ]] && echo "вернули $1"; return $BACK; }"""
+        with open(journal, encoding="utf-8") as f:
+            cut = f.read()
+        out = self.run_sh(RECOVER, 1, STUBS=tried, BACK="1")
+        self.assertIn("вернули before-deploy/1\n", out, "журнал публикации на время восстановления снят")
+        self.assertIn("sudo airlokctl backup restore shop before-deploy/1", out)
+        self.assertFalse(os.path.exists(journal), "раз в минуту данные не восстанавливаем")
+        self.assertTrue(os.path.exists(os.path.join(self.app, "shared/keep-copy")))
+        with open(journal, "w", encoding="utf-8") as f:
+            f.write(cut)
+        self.assertIn("вернули before-deploy/1\n", self.run_sh(RECOVER, STUBS=tried, BACK="0"))
+        self.assertFalse(os.path.exists(journal))
+        self.assertFalse(os.path.exists(os.path.join(self.app, "shared/keep-copy")))
+        self.works_on("r1")
 
     def copies(self, backup, data="exit 1"):
         """Рецепты с поддельными копией и восстановлением: их проверяет tests.test_volumes."""
@@ -832,7 +871,11 @@ cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\
         self.works_on("r1")
         os.unlink(os.path.join(self.t, "restored"))
         self.write("fake/bad", "web r3\n")
-        out = self.publish("r3", 1, STUBS=self.copies(self.copied()) + "\n" + answers)
+        cut = 'mkdir -p /var/lib/airlok/unfinished; echo kind=volumes >/var/lib/airlok/unfinished/shop; exit 1'
+        out = self.publish("r3", 1, STUBS=self.copies(self.copied(), cut) + "\n" + answers)
+        with open("/var/lib/airlok/unfinished/shop", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "kind=volumes\n", "восстановление оборвалось — его доделает служба, и запись о нём не наша")
+        os.unlink("/var/lib/airlok/unfinished/shop")
         self.assertIn("работает не вся: база не открыла эти файлы", out)
         self.assertIn("Данные до публикации — в копии: sudo airlokctl backup restore shop before-deploy/2", out)
         self.assertEqual(self.read("apps/shop/shared/keep-copy"), "before-deploy/2\n", "данные вернуть не вышло, и эту копию не вытеснят следующие попытки")
@@ -985,11 +1028,13 @@ cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\
     def test_data_of_a_publication_that_was_cut(self):
         """Службы первой публикации уже работали и могли накопить данные, хотя сама она до конца не дошла."""
         self.publish("r1", -signal.SIGKILL, STUBS="parts_wait() { kill -KILL $$; }")
+        self.run_sh(RECOVER)
         self.write("fake/volumes/shop_pg/base", "заказы")
         self.publish("r2")
         self.assertEqual(self.read("fake/volumes/shop_pg/base"), "заказы")
         self.run_sh("rm -rf $T/apps/shop $T/fake/volumes/* $T/fake/svc/*; mkdir -p $T/apps/shop/shared")
         self.publish("r1", -signal.SIGKILL, STUBS="parts_wait() { kill -KILL $$; }")
+        self.run_sh(RECOVER)
         self.write("fake/volumes/shop_pg/base", "заказы")
         self.remove()
         self.assertEqual(self.read("fake/volumes/shop_pg/base"), "заказы", "обещали оставить данные")
@@ -1028,7 +1073,7 @@ cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\
         self.assertEqual(sorted(self.releases()), ["r1"], "от неудачной сборки папки не осталось")
         self.write("src/Dockerfile", "FROM python:3.12\nEXPOSE 8080\nCMD python app.py\n")
         self.write("fake/bad", "web :r1_7.")
-        self.assertIn("вернули предыдущую (r1)", self.publish("r1", 1, **again))
+        self.assertIn("вернули прежние настройки запуска", self.publish("r1", 1, **again))
         self.works_on("r1")
         self.assertEqual(os.stat(os.path.join(self.app, "releases/r1")).st_ino, folder)
         self.write("fake/bad", "")

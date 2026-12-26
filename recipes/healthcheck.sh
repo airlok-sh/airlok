@@ -28,8 +28,10 @@ diagnose() {
 		logs=logs
 		down=$(parts_down "$name")
 		[[ -z $down ]] || reasons+=("$down")
+		if [[ -e $dir/shared/switching && -e $UNFINISHED_DIR/$name ]]; then
+			reasons+=("публикация новой версии оборвалась на середине: сервер возвращает прежнюю, это может занять несколько минут")
 		# keep-copy — вместе с версией меняли образ базы, и перезапуск с прежним откажет.
-		if [[ -e $dir/shared/switching && -e $dir/shared/keep-copy ]]; then
+		elif [[ -e $dir/shared/switching && -e $dir/shared/keep-copy ]]; then
 			reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова")
 		elif [[ -e $dir/shared/switching ]]; then
 			reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова или перезапустите приложение")

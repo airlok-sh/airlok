@@ -36,6 +36,8 @@ MODULES_MAX_MINUTES=4320
 BUILD_SLICE=airlokbuild.slice
 # Сколько секунд публикация ждёт первого ответа приложения.
 HEALTH_WAIT=120
+# Столько прежней версии после отката: до публикации она уже работала.
+BACK_WAIT=90
 BUILD_CGROUP=/sys/fs/cgroup/$BUILD_SLICE
 SLICE_REFUSED=$BASE_STAMPS/slice-refused
 # Когда сборка подвесила сервер (stall_watch): столько минут подряд больше стольких процентов времени все процессы ждали
@@ -1083,7 +1085,7 @@ static_root() {
 	python3 "$RECIPES_DIR/detect.py" static-output "$RELEASE" "$BUILD_OUTPUT" "${built[@]}"
 }
 
-# static_conf [--checked] — сайт для nginx внутри контейнера. Есть 404.html — сайт многостраничный и
+# static_conf — сайт для nginx внутри контейнера. Есть 404.html — сайт многостраничный и
 # свою страницу ошибки отдаёт сам; нет — это SPA, и любой путь ведёт на index.html.
 #
 # Год и immutable — только файлам, которые целиком пишет сборка и имя которых она меняет: каталоги
@@ -1093,8 +1095,7 @@ static_root() {
 # Поэтому всё остальное, и HTML тоже, — с перепроверкой (no-cache). Хешированного файла нет — 404, а не
 # SPA-запасной index.html: страница с кэшем на год сломала бы сайт до очистки кэша браузера.
 #
-# Новый конфиг проверяет nginx того же образа: конфиг, который он не примет, положил бы сайт, и
-# откат его бы не поднял. --checked — шаблон уже проверен этой публикацией (откат на прежний релиз).
+# Новый конфиг проверяет nginx того же образа: конфиг, который он не примет, положил бы сайт.
 static_conf() {
 	local root fallback="/index.html" conf=$APP_DIR/shared/static.conf new out
 	root=$(static_root) || exit 1
@@ -1124,11 +1125,12 @@ EOF
 		rm -f "$new"
 		return 0
 	fi
-	if [[ ${1:-} != --checked ]] && ! out=$(docker run --rm --network none --entrypoint nginx \
+	if ! out=$(docker run --rm --network none --entrypoint nginx \
 		-v "${new}:/etc/nginx/conf.d/default.conf:ro" "$STATIC_IMAGE" -t -q 2>&1); then
 		rm -f "$new"
 		die "nginx образа ${STATIC_IMAGE} не принял новый конфиг сайта — публикация остановлена, конфиг и контейнер сайта остались прежними: $(tail -3 <<<"$out")"
 	fi
+	sync "$new"
 	mv -f "$new" "$conf"
 }
 
@@ -1310,10 +1312,67 @@ wait_healthy() {
 	return 1
 }
 
-# save_compose и restore_compose — откат возвращает прежний compose.yml как есть: новая версия могла
-# собираться иначе, и по её настройкам прежнюю уже не запустить.
-save_compose() { [[ ! -f $APP_DIR/compose.yml ]] || cp -p "$APP_DIR/compose.yml" "$APP_DIR/shared/compose.prev.yml"; }
-restore_compose() { cp -p "$APP_DIR/shared/compose.prev.yml" "$APP_DIR/compose.yml"; }
+# of_current ФАЙЛ — настройки запуска от версии, на которую указывает current.
+of_current() {
+	[[ -L $APP_DIR/current && -f $1 ]] &&
+		grep -qE "(/releases/|airlok-${APP_NAME}:)$(basename "$(readlink -f "$APP_DIR/current")")([^A-Za-z0-9_-]|\$)" "$1"
+}
+
+# save_compose — откат возвращает прежний compose.yml как есть (publish_back): новая версия могла собираться иначе, и по её настройкам прежнюю уже не
+# запустить.
+save_compose() {
+	local shared=$APP_DIR/shared
+	# Прошлую публикацию оборвали, а настройки не вернули: compose.yml ещё от неё, а отложены нужные.
+	if ! of_current "$APP_DIR/compose.yml" && of_current "$shared/compose.prev.yml"; then return 0; fi
+	rm -f "$shared/static.prev.conf"
+	[[ ! -f $shared/static.conf ]] || replace_file "$shared/static.conf" "$shared/static.prev.conf" || return 1
+	[[ ! -f $APP_DIR/compose.yml ]] || replace_file "$APP_DIR/compose.yml" "$shared/compose.prev.yml"
+}
+
+# app_up ЛОГ — новый контейнер по compose.yml. Пересоздаём всегда: папка релиза могла быть пересобрана под тем же коммитом.
+app_up() { compose up -d --force-recreate --no-deps app >>"$1" 2>&1; }
+
+# previous_answers — прежняя версия отвечает. Что проверять, берём у неё самой: у новой могли быть другой адрес проверки и другой вид приложения.
+previous_answers() {
+	local i code path until=$((SECONDS + BACK_WAIT))
+	grep -q '^    ports:' "$APP_DIR/compose.yml" || { wait_running; return; }
+	path=$(release_health "$RELEASE")
+	for ((i = 1; ; i++)); do
+		code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${APP_PORT}${path:-/}" || true)
+		! health_ok "$code" "$path" || return 0
+		((SECONDS < until)) && { ((i % 5)) || ! crashing; } || return 1
+		sleep 2
+	done
+}
+
+# previous_back ВЕРСИЯ ЛОГ — вернуть прежнюю версию и узнать, отвечает ли она. Чем кончилось — в BACK, продолжением фразы «новая версия не запустилась».
+# Не отвечает — причина в BACK_TROUBLE, а ROLLED_BACK пуст: по нему человеку говорят, что сайт работает.
+previous_back() {
+	local name same=0
+	name=$(release_id "$1")
+	# Ту же версию публикуют снова, например с другими переменными.
+	[[ $name != "$RELEASE_ID" ]] || same=1
+	RELEASE=$1 BACK_TROUBLE=""
+	# Прошлую публикацию оборвали при прежнем агенте, а он static.conf не откладывал.
+	[[ $APP_STACK != static || -s $APP_DIR/shared/static.prev.conf ]] || (static_conf) || true
+	if ! publish_back "$2"; then
+		PUBLISHING=0 BACK_TROUBLE="не вернулась: не удалось записать её настройки. Сервер попробует ещё раз через минуту"
+	elif ! app_up "$2"; then
+		publish_retry
+		BACK_TROUBLE="тоже не запустилась. Сервер будет пробовать запустить её раз в минуту"
+	else
+		publish_undone
+		previous_answers || BACK_TROUBLE="после возврата не отвечает"
+	fi
+	if ((same)); then
+		BACK=${BACK_TROUBLE:+"и прежние настройки не помогли: версия ${name} ${BACK_TROUBLE}"}
+		BACK=${BACK:-вернули прежние настройки запуска}
+	elif [[ -n $BACK_TROUBLE ]]; then
+		BACK="а предыдущая (${name}) ${BACK_TROUBLE}"
+	else
+		ROLLED_BACK=$name BACK="вернули предыдущую (${name})"
+	fi
+}
 
 # listen_port — порт приложения внутри контейнера. Образ из Dockerfile сам решает, где слушать.
 listen_port() {
@@ -1353,7 +1412,8 @@ release_command() {
 		# compose.yml уже указывает на новую версию: перезапуск из дашборда поднял бы именно её.
 		if [[ -n $prev ]]; then
 			RELEASE=$prev
-			restore_compose
+			# Прежний контейнер не останавливали, и трогать его не надо: с новыми переменными он пересоздался бы.
+			if publish_back "$APP_DIR/shared/deploy.log"; then publish_undone; else PUBLISHING=0; fi
 		fi
 		die "команда перед запуском (run.release) не прошла — новая версия не запущена${prev:+, работает прежняя}. Причина в выводе выше"
 	fi
@@ -1397,10 +1457,11 @@ deploy() {
 		ok "копия данных перед публикацией"
 	fi
 
-	[[ $APP_STACK == static ]] && static_conf
 	private_log "$log"
 	listen_port
-	save_compose
+	publish_ready
+	save_compose && publish_begin "$prev" || die "не удалось записать шаг публикации на диск: проверьте, есть ли место на сервере"
+	[[ $APP_STACK == static ]] && static_conf
 	write_compose
 	if ((DB_ENABLED)); then
 		compose up -d --wait db >"$log" 2>&1 || die "база не запустилась, лог: ${log}$(hub_hint "$log")"
@@ -1409,9 +1470,15 @@ deploy() {
 	# Без базы лог копится от публикации к публикации: про Docker Hub смотрим только этот запуск.
 	local mark
 	mark=$({ wc -c <"$log"; } 2>/dev/null || echo 0)
-	# Пересоздаём всегда: папка релиза могла быть пересобрана под тем же коммитом.
-	compose up -d --force-recreate --no-deps app >>"$log" 2>&1 ||
-		die "приложение не запустилось, лог: ${log}$(hub_hint <(tail -c +$((mark + 1)) "$log"))"
+	SWAPPED=1
+	if ! app_up "$log"; then
+		local why what="новая версия не запустилась"
+		why="лог: ${log}$(hub_hint <(tail -c +$((mark + 1)) "$log"))"
+		[[ -n $prev ]] || die "приложение не запустилось, ${why}"
+		[[ $(release_id "$prev") != "$RELEASE_ID" ]] || what="приложение не запустилось"
+		previous_back "$prev" "$log"
+		die "${what}, ${BACK}. Подробности: ${why}"
+	fi
 
 	stage start "ждём, что приложение заработает"
 	if ! wait_healthy; then
@@ -1421,14 +1488,12 @@ deploy() {
 		reason=$(app_reason)
 		crashing && crashed=1
 		if [[ -n $prev && $prev != "$RELEASE" ]]; then
-			RELEASE=$prev
-			[[ $APP_STACK == static ]] && static_conf --checked
-			restore_compose
-			compose up -d --force-recreate --no-deps app >>"$log" 2>&1 || true
-			ROLLED_BACK=$(release_id "$prev")
-			((crashed)) && die "новая версия падает при запуске (${reason:-причина ${where}}), вернули предыдущую (${ROLLED_BACK})"
-			die "новая версия не запустилась${reason:+ (${reason})}, вернули предыдущую (${ROLLED_BACK})"
+			previous_back "$prev" "$log"
+			((crashed)) && die "новая версия падает при запуске (${reason:-причина ${where}}), ${BACK}"
+			die "новая версия не запустилась${reason:+ (${reason})}, ${BACK}"
 		fi
+		# Возвращаться не к чему: приложение остаётся как есть и может ещё подняться.
+		publish_undone
 		[[ -z $reason ]] || die "$reason"
 		if ((crashed)) || [[ $APP_KIND == worker ]]; then
 			die "приложение падает при запуске — причина ${where}. Если ему не хватает переменных окружения, задайте их $(env_where "$APP_NAME") и опубликуйте снова"
@@ -1442,6 +1507,7 @@ deploy() {
 		die "приложение не ответило за 2 минуты: оно должно слушать порт из переменной PORT на 0.0.0.0"
 	fi
 	release_works
+	publish_end
 	if [[ $APP_KIND == worker ]]; then
 		ok "фоновое приложение работает"
 	else
@@ -1795,12 +1861,35 @@ claim_domain() {
 	note "не проверили, чей это домен: ${answer}"
 }
 
+# put_back ЛОГ — публикация упала между сменой настроек и своим откатом: настройки снова прежние, и приложение запущено. Не вышло — журнал остаётся, и
+# доделает служба airlok-recover.
+put_back() {
+	if publish_back "$1"; then
+		if has_parts || [[ ! -L $APP_DIR/current ]]; then
+			publish_undone
+			return 0
+		fi
+		((!DB_ENABLED)) || compose up -d --no-deps db >>"$1" 2>&1 || true
+		# Прежний контейнер работает — не трогаем: с новыми переменными он пересоздался бы.
+		if ((!${SWAPPED:-0})) && [[ -n $(compose ps -q --status running app 2>/dev/null) ]] || app_up "$1"; then
+			publish_undone
+			return 0
+		fi
+		publish_retry
+	fi
+	PUBLISHING=0
+	BACK_TROUBLE="не запустилась"
+	DIE_MSG="${DIE_MSG:-публикация оборвалась}. Прежняя версия не запустилась, сервер будет пробовать запустить её раз в минуту"
+}
+
 deploy_finished() {
 	# RELEASE_ID, а не RELEASE: при откате RELEASE указывает уже на предыдущую версию.
 	local code=$1 version=${RELEASE_ID:-} took=$((SECONDS - STARTED))
 	local what="версия ${version}${AIRLOK_RELEASE_TITLE:+ «${AIRLOK_RELEASE_TITLE}»}" status domain="" outcome=failed
 	((code == 0)) && outcome=success
 	((${INTERRUPTED:-0})) && outcome=interrupted
+	# Упали посреди смены версии там, где прежнюю сами не возвращали.
+	((code == 0)) || ! publish_open || put_back "$APP_DIR/shared/deploy.log"
 	if ((code)); then
 		drop_build
 		own_back

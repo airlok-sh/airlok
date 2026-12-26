@@ -50,6 +50,7 @@ start_app() {
 		volumes_alive
 		volumes_run alive || return 1
 	else
+		drop_unstarted "$NAME"
 		compose up -d || return 1
 	fi
 	start_cron_timers "$NAME"
@@ -366,6 +367,38 @@ settle() {
 		unfinished_done
 		return 0
 		;;
+	publish)
+		# shellcheck disable=SC2034 # читают lib.sh, parts.sh и volumes.sh
+		local APP_NAME=$NAME SHARED=$APP_DIR/shared BASES=$APP_DIR/shared/bases.json
+		install -d -m 700 "$WORK"
+		publish_back "$APP_DIR/shared/deploy.log" || return 1
+		if [[ ! -L $APP_DIR/current ]]; then
+			clean_work
+			unfinished_done
+			return 0
+		fi
+		if has_parts; then
+			dir=$(parts_kept)
+			if [[ -n $dir ]]; then
+				# Новый образ базы мог перевести её файлы, и прежний их не откроет.
+				parts_proven || rc=$?
+				if ((rc == 1)); then
+					# У восстановления в журнале своя запись. Не вышло — раз за разом не повторяем: что делать, скажет healthcheck.sh.
+					unfinished_done
+					if ! parts_data_back "$dir"; then
+						echo "прежняя версия ${NAME} не открывает файлы базы, которые перевела новая, а вернуть данные не удалось. Данные до публикации — в копии: sudo airlokctl backup restore ${NAME} ${dir}"
+						return 1
+					fi
+					rm -f "$APP_DIR/shared/keep-copy"
+					start_cron_timers "$NAME"
+					return 0
+				fi
+				((rc)) || rm -f "$APP_DIR/shared/keep-copy"
+				rc=0
+			fi
+		fi
+		unfinished_save phase=start || return 1
+		;;
 	replaced) new=1 ;;
 	replacing)
 		dump_committed || rc=$?
@@ -396,6 +429,7 @@ settle() {
 		start_app || rc=1
 	fi
 	app_rm "$STAGE"
+	clean_work
 	((rc == 0)) || return 1
 	unfinished_done
 }

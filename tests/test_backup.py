@@ -674,6 +674,38 @@ class RestoreTest(ServerCase):
         self.assertFalse(os.path.exists(os.path.join(s.fake, "task")), "контейнер задачи писал бы в папку, которой больше нет")
         self.assertEqual(s.state, (NEW, []))
 
+    def test_publication_cut_in_the_middle(self):
+        """Убитая публикация: сайт возвращается на версию, на которую указывает current."""
+        s = self.server
+        for name in ("old", "new"):
+            os.makedirs(os.path.join(s.app, "releases", name))
+        compose, prev, current = (os.path.join(s.app, name) for name in ("compose.yml", "shared/compose.prev.yml", "current"))
+        os.makedirs(s.unfinished, exist_ok=True)
+
+        def cut(release, was):
+            s.write(compose, "services:\n  app:\n    image: new\n")
+            s.write(prev, "services:\n  app:\n    image: old\n")
+            s.write(os.path.join(s.app, "shared/static.prev.conf"), "old")
+            s.write(os.path.join(s.app, "shared/static.conf"), "new")
+            s.write(os.path.join(s.fake, "app"), "stopped")
+            if os.path.lexists(current):
+                os.unlink(current)
+            if release:
+                os.symlink(os.path.join(s.app, "releases", release), current)
+            s.write(os.path.join(s.unfinished, "shop"), f"phase=publish\nprev={os.path.join(s.app, 'releases', was) if was else ''}\n")
+            out = self.ok(s.run("app-data.sh", "recover", "shop"))
+            self.assertEqual(s.state[1], [], out.stdout)
+            return re.search(r"image: (\w+)", s.read(compose))[1], s.read(os.path.join(s.app, "shared/static.conf")), s.state[0][0]
+
+        self.assertEqual(cut("old", "old"), ("old", "old", "running"))
+        self.assertEqual(cut("new", "old"), ("new", "new", "running"), "новая версия успела заработать")
+        self.assertEqual(cut("", ""), ("new", "new", "stopped"), "первая публикация: возвращаться не к чему")
+        cut("old", "old")
+        os.unlink(prev)
+        s.write(os.path.join(s.unfinished, "shop"), f"phase=publish\nprev={os.path.join(s.app, 'releases/old')}\n")
+        self.failed(s.run("app-data.sh", "recover", "shop"), "не вернулось в работу")
+        self.assertIn("взяли", self.ok(s.shell("app_lock shop deploy 1 && echo взяли")).stdout, "новая публикация это и исправит")
+
     def test_garbage_left_by_kill(self):
         s = self.server
         s.put(dump("новая"), GOOD)

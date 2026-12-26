@@ -790,9 +790,9 @@ class StaticConfCheckTest(unittest.TestCase):
         os.chmod(os.path.join(bin_dir, "docker"), 0o755)
         self.env = {**os.environ, "PATH": bin_dir + ":" + os.environ["PATH"], "FAKE": self.tmp}
 
-    def run_conf(self, arg=""):
+    def run_conf(self):
         script = ('source "$1"; ((BASH_VERSINFO[0] >= 4)) || set +u; eval "$2"; eval "$3"; APP_DIR=$4; RELEASE=$5; BUILD_CMD=""; BUILD_OUTPUT=""; '
-                  f'static_conf {arg}')
+                  'static_conf')
         consts = "\n".join(const(n) for n in ("STATIC_IMAGE", "CONTAINER_PORT"))
         return subprocess.run(["bash", "-c", script, "bash", LIB, consts, func("static_root") + STATIC_CONF,
                                self.app_dir, self.release], env=self.env, capture_output=True, text=True)
@@ -827,11 +827,6 @@ class StaticConfCheckTest(unittest.TestCase):
         with open(self.conf) as f:
             self.assertEqual(f.read(), "old\n")
         self.assertFalse(os.path.exists(self.conf + ".new"))
-
-    def test_rollback_skips_check(self):
-        out = self.run_conf("--checked")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(self.calls(), [])
 
 
 class SliceRefusedTest(unittest.TestCase):

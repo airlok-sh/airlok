@@ -535,7 +535,7 @@ private_lock() {
 app_lock_file() { echo "/run/airlok-deploy-$1.lock"; }
 
 # app_lock ИМЯ КТО СЕКУНД [СЕКУНД_КОПИЮ] — взять замок на дескриптор 8 и доделать то, что оборвалось под ним
-# раньше. Второй срок — если замок держит копия или задача, которая запускается: они не повод отказывать в публикации.
+# раньше. Второй срок — если замок держит копия, задача, которая запускается, или возврат после обрыва: они не повод отказывать в публикации.
 # Не дождались — 1, а кто занял, скажет app_lock_reason.
 app_lock() {
 	local name=$1 who=$2 wait=$3 wait_copy=${4:-$3} lock started=$SECONDS limit told=0
@@ -547,7 +547,7 @@ app_lock() {
 			exec 8>>"$lock"
 			while ! flock -w 2 8; do
 				limit=$wait
-				[[ $(app_lock_owner "$name") =~ ^(copy|cron)$ ]] && limit=$wait_copy
+				[[ $(app_lock_owner "$name") =~ ^(copy|cron|recover)$ ]] && limit=$wait_copy
 				((SECONDS - started < limit)) || return 1
 				((told)) || note "ждём: $(app_lock_reason "$name")"
 				told=1
@@ -559,9 +559,9 @@ app_lock() {
 	fi
 	[[ $who != recover && -e $UNFINISHED_DIR/$name ]] || return 0
 	"$RECIPES_DIR/app-data.sh" recover "$name" && return 0
-	# phase=start — данные уже целы, не запустилось само приложение: публикация и перезапуск это и исправляют.
+	# Данные уже целы: start — не запустилось само приложение, publish — не вернулась прежняя версия. Публикация и перезапуск это и исправляют.
 	# Мешает ли незаконченное удалению, решает app-remove.sh.
-	[[ $who == remove || $(conf_value "$UNFINISHED_DIR/$name" phase) == start ]] || die "не удалось закончить прерванную работу с данными ${name} — причина выше, данные на месте"
+	[[ $who == remove || $(conf_value "$UNFINISHED_DIR/$name" phase) =~ ^(start|publish)$ ]] || die "не удалось закончить прерванную работу с данными ${name} — причина выше, данные на месте"
 }
 
 app_lock_owner() { cat "/run/airlok-deploy-$1.owner" 2>/dev/null || true; }
@@ -697,7 +697,8 @@ detach() {
 	# Чья это служба: итог прошлой публикации или публикации из очереди webhook агент своим не засчитает.
 	printf '%s\n' "${AIRLOK_JOB_ID:-}" >"$JOBS_DIR/${unit}.owner"
 	# RuntimeMaxSec — страховка: ожидающего рецепт агент обрывает по таймауту, а служба сама не кончилась бы.
-	systemd-run --pipe --wait --collect --quiet --unit="$unit" --property=RuntimeMaxSec=7200 "${env[@]}" -- "$@" &
+	# After — при выключении сервера Docker остановится после нас, и смену версии можно успеть закончить.
+	systemd-run --pipe --wait --collect --quiet --unit="$unit" --property=RuntimeMaxSec=7200 --property=After=docker.service "${env[@]}" -- "$@" &
 	client=$!
 	# shellcheck disable=SC2064 # имена известны сейчас
 	trap "\"$keep\" '$unit' || systemctl stop --no-block '$unit' 2>/dev/null; exit 143" TERM INT HUP
@@ -842,6 +843,80 @@ unfinished_save() {
 }
 
 unfinished() { conf_value "$UNFINISHED_DIR/$NAME" "$1"; }
+
+# replace_file ОТКУДА КУДА — файл целиком или никак: без sync после отключения питания на его месте остался бы пустой. Права как у исходного.
+replace_file() {
+	cp -p "$1" "$2.new" && sync "$2.new" && mv -f "$2.new" "$2" && return 0
+	rm -f "$2.new"
+	return 1
+}
+
+# drop_unstarted ИМЯ — убрать контейнеры, которые не запустились: был занят порт, не поднялась сеть. Со второй попытки Docker запустил бы такой контейнер
+# без сети: он «работает», а сайт не отвечает.
+drop_unstarted() {
+	local ids=()
+	mapfile -t ids < <(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.project.working_dir=$APPS_ROOT/$1" 2>/dev/null |
+		xargs -r docker inspect -f '{{if and (not .State.Running) .State.Error}}{{.Id}}{{end}}' 2>/dev/null | awk NF)
+	((${#ids[@]} == 0)) || docker rm -f "${ids[@]}" >/dev/null 2>&1 || true
+}
+
+# publish_ready — журнал приложения можно занять. Копия не смогла снять паузу — без её списка контейнеров снять будет некому.
+publish_ready() {
+	local NAME=$APP_NAME
+	unpause_app || die "приложение осталось на паузе после копии, и снять её не вышло: проверьте на сервере Docker. Новая версия не запущена"
+	# Приложение не поднималось и до публикации. Не выйдет и у неё — служба airlok-recover продолжит пробовать.
+	WAS_DOWN=0
+	[[ ! $(unfinished phase) =~ ^(start|publish)$ ]] || WAS_DOWN=1
+}
+
+# publish_begin ВЕРСИЯ — дальше сайт может лежать. Убьют публикацию — прежнюю версию вернёт служба airlok-recover (settle в app-data.sh). Звать, когда
+# прежние настройки запуска уже отложены.
+publish_begin() {
+	local NAME=$APP_NAME
+	unfinished_save phase=publish "prev=$1" || return 1
+	PUBLISHING=1
+	recover_later || note "внимание: служба возврата после обрыва не запустилась. Публикацию это не останавливает"
+}
+
+# publish_open — смену версии начали и не закончили мы сами. По журналу об этом не судить: он может быть от публикации, которая идёт рядом.
+publish_open() { ((${PUBLISHING:-0})); }
+
+publish_end() {
+	local NAME=$APP_NAME
+	unfinished_done
+	PUBLISHING=0
+}
+
+# publish_retry — настройки прежней версии на месте, а запустить её не вышло: служба airlok-recover пробует раз в минуту.
+publish_retry() {
+	local NAME=$APP_NAME
+	PUBLISHING=0
+	unfinished_save phase=start || true
+	recover_later || true
+}
+
+# publish_undone — прежняя версия снова запущена.
+publish_undone() { if ((${WAS_DOWN:-0})); then publish_retry; else publish_end; fi; }
+
+# publish_back ЛОГ — настройки запуска снова от версии, на которую указывает current. Приложение из compose при этом и запускает.
+publish_back() {
+	local NAME=$APP_NAME prev shared=$APP_DIR/shared
+	prev=$(unfinished prev)
+	if [[ -L $APP_DIR/current && $(readlink -f "$APP_DIR/current") != "$prev" ]]; then
+		# Новая версия успела заработать, и настройки — от неё.
+		! has_parts || parts_works
+		return 0
+	fi
+	# Первая публикация: возвращаться не к чему. Службы из compose не трогаем: они могли накопить данные, и следующая публикация их подхватит.
+	[[ -n $prev ]] || return 0
+	if has_parts; then
+		parts_back "$prev" "$1"
+		return
+	fi
+	[[ -s $shared/compose.prev.yml ]] && replace_file "$shared/compose.prev.yml" "$APP_DIR/compose.yml" || return 1
+	[[ ! -s $shared/static.prev.conf ]] || replace_file "$shared/static.prev.conf" "$shared/static.conf"
+}
+
 unfinished_done() { rm -f "${UNFINISHED_DIR:?}/$NAME" "$UNFINISHED_DIR/$NAME.xid" "$UNFINISHED_DIR/.$NAME.tmp"; }
 
 # recover_unit — служба, которая ждёт замок приложения и доделывает прерванное: замок упавшего процесса отпускает
@@ -850,7 +925,7 @@ recover_unit() {
 	[[ -d /run/systemd/system ]] || return 0
 	if write_if_changed /etc/systemd/system/airlok-recover@.service 0644 <<EOF; then
 [Unit]
-Description=Вернуть приложение в работу после прерванной копии или восстановления (%i)
+Description=Вернуть приложение в работу после прерванной публикации, копии или восстановления (%i)
 After=docker.service
 # Docker или база могут лежать дольше любого предела попыток, а приложение ждёт только эту службу.
 StartLimitIntervalSec=0

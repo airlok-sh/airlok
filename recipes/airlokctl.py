@@ -168,6 +168,9 @@ def interactive():
 
 
 def ask(question):
+    # Набранное до вопроса — не ответ на него: «да» или Enter, вставленные вместе с командой, сошли бы за согласие.
+    with contextlib.suppress(termios.error):
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     return clean(input(question)).strip()
 
 

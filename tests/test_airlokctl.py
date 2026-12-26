@@ -429,13 +429,14 @@ class ServerTest(unittest.TestCase):
         out = subprocess.run(f"'{sys.executable}' '{self.recipes}/airlokctl.py' log | head -1", shell=True, env=self.env, capture_output=True, text=True)
         self.assertEqual(out.stderr, "")
 
-    def terminal(self, *steps, args=()):
-        """Диалог в псевдотерминале: пары «дождаться текста — ввести». Возвращает экран и код выхода."""
+    def terminal(self, *steps, args=(), typed=""):
+        """Диалог в псевдотерминале: пары «дождаться текста — ввести». typed набрано до запуска. Возвращает экран и код выхода."""
         pid, fd = pty.fork()
         if pid == 0:
             # Набор, запущенный оболочкой в фоне, получает от неё игнорируемый SIGINT.
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.execve(sys.executable, [sys.executable, os.path.join(self.recipes, "airlokctl.py"), *args], self.env)
+        os.write(fd, typed.encode())
         screen, seen, steps = b"", 0, list(steps)
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
@@ -574,6 +575,26 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 1)
         for part in ("  │ , secret FROM users", "\\u{1b}]0;спрятано\\u{7}\\u{202e}*/", "  │ , last_column", "  │ Готово"):
             self.assertIn(part, text)
+
+    def test_answer_typed_before_the_question_does_not_count(self):
+        self.enable("owner/shop", profile="confirm")
+        reboot = self.ask_server("os_upgrade", "reboot")
+        foreign = self.ask_server("deploy", "shop", "evil/shop", "main", "", "b" * 40, "")
+        for typed, question, args, want in (
+                ("да\n", "да или нет: ", ("approve", reboot), "Ничего не изменилось"),
+                ("shop\n", "Имя: ", ("approve", foreign), "имя не совпало"),
+                ("shop\nshop\n", "Имя: ", ("remove", "shop", "--with-data"), "имя не совпало")):
+            text, code = self.terminal((question, "нет\n"), args=args, typed=typed)
+            self.assertEqual(code, 1, text)
+            self.says(want, text)
+        self.assertEqual({i["state"] for i in json.loads(self.ctl("approvals", "--json"))}, {"pending"})
+        path = os.path.join(self.root, "q.json")
+        with open(path, "w") as f:
+            json.dump({"app": "shop", "statements": [{"sql": "\n".join(f"-- строка {i}" for i in range(60)), "params": []}], "max_rows": 5, "max_cell": 5}, f)
+        number = self.ask_server("db_query", path)
+        # Листать длинный запрос тоже должен человек, иначе он ответит, не увидев начала.
+        text, _ = self.terminal(*[("Enter — дальше", "\n")] * 4, ("да или нет", "нет\n"), args=("approve", number), typed="\n" * 9 + "да\n")
+        self.assertIn("Ничего не изменилось", text)
 
     def test_wide_and_invisible_symbols_do_not_push_the_query_away(self):
         text = "SELECT secret" + "\u3000" * 200 + "\ufe0f\u3164\u0301" + "проверено" + "漢" * 100

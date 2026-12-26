@@ -1,10 +1,10 @@
 // Команда server check: осмотр сервера (checkup/checkup.py) по SSH. Вход в Airlok не нужен, и туда ничего не уходит.
 // Скрипт идёт на сервер через stdin и на диск не ложится, ключ этого компьютера туда не добавляется.
 
-import { readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
 
-import { explainFailure, explainRefusal, KEY_NAME, parsePort, parseTarget, ServerError, sshArgs } from './server.js'
+import { clean, signIn } from './remote.js'
+import { parsePort, parseTarget, ServerError } from './server.js'
 
 // Настоящий отчёт — десятки килобайт. Предел — от сервера, который шлёт вывод без конца.
 const REPORT_LIMIT = 32 << 20
@@ -40,17 +40,16 @@ export async function checkupScript() {
 export function remoteCommand({ json = false } = {}) {
   // -B: иначе запуск от root оставил бы на сервере байт-код стандартной библиотеки.
   const python = `python3 -I -B -${json ? ' --json' : ''}`
+  // Пустой echo: текст из .bashrc без перевода строки иначе склеился бы с меткой.
+  const mark = (who) => `echo; echo ${MARK} ${who}`
   return (
     `sh -c 'command -v python3 >/dev/null 2>&1 || exit ${NO_PYTHON}; ` +
     `python3 -I -B -c "import sys; sys.exit(${OLD_PYTHON} if sys.version_info < (3, 6) else 0)" </dev/null || exit $?; ` +
-    `if [ "$(id -u)" = 0 ]; then echo ${MARK} root; exec ${python}; fi; ` +
-    `if sudo -n python3 -I -B -c "" </dev/null >/dev/null 2>&1; then echo ${MARK} root; exec sudo -n ${python}; fi; ` +
-    `echo ${MARK} user; exec ${python}'`
+    `if [ "$(id -u)" = 0 ]; then ${mark('root')}; exec ${python}; fi; ` +
+    `if sudo -n python3 -I -B -c "" </dev/null >/dev/null 2>&1; then ${mark('root')}; exec sudo -n ${python}; fi; ` +
+    `${mark('user')}; exec ${python}'`
   )
 }
-
-// clean — вывод сервера без управляющих и невидимых символов: ими чужой сервер переписал бы экран или спрятал текст.
-export const clean = (text) => text.replace(/(?![\t\n])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
 
 // parseOutput — отчёт и то, видел ли осмотр всё; null — отчёта нет.
 export function parseOutput(output) {
@@ -85,49 +84,18 @@ export async function inspectCommand(rest, opts, io, home, sys) {
   return 0
 }
 
-// runCheckup — сначала ключи, без вопросов; пароль — последним и только в терминале человека. Каждая попытка сразу
-// запускает осмотр: лишний вход сервер мог бы посчитать за подбор.
 async function runCheckup(target, port, json, io, home, sys) {
   const input = await checkupScript()
   const remote = remoteCommand({ json })
-  // LogLevel: приветствие сервера до входа и «ключ добавлен в known_hosts» сошли бы за причину отказа.
   const run = async (args, err) => {
-    const result = await sys.capture('ssh', ['-o', 'LogLevel=ERROR', ...args, remote], { input, limit: REPORT_LIMIT, timeout: MAX_MINUTES * 60_000, err })
-    return { ...result, errors: clean(result.errors) }
+    const result = await sys.capture('ssh', [...args, remote], { input, limit: REPORT_LIMIT, timeout: MAX_MINUTES * 60_000, err })
+    return { ...result, entered: Boolean(parseOutput(result.output)) }
   }
-  const key = join(home, '.ssh', KEY_NAME)
-  const hasKey = Boolean(await stat(key).catch(() => null))
-  let refused = ''
-  for (const used of hasKey ? [key, ''] : ['']) {
-    const result = await run(sshArgs(used, target, { port }))
-    if (result.stopped || result.code !== 255) return result
-    entered(result, target)
-    explainFailure(result.errors, target, port)
-    refused = result.errors
-  }
-  if (!io.interactive) {
-    throw new ServerError(
-      `Сервер ${target.host} не пускает по ключу, а ввести пароль или фразу ключа здесь негде.\n` +
-        'Пусть человек выполнит эту же команду в своём терминале (Терминал на macOS, PowerShell на Windows): ssh спросит пароль от сервера или фразу ключа. ' +
-        'Ключ на сервер осмотр не кладёт.',
-      'ssh_auth',
-    )
-  }
-  io.err('Сервер спросит пароль или фразу вашего ключа.')
-  const passwordFirst = /Too many authentication failures/i.test(refused)
-  const result = await run(sshArgs('', target, { port, batch: false, passwordFirst }), (chunk) => io.err(clean(chunk.toString('utf8')).replace(/\n$/, '')))
-  if (!result.stopped && result.code === 255) {
-    entered(result, target)
-    explainRefusal(result.errors, refused, target, port, hasKey ? key : '')
+  const result = await signIn(run, { target, port, io, home, sys })
+  if (result.code === 255 && result.entered && !result.stopped) {
+    throw new ServerError(`Отчёт с ${target.host} пришёл не целиком: оборвалась связь или сервер остановил осмотр. Запустите команду ещё раз. Повторится — проверьте, хватает ли серверу памяти.`, 'ssh_network')
   }
   return result
-}
-
-// entered — вход уже состоялся, а ssh вернул 255: оборвалась связь или осмотр на сервере убили, и пароль тут ни при чём.
-function entered({ output }, { host }) {
-  if (parseOutput(output)) {
-    throw new ServerError(`Отчёт с ${host} пришёл не целиком: оборвалась связь или сервер остановил осмотр. Запустите команду ещё раз. Повторится — проверьте, хватает ли серверу памяти.`, 'ssh_network')
-  }
 }
 
 function parseReport(text) {

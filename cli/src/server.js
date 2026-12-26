@@ -182,6 +182,34 @@ export const system = {
       child.stdin.end(input)
     })
   },
+  // terminal — программа, с которой человек говорит сам: ввод идёт ей напрямую, вывод отдаётся в out по ходу. out вернула
+  // true — программа отозвалась, дальше человек думает сколько угодно. Не отозвалась за timeout мс — остановлена.
+  terminal(cmd, args, { out, err, timeout }) {
+    return new Promise((done, fail) => {
+      let errors = ''
+      let stopped = ''
+      const child = spawn(cmd, args, { stdio: ['inherit', 'pipe', 'pipe'] })
+      const timer = setTimeout(() => {
+        stopped = 'time'
+        child.kill()
+      }, timeout)
+      child.stdout.on('data', (chunk) => {
+        if (out(chunk)) clearTimeout(timer)
+      })
+      child.stderr.on('data', (chunk) => {
+        errors = (errors + chunk.toString('utf8')).slice(-OUTPUT_TAIL)
+        err?.(chunk)
+      })
+      child.on('error', (e) => {
+        clearTimeout(timer)
+        fail(missingProgram(e, cmd))
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        done({ code: code ?? 1, errors, stopped })
+      })
+    })
+  },
   readFile: (path) => readFile(path, 'utf8'),
   sleep: (ms) => new Promise((ok) => setTimeout(ok, ms)),
   // onInterrupt — handler узнаёт о Ctrl+C, закрытом терминале и остановке; возвращает, как перестать слушать.
@@ -215,7 +243,7 @@ export function sshArgs(key, target, opts = {}) {
 
 export async function serverCommand(api, origin, sub, rest, opts, io, home, sys = system) {
   if (sub === 'upgrade' || sub === 'reboot') return osCommand(api, origin, sub, rest, opts, io, sys)
-  if (sub !== 'connect') throw new ServerError('server check [пользователь@]IP, server connect [пользователь@]IP, server upgrade <имя>, server reboot <имя> — см. npx @airlok/cli help')
+  if (sub !== 'connect') throw new ServerError('server check|connect|menu|approvals [пользователь@]IP, server approve|deny [пользователь@]IP НОМЕР, server upgrade|reboot <имя> — см. npx @airlok/cli help')
   if (rest.length > 1) throw new ServerError('Подключается один сервер за раз: server connect root@IP')
   const target = parseTarget(rest[0])
   const port = parsePort(opts.port)
@@ -434,12 +462,12 @@ async function ensureAccess(target, key, port, io, sys, echo) {
 }
 
 // explainRefusal — почему не вышло войти и в терминале, где ssh мог спросить пароль. refused — ответ на вход по ключам до этого.
-export function explainRefusal(output, refused, target, port, key) {
+export function explainRefusal(output, refused, target, port, key, known) {
   // Пароля сервер ждёт около двух минут, а ssh узнаёт об этом, только когда его ввели.
   if (sshFailure(output) === 'closed' && !HUNG_UP.test(output)) {
     throw new ServerError('Сервер не дождался пароля и закрыл соединение. Найдите пароль — он в письме хостера о сервере или в панели управления — и запустите команду ещё раз.', 'ssh_auth')
   }
-  explainFailure(output, target, port)
+  explainFailure(output, target, port, known)
   throw new ServerError(refusal(`${refused}\n${output}`, target, key), 'ssh_auth')
 }
 
@@ -461,15 +489,16 @@ function refusal(output, target, key) {
   return `Сервер ${target.host} пускает только по ключу, а ключи этого компьютера не подошли. Если своего ключа к нему нет, ${hoster}.\n${ownKey}`
 }
 
-// explainFailure объясняет, почему ssh не дошёл до входа. Об отказе во входе решает вызвавший.
-export function explainFailure(output, target, port) {
+// explainFailure объясняет, почему ssh не дошёл до входа. Об отказе во входе решает вызвавший. saved — имя, под которым
+// записан ключ сервера, если вызвавший его знает.
+export function explainFailure(output, target, port, saved = '') {
   switch (sshFailure(output)) {
     case 'auth':
       return
     case 'hostkey': {
       // Имя, под которым ключ записан: порт и адрес бывают и в ~/.ssh/config.
       // В вывод ssh пишет и сам сервер, поэтому в совет попадает только то, что похоже на адрес.
-      const known = /Host key for ([\w:][\w.:-]*|\[[\w:][\w.:-]*\]:\d+) has changed/i.exec(output)?.[1] ?? (port && port !== 22 ? `[${target.host}]:${port}` : target.host)
+      const known = saved || /Host key for ([\w:][\w.:-]*|\[[\w:][\w.:-]*\]:\d+) has changed/i.exec(output)?.[1] || (port && port !== 22 ? `[${target.host}]:${port}` : target.host)
       throw new ServerError(
         `Ключ сервера ${target.host} не совпадает с тем, что этот компьютер помнит. Если сервер переустанавливали, ` +
           `забудьте старый ключ: ssh-keygen -R ${known.startsWith('[') ? `"${known}"` : known}. Если нет — не подключайтесь, это может быть подмена.`,

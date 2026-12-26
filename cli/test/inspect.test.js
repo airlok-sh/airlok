@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { checkupScript, clean, KEEP_WINDOW, ON_SERVER, parseOutput, READY, remoteCommand } from '../src/inspect.js'
+import { checkupScript, KEEP_WINDOW, ON_SERVER, parseOutput, READY, remoteCommand } from '../src/inspect.js'
 import { main } from '../src/main.js'
+import { clean } from '../src/remote.js'
 import { system } from '../src/server.js'
 
 const MARK = 'airlok-check-report root\n'
@@ -166,13 +167,13 @@ test('the command picks root, then sudo, then the user itself', { skip: process.
   assert.equal(run().status, 96)
   await fake('python3', 'case "$*" in *" -c "*) exit 0 ;; esac; read -r script; echo "$* <$script>"')
   await fake('id', 'echo 0')
-  assert.equal(run().stdout, 'airlok-check-report root\n-I -B - --json <скрипт>\n')
+  assert.equal(run().stdout, '\nairlok-check-report root\n-I -B - --json <скрипт>\n')
   await fake('id', 'echo 1000')
-  assert.equal(run().stdout, 'airlok-check-report user\n-I -B - --json <скрипт>\n')
+  assert.equal(run().stdout, '\nairlok-check-report user\n-I -B - --json <скрипт>\n')
   await fake('sudo', '[ "$1" = -n ] || exit 9; shift; case "$*" in *" -c "*) ;; *) printf "sudo " ;; esac; exec "$@"')
-  assert.equal(run().stdout, 'airlok-check-report root\nsudo -I -B - --json <скрипт>\n')
+  assert.equal(run().stdout, '\nairlok-check-report root\nsudo -I -B - --json <скрипт>\n')
   await fake('sudo', 'echo "sudo: a password is required" >&2; exit 1')
-  assert.deepEqual([run().stdout, run().stderr], ['airlok-check-report user\n-I -B - --json <скрипт>\n', ''])
+  assert.deepEqual([run().stdout, run().stderr], ['\nairlok-check-report user\n-I -B - --json <скрипт>\n', ''])
   await fake('python3', 'exit 97')
   assert.equal(run().status, 97, 'старый Python')
   await fake('python3', 'echo "Fatal Python error" >&2; exit 1')

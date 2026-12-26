@@ -257,6 +257,12 @@ class ParseTest(unittest.TestCase):
         for r in (None, {"app": "../shop"}, {"app": "shop; reboot"}, {"app": "shop", "env": [{"name": "A", "value": "plain"}]}):
             self.assertEqual(parse({"id": CID, "kind": "restart", "restart": r})[0], "bad", r)
 
+    def test_restart_part(self):
+        for part in ("worker", "Worker_2", "a.b-c", "0"):
+            self.assertEqual(parse({"id": CID, "kind": "restart_part", "restart_part": {"app": "shop", "part": part}}), ["ok", CID, "restart_part", "shop", part])
+        for r in (None, {"app": "shop"}, {"app": "../shop", "part": "worker"}, *({"app": "shop", "part": part} for part in ("", "-h", "a b", "web\n", "$(id)", "../x", "a" * 64, 1, ["web"]))):
+            self.assertEqual(parse({"id": CID, "kind": "restart_part", "restart_part": r})[0], "bad", r)
+
     def test_remove(self):
         self.assertEqual(parse({"id": CID, "kind": "remove", "remove": {"app": "shop"}}), ["ok", CID, "remove", "shop", "0"])
         self.assertEqual(parse({"id": CID, "kind": "remove", "remove": {"app": "shop", "with_data": False}})[-1], "0")
@@ -808,7 +814,7 @@ class HeartbeatTest(unittest.TestCase):
     def test_reports_caps(self):
         code = self.code
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state", "restart_part"]', code)
         beat = self.beat()
         self.assertIn("release_links", beat["caps"])
         self.assertNotIn("ai_agent", beat, "без агента поля нет: дашборд не покажет пустой блок")
@@ -831,7 +837,7 @@ class HeartbeatTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             apps, unfinished = os.path.join(tmp, "apps"), os.path.join(tmp, "unfinished")
             os.makedirs(unfinished)
-            for name in ("busy", "empty", "hung", "moved", "plain", "restoring", "shop", "starting", "torn", "unpublished"):
+            for name in ("busy", "empty", "hung", "moved", "paused", "plain", "restoring", "shop", "starting", "torn", "unpacking", "unpublished"):
                 os.makedirs(os.path.join(apps, name, "shared"))
                 if name != "plain":
                     open(os.path.join(apps, name, "shared/parts.json"), "w").close()
@@ -840,7 +846,7 @@ class HeartbeatTest(unittest.TestCase):
                     os.makedirs(os.path.join(apps, name, "releases/r1"))
             for path in ("torn/shared/switching", "moved/shared/moved-out"):
                 open(os.path.join(apps, path), "w").close()
-            for name, phase in (("restoring", "replacing"), ("starting", "start")):
+            for name, phase in (("paused", "paused"), ("restoring", "replacing"), ("starting", "start"), ("unpacking", "unpacking")):
                 with open(os.path.join(unfinished, name), "w") as f:
                     f.write(f"phase={phase}\n")
             script = f"""
@@ -1499,6 +1505,13 @@ run_update() { echo "update" >>$T/events; }
     def restart(self, cid, app):
         return {"id": cid, "kind": "restart", "restart": {"app": app}}
 
+    def test_restart_of_a_service_waits_for_the_build_of_its_app(self):
+        ids = ["0192e000-0000-7000-8000-00000000000%d" % i for i in range(3)]
+        part = lambda cid, app: {"id": cid, "kind": "restart_part", "restart_part": {"app": app, "part": "worker"}}
+        events = [line.split(" log=")[0] for line in self.run_handle(self.deploy(ids[0], "shop"), part(ids[1], "blog"), part(ids[2], "shop")).stdout.splitlines()]
+        self.assertLess(events.index("restart blog"), events.index("deploy shop end"))
+        self.assertLess(events.index("deploy shop end"), events.index("restart shop"))
+
     def test_quick_runs_now_same_app_and_second_deploy_wait(self):
         ids = ["0192e000-0000-7000-8000-00000000000%d" % i for i in range(5)]
         out = self.run_handle(self.deploy(ids[0], "shop"), self.restart(ids[1], "blog"), self.restart(ids[2], "shop"),
@@ -1551,7 +1564,7 @@ run_deploy() {
         events = [e for e in events if e.startswith(("GET", "deploy"))]
         gets = [e for e in events if e.startswith("GET")]
         self.assertEqual(gets, ["GET /agent/v1/commands/next?wait=25",
-                                "GET /agent/v1/commands/next?wait=10&only=db_query,ssh_keys,ssh_password,restart,remove,ai_login&busy_app=shop",
+                                "GET /agent/v1/commands/next?wait=10&only=db_query,ssh_keys,ssh_password,restart,restart_part,remove,ai_login,ai_session&busy_app=shop",
                                 "GET /agent/v1/commands/next?wait=10&only=ssh_keys",
                                 "GET /agent/v1/commands/next?wait=25"], out.stdout + out.stderr)
         last_get = max(i for i, e in enumerate(events) if e.startswith("GET"))

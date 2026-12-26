@@ -242,7 +242,7 @@ print(json.dumps({
     # дашборд не даёт участникам проекта публиковать на сервер.
     # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh). parts_data — копирует, восстанавливает и перевозит тома приложений из compose,
     # parts_state — присылает состояние их служб.
-    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state"]
+    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state", "restart_part"]
             # Человеку на сервере можно советовать команды airlokctl.
             + (["airlokctl"] if ctl == "1" else []),
     "compose_apps": compose_apps(apps_root),

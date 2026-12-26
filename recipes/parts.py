@@ -19,13 +19,14 @@
     parts.py home ПОЛЬЗОВАТЕЛЬ                — его домашняя папка по /etc/passwd образа в stdin
     parts.py bases ПРЕЖНИЕ СЛУЖБЫ             — у каких баз сменился образ: служба, прежний, новый через табуляцию
     parts.py check РАБОТА ПАПКА…              — прочёл ли Docker в нашем файле то же самое (docker compose config в stdin) и только ли эти папки
-    parts.py state СЛУЖБЫ                     — с какими службами беда (docker inspect в stdin): служба, вид, причина через табуляцию
+    parts.py state СЛУЖБЫ [СЛУЖБА]            — с какими службами беда (docker inspect в stdin): служба, вид, причина через табуляцию
     parts.py report ПРИЛОЖЕНИЯ ИМЯ            — службы приложения для дашборда (docker inspect в stdin): JSON одной строкой
     parts.py done СЛУЖБЫ                      — записать в СЛУЖБЫ, какие из них закончили своё и больше не нужны (docker inspect в stdin)
+    parts.py undone СЛУЖБЫ СЛУЖБА             — она снова работает
     parts.py unwait COMPOSE КУДА СЛУЖБА…      — тот же compose, но этих служб никто не ждёт: им хватает быть запущенными
     parts.py remember СЛУЖБЫ ОТКУДА           — дописать в СЛУЖБЫ тома из ОТКУДА
     parts.py address РАБОТА АДРЕС             — куда сайт отправляет посетителя: 1, если этот адрес открывается только внутри, и переменные, где он записан
-    parts.py get СЛУЖБЫ release|site|volumes|done|alive — значения из parts.json, по одному в строке; alive — все службы, кроме done
+    parts.py get СЛУЖБЫ release|site|volumes|done|alive|services|once — значения из parts.json, по одному в строке; alive — все службы, кроме done, once — разовые
 
 parts.json лежит в shared/ и отличает приложение из compose от остальных: по нему службы узнают перезапуск, проверка, логи и удаление.
 """
@@ -460,16 +461,18 @@ def finished(container):
     return state.get("Status") == "exited" and not state.get("ExitCode") and container.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") in ("on-failure", "no", "")
 
 
-def settled(parts, containers):
-    """Службы, которые закончили своё. Их контейнеров может уже не быть, или их создали заново и не запустили: тогда верим записанному раньше."""
+def settled(parts, containers, held=0):
+    """Службы, которые закончили своё. Их контейнеров может уже не быть, или их создали заново и не запустили: тогда верим записанному раньше.
+    held — когда приложение остановили мы сами: своим считаем только конец той разовой службы, которую запускали уже после этого."""
     states = by_service(containers)
     # Работают разве что базы — значит, приложение остановил человек: обработчик, которому велели закончить, выходит без ошибки, как и разовая служба.
-    stopped = not any(states[name]["State"].get("Running") for name, service in parts["services"].items() if name in states and not service["store"])
+    stopped = held or not any(states[name]["State"].get("Running") for name, service in parts["services"].items() if name in states and not service["store"])
 
     def over(name, service):
         if name not in states or states[name]["State"].get("Status") == "created" or stopped and not service["once"]:
             return name in parts["done"]
-        return finished(states[name])
+        ended = finished(states[name])
+        return name in parts["done"] if ended and moment(states[name]["State"].get("StartedAt", "")) < held else ended
 
     return [name for name, service in parts["services"].items() if over(name, service)]
 
@@ -479,8 +482,8 @@ def falls(tries, site):
     return f"останавливается и запускается снова, уже {tries}-й раз{pause}"
 
 
-def trouble(parts, containers, now):
-    """[(служба, вид, причина)]. down — не работает, waiting — не запускалась, потому что ждала другую, new — только что запустилась, flaps — уже
+def trouble(parts, containers, now, only=None):
+    """[(служба, вид, причина)], only — только об этой службе. down — не работает, waiting — не запускалась, потому что ждала другую, new — только что запустилась, flaps — уже
     падала и ещё не доказала, что работает, ended — разовая закончилась ошибкой, done — закончилась сама, unhealthy — работает, но не проходит
     проверку автора."""
     found, states, working = [], by_service(containers), set()
@@ -523,9 +526,10 @@ def trouble(parts, containers, now):
     main = [name for name, service in parts["services"].items() if not service["store"] and not around(service["source"].lower())] or list(parts["services"])
     if site not in working and not working & set(main) and not any(kind in ("down", "waiting") for _, kind, _ in found):
         # Бот вышел сам, и работать остались база и её панель: разовым службам без единой постоянной делать нечего.
-        found = [(name, "down", f"остановилась с кодом {states[name]['State'].get('ExitCode', 0)}, а без неё приложение не работает")
-                 for name in [n for n in main if not parts["services"][n]["once"]] or main if name in states]
-    return found
+        dead = {name: (name, "down", f"остановилась с кодом {states[name]['State'].get('ExitCode', 0)}, а без неё приложение не работает")
+                for name in [n for n in main if not parts["services"][n]["once"]] or main if name in states}
+        found = [*dead.values(), *(row for row in found if only and row[0] not in dead)]
+    return [row for row in found if only in (None, row[0])]
 
 
 def memory_mb(pid):
@@ -598,6 +602,8 @@ def get(parts, key):
         return [parts["site"]["service"]] if parts["site"] else []
     if key == "alive":
         return [name for name in parts["services"] if name not in parts["done"]]
+    if key in ("services", "once"):
+        return [name for name, service in parts["services"].items() if key == "services" or service["once"]]
     if key == "idle":
         return [name for name in parts["done"] if name in parts["services"] and not parts["services"][name]["once"]]
     return parts[key] if isinstance(parts[key], list) else [parts[key]]
@@ -643,14 +649,18 @@ def main(argv):
         problems = check(load(args[0], "compose.yml"), json.load(sys.stdin), args[1:])
         if problems:
             sys.exit("; ".join(problems))
-    elif command == "state" and len(args) == 1:
-        for row in trouble(load(args[0]), json.load(sys.stdin), datetime.now(timezone.utc)):
+    elif command == "state" and len(args) in (1, 2):
+        for row in trouble(load(args[0]), json.load(sys.stdin), datetime.now(timezone.utc), *args[1:]):
             print("\t".join(row))
     elif command == "report" and len(args) == 2:
         print(json.dumps({"app": args[1], "parts": app_report(*args, json.load(sys.stdin), datetime.now(timezone.utc))}, ensure_ascii=False))
-    elif command == "done" and len(args) == 1:
+    elif command == "done" and len(args) == 2:
         parts = load(args[0])
-        parts["done"] = settled(parts, json.load(sys.stdin))
+        parts["done"] = settled(parts, json.load(sys.stdin), int(args[1]))
+        save(json.dumps(parts, ensure_ascii=False, indent=2) + "\n", args[0])
+    elif command == "undone" and len(args) == 2:
+        parts = load(args[0])
+        parts["done"] = [name for name in parts["done"] if name != args[1]]
         save(json.dumps(parts, ensure_ascii=False, indent=2) + "\n", args[0])
     elif command == "unwait" and len(args) > 2:
         compose = load(args[0])

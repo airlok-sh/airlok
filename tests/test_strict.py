@@ -130,7 +130,7 @@ class KindsTableTest(unittest.TestCase):
 
     def test_every_action_belongs_to_a_command(self):
         used = [action for actions in strict.KINDS.values() for action in actions]
-        self.assertEqual(sorted([*used, "env", "logs"]), sorted(strict.ACTIONS), "у переменных и логов своей команды нет")
+        self.assertEqual(sorted({*used, "env", "logs"}), sorted(strict.ACTIONS), "у переменных и логов своей команды нет")
         self.assertEqual({k for k in strict.REFUSED}, {k for k, actions in strict.KINDS.items() if all(strict.ACTIONS[a].closed == "deny" for a in actions)})
 
     def test_forgotten_kind_is_noticed(self):
@@ -162,6 +162,7 @@ TABLE = (
     ("приложение неизвестно из какого репозитория", "deploy", ("old", "owner/shop", "main", ""), "deny", "ask", ("deploy", "deploy_new")),
     ("прежний агент домена не называет", "deploy", ("shop", "owner/shop"), "allow", "ask", ("deploy", "domain")),
     ("перезапуск", "restart", ("shop", "1"), "allow", "allow", ("restart",)),
+    ("перезапуск одной службы", "restart_part", ("shop", "worker"), "allow", "allow", ("restart",)),
     ("убрать, данные оставить", "remove", ("shop", "0"), "allow", "ask", ("remove",)),
     ("убрать с данными", "remove", ("shop", "1"), "deny", "deny", ("remove", "remove_data")),
     ("запрос к базе", "db_query", (), "deny", "ask", ("db_query",)),
@@ -1346,6 +1347,17 @@ class HandleTest(unittest.TestCase):
         self.handle({"kind": "restart", "id": "x\naccepted"})
         with open(self.audit, encoding="utf-8") as f:
             self.assertEqual(len(f.read().splitlines()), 2, "без настоящего id это не команда")
+
+    def test_restart_of_one_service(self):
+        """Новые виды команд строгий режим не пропускает, пока их не впишут в таблицу: эта должна проходить в обоих профилях."""
+        cmd = {"kind": "restart_part", "restart_part": {"app": "shop", "part": "worker"}}
+        for profile in ("", "closed", "confirm"):
+            if profile:
+                self.enable("owner/shop", profile=profile)
+            self.assertRegex(self.handle(cmd), rf"RUN restart {CID} shop 0 worker\s*$", profile)
+        with open(self.audit, encoding="utf-8") as f:
+            self.assertRegex(f.read(), rf"accepted {CID} restart_part app=shop part=worker")
+        self.assertNotIn("RUN ", self.handle({"kind": "restart_part", "restart_part": {"app": "shop", "part": "--help"}}))
 
     def test_db_query_gets_an_answer_on_its_own_route(self):
         self.enable()

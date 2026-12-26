@@ -51,7 +51,7 @@ MAX_ANSWERED = 50
 MAX_REQUEST = 128 * 1024
 # Часы после загрузки подводят. Ответ «из будущего» дальше этого не действует: иначе переведённые назад часы продлили бы его.
 CLOCK_SKEW = 60
-FIELDS = {"deploy": ("app", "repo", "ref", "domain", "sha", "root_dir"), "restart": ("app",), "remove": ("app", "with_data"),
+FIELDS = {"deploy": ("app", "repo", "ref", "domain", "sha", "root_dir"), "restart": ("app",), "restart_part": ("app", "part"), "remove": ("app", "with_data"),
           "update": ("sha",), "os_upgrade": ("action",), "ssh_password": ("login", "user")}
 
 

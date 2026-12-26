@@ -102,6 +102,14 @@ class PermitTest(Case):
                 approvals.answer(approvals.find(number), "denied")
         approvals.permit("db_query", [self.json_file({**query, "token": "другой"})], "job")
 
+    def test_restart_of_one_service(self):
+        """Согласие на перезапуск обработчика — не согласие перезапустить базу или всё приложение."""
+        self.enable(restart="ask")
+        self.approve("restart_part", "shop", "worker")
+        for kind, *values in (("restart_part", "shop", "db"), ("restart_part", "blog", "worker"), ("restart", "shop")):
+            self.ask(kind, *values)
+        approvals.permit("restart_part", ["shop", "worker"], "job")
+
     def test_ssh_keys(self):
         ident = "0192e000-0000-7000-8000-00000000000%d"
         blob = "AAAAC3NzaC1lZDI1NTE5AAAAI%sSx3s4Jq0Hd2mF0a5wW2tJbYz7jSg0mQ1dW8b9nTqk%s"

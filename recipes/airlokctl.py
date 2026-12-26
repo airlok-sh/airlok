@@ -522,7 +522,8 @@ def request_title(item):
 def kind_title(item):
     data = item["fields"]
     app = data.get("app", "")
-    return {"deploy": f"публикация {app}", "restart": f"перезапуск {app}", "db_query": f"запрос к базе {app}",
+    return {"deploy": f"публикация {app}", "restart": f"перезапуск {app}", "restart_part": f"перезапуск службы {data.get('part')} в {app}",
+            "db_query": f"запрос к базе {app}",
             "remove": f"удаление {app} " + ("вместе с данными" if data.get("with_data") == "1" else "без данных"),
             "update": f"обновление агента до {data.get('sha', '')[:12]}", "ssh_keys": f"SSH-ключи для {data.get('user')}",
             "os_upgrade": "перезагрузка сервера" if data.get("action") == "reboot" else "обновления системы",
@@ -660,6 +661,8 @@ def request_details(item):
             else "и перестанет работать. База, файлы, копии и переменные останутся.")]
     if kind == "restart":
         return [f"Приложение {data['app']} перезапустится, код и данные не изменятся."]
+    if kind == "restart_part":
+        return [f"Служба {data['part']} приложения {data['app']} перезапустится, остальные продолжат работать. Код и данные не изменятся."]
     if kind == "os_upgrade":
         return ["Сервер перезагрузится, приложения ненадолго станут недоступны." if data["action"] == "reboot"
                 else "Поставятся обновления пакетов Ubuntu."]

@@ -442,6 +442,7 @@ settle() {
 	app_rm "$STAGE"
 	clean_work
 	((rc == 0)) || return 1
+	rm -f "$APP_DIR/shared/held"
 	unfinished_done
 }
 

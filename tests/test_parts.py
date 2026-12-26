@@ -401,6 +401,9 @@ class StateTest(unittest.TestCase):
         self.assertEqual([row[:2] for row in parts.trouble(saved, both, NOW)], [("bot", "down")], "панель базы — тоже не приложение")
         del saved["services"]["adminer"]
         self.assertEqual([row[:2] for row in parts.trouble(saved, [container("bot", Status="exited", ExitCode=0), redis], NOW)], [("bot", "down")])
+        young = container("redis", Status="running", Running=True, StartedAt="2026-12-25T11:59:59Z")
+        for only, want in (("redis", [("redis", "new")]), ("bot", [("bot", "down")])):
+            self.assertEqual([row[:2] for row in parts.trouble(saved, [container("bot", Status="exited", ExitCode=0), young], NOW, only)], want, "спросили об одной службе")
         self.assertEqual(parts.trouble(saved, [container("bot", Status="running", Running=True), redis], NOW), [])
         early = container("bot", Status="running", Running=True)
         early["State"]["StartedAt"] = "2026-12-25T11:59:40Z"
@@ -684,6 +687,9 @@ elif args[:2] == ["volume", "rm"]:
     for name in args[2:]: shutil.rmtree(path("volumes", name), ignore_errors=True)
 elif args[:2] == ["volume", "ls"]: sys.stdout.write("".join(n + "\n" for n in os.listdir(path("volumes")) if os.path.exists(path("fresh", n)) or "--filter" not in args))
 elif args[0] == "create": sys.exit(0 if "-v" in args else 1)
+elif args[0] == "exec":
+    if args[1] != read("nginx"): sys.exit('exec: "nginx": executable file not found')
+    if read("nginx.error"): sys.exit("nginx: " + read("nginx.error"))
 elif args[0] == "inspect" and "FailingStreak" in " ".join(args): print("db " + read("rested"))
 elif args[0] == "inspect" and "-f" in args: print("172.18.0.2 ")
 elif args[0] == "inspect": print(json.dumps([service(cid) for cid in args[1:]]))
@@ -743,6 +749,8 @@ secrets; base_images; prepare_release "$T/src"; parts_secrets; build; parts_pull
 RECOVER = f"""source <(sed 's/^main .*//; s#$(dirname "$0")#{os.path.abspath(RECIPES)}#' "{os.path.abspath(RECIPES)}/app-data.sh"); APPS_ROOT=$T/apps NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T
 WORK=$T/work STAGE=$T/none; clean_work() {{ rm -rf "$T/work"; }}; eval "$STUBS"; [[ ! -e $UNFINISHED_DIR/shop ]] || settle"""
 RESTART = 'source "$T/deploy.sh"\nAPPS_ROOT=$T/apps NAME=shop APP_NAME=shop APP_DIR=$T/apps/shop PARTS_RUN=$T PARTS_WAIT=4 PARTS_GRACE=1; id() { echo 0; }\nparts_restart shop'
+
+ONE = RESTART.replace("parts_restart shop", 'eval "$STUBS"; parts_restart_one shop "$SERVICE"')
 
 
 def server():
@@ -1497,6 +1505,176 @@ cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\
         self.publish("r2", -signal.SIGKILL, STUBS="parts_up() { kill -KILL $$; }")
         self.run_sh(RESTART)
         self.works_on("r1")
+
+    def one(self, service, code=0, **env):
+        return self.run_sh(ONE, code, SERVICE=service, **env)
+
+    def test_restart_of_one_service_is_killed(self):
+        """Служба по просьбе Docker вышла с кодом 0 и ждёт замены, а заменить её уже некому: это делает служба возврата."""
+        self.compose({**COMPOSE, "services": {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py"}}})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.one("worker", -signal.SIGKILL, STUBS="parts_up() { kill -KILL $$; }")
+        self.assertEqual(self.journal(), "phase=start")
+        state = json.loads(self.read("fake/svc/worker"))
+        state["State"].update(Status="exited", Running=False)
+        self.write("fake/svc/worker", json.dumps(state))
+        self.run_sh(RECOVER)
+        self.assertTrue(json.loads(self.read("fake/svc/worker"))["State"]["Running"])
+        self.assertEqual((self.journal(), os.path.exists(os.path.join(self.app, "shared/held"))), ("", False))
+
+    def test_restart_of_one_service_is_refused(self):
+        """Службу остановили, а новый контейнер не создался. Закончившей работу она от этого не стала, и другая служба отметку об этом не снимает."""
+        self.compose({**COMPOSE, "services": {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py"}}})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        state = json.loads(self.read("fake/svc/worker"))
+        state["State"].update(Status="exited", Running=False)
+        self.write("stopped", json.dumps(state))
+        self.one("worker", 1, STUBS='parts_up() { : >"$WORK/up.log"; cp "$T/stopped" "$FAKE/svc/worker"; return 1; }')
+        self.one("web")
+        self.run_sh(RESTART)
+        self.assertTrue(json.loads(self.read("fake/svc/worker"))["State"]["Running"])
+
+    def test_seed_ended_before_a_refused_restart(self):
+        """Начальные данные вставились уже после публикации. Перезапуск одной службы не удался, а следующий перезапуск вставил бы их ещё раз."""
+        self.compose({**COMPOSE, "services": {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py"}, "job": {"build": ".", "command": "python job.py", "restart": "no"}}})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        job = json.loads(self.read("fake/svc/job"))
+        job["State"].update(Status="exited", Running=False)
+        self.write("fake/svc/job", json.dumps(job))
+        self.one("worker", 1, STUBS='parts_up() { : >"$WORK/up.log"; return 1; }')
+        self.run_sh(RESTART)
+        self.assertEqual(json.loads(self.read("apps/shop/shared/parts.json"))["done"], ["job"])
+        self.assertFalse(json.loads(self.read("fake/svc/job"))["State"]["Running"])
+
+    def test_restart_of_one_service(self):
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("apps/shop/shared/panel.env", "TOKEN=novoe-znachenie\n")
+        self.write("fake/calls", "")
+        before = self.read("apps/shop/compose.yml")
+        self.one("worker")
+        ups = [line for line in self.read("fake/calls").splitlines() if " up " in line]
+        self.assertEqual(len(ups), 1)
+        self.assertRegex(ups[0], r" up -d --pull never --force-recreate --no-deps worker --remove-orphans$")
+        self.assertRegex(self.read("fake/calls"), r"(?m)^ps -aq .*service=worker$", "незапустившиеся контейнеры других служб не убираем")
+        self.assertEqual(self.read("apps/shop/compose.yml"), before, "переменные и настройки прежние")
+        self.works_on("r1")
+
+    def change(self, service, **state):
+        file = f"fake/svc/{service}"
+        found = json.loads(self.read(file))
+        found["State"].update(state)
+        self.write(file, json.dumps(found))
+
+    def test_restart_of_a_service_that_finished_itself(self):
+        """Обычный перезапуск её не поднимает, а здесь попросили именно о ней: дальше она снова обязана работать."""
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.change("worker", Status="exited", Running=False, ExitCode=0)
+        self.run_sh(RESTART)
+        done = lambda: json.loads(self.read("apps/shop/shared/parts.json"))["done"]
+        self.assertIn("worker", done())
+        self.one("worker")
+        self.assertNotIn("worker", done())
+        self.assertTrue(json.loads(self.read("fake/svc/worker"))["State"]["Running"])
+
+    def test_restart_of_one_service_keeps_others_expected(self):
+        """Приложение остановили руками и подняли один сайт: о worker это ничего не говорит."""
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        for name in ("web", "worker"):
+            self.change(name, Status="exited", Running=False, ExitCode=0)
+        self.one("web")
+        self.assertEqual(json.loads(self.read("apps/shop/shared/parts.json"))["done"], [])
+
+    def test_nginx_learns_the_new_address(self):
+        """Главная страница отвечает и со старым адресом, поэтому ждать, пока сайт замолчит, нельзя."""
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("fake/nginx", "shop_web")
+        moved = 'parts_running() { printf "db\\nweb\\nworker\\n"; }; part_address() { if [[ -e $T/moved ]]; then echo 172.18.0.3; else : >"$T/moved"; echo 172.18.0.2; fi; }'
+        self.write("fake/calls", "")
+        out = self.one("db", STUBS=moved)
+        self.assertIn("адрес службы db сменился: nginx в службе web перечитал настройки", out)
+        self.assertNotIn("в службе worker", out)
+        self.assertNotIn("exec shop_db", self.read("fake/calls"))
+        self.write("fake/calls", "")
+        self.one("db", STUBS=moved)
+        self.assertNotIn("exec ", self.read("fake/calls"), "адрес прежний")
+        os.remove(os.path.join(self.t, "moved"))
+        self.write("fake/nginx.error", '[emerg] host not found in upstream "mail"')
+        self.assertIn('nginx в службе web не перечитал настройки: [emerg] host not found in upstream "mail"', self.one("db", STUBS=moved))
+        os.remove(os.path.join(self.t, "moved"))
+        self.one("db", STUBS=moved + "; parts_running() { return 1; }")
+
+    def test_restart_of_one_service_is_refused(self):
+        services = {**COMPOSE["services"], "seed": {"build": ".", "command": "python seed.py", "restart": "no"}}
+        self.compose({**COMPOSE, "services": services})
+        self.write("fake/finish", "seed")
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        runs = self.read("fake/runs")
+        self.assertIn("служба seed разовая", self.one("seed", 1))
+        for name in ("nothing", "we", "."):
+            self.assertIn("нет службы", self.one(name, 1))
+        for file in ("switching", "moved-out"):
+            self.write(f"apps/shop/shared/{file}", "")
+            self.assertIn("ещё не вернулось в работу", self.one("web", 1))
+            os.remove(os.path.join(self.app, "shared", file))
+        journal = "/var/lib/airlok/unfinished/shop"
+        for text in ("phase=start", "phase=publish\nprev=r1", "phase=paused\ncontainers=x\nnext=publish\nprev=r1", "kind=volumes\nphase=unpacking"):
+            os.makedirs(os.path.dirname(journal), exist_ok=True)
+            with open(journal, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+            self.assertIn("ещё не вернулось в работу", self.one("web", 1), text)
+            os.unlink(journal)
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("parts_wait", "kill -KILL $$"))
+        self.write("fake/calls", "")
+        self.assertIn("Перезапустите его целиком", self.one("web", 1))
+        self.assertNotIn(" up ", self.read("fake/calls"))
+        self.assertEqual(self.read("fake/runs"), runs + "seed\n", "разовую запускала только публикация")
+
+    def test_restart_of_one_service_did_not_help(self):
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"},
+                    "mail": {"build": ".", "command": "python mail.py", "restart": "always"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("fake/bad", "worker :r1.\n")
+        self.assertIn("Ошибка: служба worker: остановилась с кодом 1 и перезапускается по кругу\n", self.one("worker", 1))
+        self.one("mail")
+        self.assertIn("Docker не создал контейнер службы mail заново: No such image", self.one("mail", 1, STUBS='parts_compose_up() { echo "No such image" >"$WORK/up.log"; return 1; }'))
+        self.change("mail", Status="exited", Running=False, ExitCode=3)
+        self.assertIn("заново: No such image", self.one("mail", 1, STUBS='parts_compose_up() { echo "No such image" >"$WORK/up.log"; return 1; }'), "прежний контейнер лежал и до того")
+        self.assertIn("что стало со службой mail, узнать не удалось", self.one("mail", 1, STUBS="part_trouble() { return 1; }"))
+        self.assertIn("не успела запуститься", self.one("mail", 1, STUBS='part_trouble() { printf "mail\\tnew\\tтолько что запустилась\\n"; }'))
+
+    def test_site_after_the_restart_of_another_service(self):
+        """Прокси запомнил прежний адрес службы и отвечает 502: перезапускаем и его. Если сайт не отвечал и до того, служба ни при чём."""
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        lost = 'curl() { [[ -e $T/lost ]] && echo 502 || echo 200; }; parts_compose_up() { [[ ${*: -2:1} == "$KEEPS" ]] && rm -f "$T/lost" || : >"$T/lost"; }'
+        out = self.one("db", STUBS=lost, KEEPS="web")
+        self.assertIn("сайт после этого не отвечает (код 502): перезапускаем и службу web", out)
+        self.assertNotIn("перезапускаем и", self.one("db", STUBS=lost, KEEPS="db"))
+        self.assertIn("перезапуск службы web не помог. Перезапустите приложение целиком", self.one("db", 1, STUBS=lost, KEEPS=""))
+        self.assertNotIn("перезапускаем и", self.one("db", STUBS=lost, KEEPS=""))
+        self.assertIn("служба web запустилась, но сайт не отвечает (код 502)", self.one("web", 1, STUBS=lost, KEEPS=""))
+
+    def test_site_that_answered_at_the_very_end(self):
+        """Сайт открылся на последней проверке: перезапуск удался."""
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.one("web", STUBS='sleep() { SECONDS=$((SECONDS + 2)); }; site_answers() { LAST_HEALTH_CODE=000; echo x >>"$T/asked"; (($(wc -l <"$T/asked") > 2)); }')
 
     def test_app_built_another_way_stays(self):
         os.makedirs(os.path.join(self.app, "shared/data"))

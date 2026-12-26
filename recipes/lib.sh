@@ -852,11 +852,12 @@ replace_file() {
 	return 1
 }
 
-# drop_unstarted ИМЯ — убрать контейнеры, которые не запустились: был занят порт, не поднялась сеть. Со второй попытки Docker запустил бы такой контейнер
+# drop_unstarted ИМЯ [СЛУЖБА] — убрать контейнеры, которые не запустились: был занят порт, не поднялась сеть. Со второй попытки Docker запустил бы такой контейнер
 # без сети: он «работает», а сайт не отвечает.
 drop_unstarted() {
-	local ids=()
-	mapfile -t ids < <(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.project.working_dir=$APPS_ROOT/$1" 2>/dev/null |
+	local ids=() only=()
+	[[ -z ${2:-} ]] || only=(--filter "label=com.docker.compose.service=$2")
+	mapfile -t ids < <(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.project.working_dir=$APPS_ROOT/$1" "${only[@]}" 2>/dev/null |
 		xargs -r docker inspect -f '{{if and (not .State.Running) .State.Error}}{{.Id}}{{end}}' 2>/dev/null | awk NF)
 	((${#ids[@]} == 0)) || docker rm -f "${ids[@]}" >/dev/null 2>&1 || true
 }

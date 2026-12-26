@@ -544,6 +544,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(got[0], (f"/agent/v1/approvals/{reboot}", "Bearer airlok_srv_x", "approved"))
         self.assertEqual([answer for _, _, answer in got], ["approved"] * 3 + ["denied"] * 5, "отозваны и разрешения, которые не пригодились")
 
+    def test_question_about_one_service(self):
+        self.enable("owner/shop", profile="confirm")
+        self.ctl("policy", "set", "restart", "ask")
+        number = self.ask_server("restart_part", "shop", "worker")
+        self.says("перезапуск службы worker в shop", self.ctl("approvals"))
+        text, code = self.terminal(("да или нет", "да\n"), args=("approve", number))
+        self.assertEqual(code, 0, text)
+        self.says("Служба worker приложения shop перезапустится, остальные продолжат работать", text)
+
     def test_answer_counts_without_the_dashboard(self):
         self.enable("owner/shop", profile="confirm")
         with open(self.root + "/etc/airlok/dashboard.env", "w") as f:

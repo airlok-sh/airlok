@@ -582,6 +582,13 @@ wait_long
         self.assertEqual(bodies[0]["status"], "failed")
         self.assertIn("прервано", bodies[0]["message"])
 
+    def test_restart_of_one_service(self):
+        stubs = 'RECIPES_DIR=$T; ln -sf $T/recipe.sh $T/app-restart.sh\n'
+        posts, bodies, out = self.run_agent({"id": CID, "kind": "restart_part", "restart_part": {"app": "shop", "part": "worker"}}, stubs,
+                                            'echo "$*" >"$(dirname "$0")/args"\n: >"$(dirname "$0")/started"\nexec sleep 30\n')
+        self.assertEqual((posts, bodies[0]["status"]), ([f"/agent/v1/commands/{CID}/result"], "failed"), out)
+        self.assertEqual(lines(os.path.join(self.t, "args")), ["shop worker"])
+
     def test_deploy_interrupted_once_and_no_stray_sleep(self):
         stubs = 'ln -sf $T/recipe.sh $T/github-deploy.sh\nSTOP_GRACE=37\n'
         recipe = ': >"$(dirname "$0")/started"\ntrap "sleep 0.5; exit 1" TERM\nsleep 30 & wait\n'

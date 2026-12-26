@@ -2,8 +2,9 @@
 # Перезапуск выкаченного приложения без сборки: та же версия, контейнер создаётся заново и
 # перечитывает переменные окружения.
 #
-#   app-restart.sh ИМЯ
+#   app-restart.sh ИМЯ [СЛУЖБА]
 #
+# СЛУЖБА — только одна служба приложения из compose; переменные при этом остаются прежними.
 # Агент передаёт в AIRLOK_PANEL_ENV расшифрованные переменные из дашборда: ими заменяется
 # shared/panel.env, как при выкатке. Переменные, встроенные в код при сборке, так не меняются.
 
@@ -50,20 +51,29 @@ restart_finished() {
 
 main() {
 	need_root
-	local name=${1:-} port="" path release where
+	local name=${1:-} part=${2:-} port="" path release where
 	[[ $name =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "некорректное имя приложения: ${name}"
+	[[ -z $part || $part =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || die "некорректное имя службы: ${part}"
 	# shellcheck disable=SC2034 # NAME читает lib.sh
 	APP_DIR=$APPS_ROOT/$name NAME=$name
 	[[ -f $APP_DIR/compose.yml && -L $APP_DIR/current ]] || die "приложение ${name} на этом сервере ещё не публиковали"
+	[[ -z $part ]] || has_parts || die "приложение ${name} запущено не из compose, и отдельных служб у него нет: перезапустите его целиком"
 	# Своей службой systemd: остановка агента между остановкой старого контейнера и запуском нового
 	# оставила бы приложение лежать. Перезапуск короткий, и его всегда доводим до конца.
 	RESTART_UNIT=airlok-restart-$name
-	detach "$RESTART_UNIT" true "$RECIPES_DIR/app-restart.sh" "$name" || true
+	detach "$RESTART_UNIT" true "$RECIPES_DIR/app-restart.sh" "$name" ${part:+"$part"} || true
 
 	# Та же блокировка, что у выкатки: перезапуск не пересечётся с ней, а проверка
 	# доступности не примет его за простой.
 	app_lock "$name" restart 60 300 || die "$(app_lock_reason "$name"): перезапустите после этого"
 	trap 'restart_finished $?' EXIT
+
+	if [[ -n $part ]]; then
+		step "Перезапуск службы ${part} приложения ${name}"
+		parts_restart_one "$name" "$part"
+		printf '\n%sГотово:%s служба %s перезапущена\n' "$C_B" "$C_0" "$part"
+		return
+	fi
 
 	# Файла может уже не быть: агент остановился, пока служба перезапуска ждала замка.
 	if [[ -n ${AIRLOK_PANEL_ENV:-} && -r $AIRLOK_PANEL_ENV ]]; then

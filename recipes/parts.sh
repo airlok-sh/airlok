@@ -436,13 +436,15 @@ parts_noted() {
 	printf '%s\n%s\n' "$daemon" "$now" >"$APP_DIR/shared/running" || true
 }
 
-# parts_settled — записать в parts.json, какие службы своё уже сделали: ни откат, ни перезапуск их не повторят. Видно это по контейнерам, но пока есть
-# shared/switching, судить по ним нельзя: смену версии оборвали, и службы остановили мы сами, или они от другой версии.
+# parts_settled — записать в parts.json, какие службы своё уже сделали: ни откат, ни перезапуск их не повторят. Видно это по контейнерам, но не всегда:
+# - shared/switching — смену версии оборвали, и контейнеры могут быть от другой. Пока она есть, нельзя и восстанавливать данные;
+# - shared/held и moved-out — службы остановили мы сами, для перезапуска или переезда: бот, которому велели закончить, выглядит как разовая служба,
+#   которая сделала своё. Снимает отметку запуск всего приложения.
 parts_settled() {
-	# После выгрузки для переезда стоят все: бот, которому велели закончить, выглядит как разовая служба, которая сделала своё.
+	local held=0
 	[[ ! -e $APP_DIR/shared/switching && ! -e $APP_DIR/shared/moved-out ]] || return 0
-	parts_revive
-	parts_containers | parts "done" "$APP_DIR/shared/parts.json" || true
+	if [[ -e $APP_DIR/shared/held ]]; then held=$(stat -c %Y "$APP_DIR/shared/held") || return 0; else parts_revive; fi
+	parts_containers | parts "done" "$APP_DIR/shared/parts.json" "$held" || true
 }
 
 # parts_drop_done ФАЙЛ — убрать контейнеры служб, которые при версии из этого parts.json своё уже сделали: они остались от другой версии.
@@ -504,7 +506,7 @@ parts_up() {
 	local rc=0 foreign file=${UP_FILE:-$APP_DIR/compose.yml} rested=()
 	# Лишние службы убираем, только если все контейнеры проекта наши: Docker Compose удалил бы и те, что человек поднял сам под тем же именем.
 	foreign=$(foreign_containers "$APP_NAME" "$APP_DIR") && [[ -z $foreign ]] && set -- "$@" --remove-orphans
-	drop_unstarted "$APP_NAME"
+	drop_unstarted "$APP_NAME" "${UP_ONLY:-}"
 	parts_compose_up "$file" "$@" || rc=$?
 	if ((rc)); then
 		mapfile -t rested < <(docker ps -q --filter "label=com.docker.compose.project=$APP_NAME" --filter health=unhealthy |
@@ -980,6 +982,137 @@ parts_restart() {
 	kept=$(parts_kept)
 	[[ -z $kept ]] || why+=". Если база не открывает свои файлы, их обновила неудачная публикация. Копия до неё: sudo airlokctl backup restore ${name} ${kept}. Записи после $(parts_copied_at "$kept") пропадут"
 	die "приложение не запустилось после перезапуска: ${why}"
+}
+
+# part_trouble СЛУЖБА — её строка из parts_state; пусто — работает.
+part_trouble() { parts_containers | parts state "$APP_DIR/shared/parts.json" "$1"; }
+
+# part_address СЛУЖБА — адрес её контейнера внутри приложения.
+part_address() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "${APP_NAME}_$1" 2>/dev/null || true; }
+
+# parts_reread СЛУЖБА — её адрес сменился. nginx узнаёт адреса соседей, только когда читает настройки, и ходил бы на прежний: главная страница открывалась
+# бы, а /api — нет. Перечитывает он их без простоя.
+parts_reread() {
+	local name names out
+	names=$(parts_running) || return 0
+	while IFS= read -r name; do
+		[[ -n $name && $name != "$1" ]] || continue
+		if out=$(timeout 10 docker exec "${APP_NAME}_$name" nginx -s reload </dev/null 2>&1); then
+			note "адрес службы $1 сменился: nginx в службе ${name} перечитал настройки"
+		elif [[ $out == *"nginx: ["* ]]; then
+			# Перезапускать его нельзя: с такими настройками он не запустился бы вовсе.
+			note "адрес службы $1 сменился, а nginx в службе ${name} не перечитал настройки: ${out##*nginx: }. Если часть сайта не отвечает, перезапустите приложение целиком"
+		fi
+	done <<<"$names"
+}
+
+# site_answers — сайт приложения отвечает; код ответа — в LAST_HEALTH_CODE.
+site_answers() {
+	local path
+	path=$(release_health "$RELEASE")
+	LAST_HEALTH_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${APP_PORT}${path:-/}" || true)
+	health_ok "$LAST_HEALTH_CODE" "$path"
+}
+
+# part_wait СЛУЖБА САЙТ СЕКУНДЫ — служба запустилась и не падает; САЙТ 1 — ещё и сайт отвечает. LOST=1 — служба запустилась, а сайт молчит уже столько секунд.
+part_wait() {
+	local since=$SECONDS quiet=$SECONDS
+	LOST=0
+	while ((SECONDS - since < PARTS_WAIT)); do
+		TROUBLE=$(part_trouble "$1") || return 1
+		if ((!$2)) || site_answers; then
+			quiet=$SECONDS
+			! parts_fine "$TROUBLE" || return 0
+		elif [[ -n $(parts_bad "$TROUBLE") ]]; then
+			quiet=$SECONDS
+		elif ((SECONDS - quiet >= $3)); then
+			LOST=1
+			return 1
+		fi
+		((SECONDS - since < PARTS_GRACE)) || [[ -z $(parts_bad "$TROUBLE") ]] || return 1
+		sleep 2
+	done
+	((!$2)) || site_answers || { LOST=1; return 1; }
+	parts_fine "$TROUBLE"
+}
+
+# part_renew СЛУЖБА ЛОГ — создать её контейнер заново. Оборвут, пока Docker останавливает прежний, — запустит служба возврата, а отметка не даст ей счесть
+# остановленную службу закончившей работу. Прежнюю отметку не снимаем: остальные службы могли остановить мы же.
+part_renew() {
+	local UP_ONLY=$1 rc=0 was=1
+	if [[ ! -e $APP_DIR/shared/held ]]; then
+		was=0
+		# Единица вместо времени отметки: судим только о разовых службах, остальные мог остановить человек.
+		parts_containers | parts "done" "$APP_DIR/shared/parts.json" 1 || true
+		: >"$APP_DIR/shared/held" || true
+	fi
+	unfinished_save phase=start && recover_later || true
+	parts_up "$2" --force-recreate --no-deps "$1" || rc=1
+	((rc || was)) || rm -f "$APP_DIR/shared/held"
+	unfinished_done
+	return "$rc"
+}
+
+# part_site СЛУЖБА ЛОГ — служба запустилась, а сайт после этого замолчал. Чаще всего сайт — прокси вроде nginx: адреса служб он узнаёт один раз, при своём
+# запуске, а у нового контейнера адрес бывает другим.
+part_site() {
+	[[ $1 != "$SITE_SERVICE" ]] || return 1
+	note "сайт после этого не отвечает (код ${LAST_HEALTH_CODE}): перезапускаем и службу ${SITE_SERVICE}, она могла запомнить прежний адрес службы $1"
+	part_renew "$SITE_SERVICE" "$2"
+}
+
+# parts_restart_one ИМЯ СЛУЖБА — создать контейнер одной службы заново с прежними настройками, остальные не трогать. План не пересчитываем, поэтому новые
+# переменные получает только перезапуск целиком.
+parts_restart_one() {
+	local log=$APP_DIR/shared/deploy.log service=$2 file=$APP_DIR/shared/parts.json why site=0 patience=$PARTS_GRACE failed=0 address
+	LOST=0
+	APP_NAME=$1 RELEASE=$(readlink -f "$APP_DIR/current")
+	[[ $'\n'$(parts get "$file" services)$'\n' == *$'\n'"$service"$'\n'* ]] || die "у приложения ${APP_NAME} нет службы ${service}"
+	[[ $'\n'$(parts get "$file" once)$'\n' != *$'\n'"$service"$'\n'* ]] ||
+		die "служба ${service} разовая и второй раз могла бы повторить то, что уже сделала, например вставить начальные данные. Она запускается при публикации"
+	# Служба возврата вернула бы прежние настройки, а рядом с незаконченной сменой версии её нельзя запускать вовсе.
+	[[ ! -e $APP_DIR/shared/switching && ! -e $APP_DIR/shared/moved-out && ! -e $UNFINISHED_DIR/$APP_NAME ]] && parts_consistent ||
+		die "публикация или перенос данных оборвались, и приложение ещё не вернулось в работу. Перезапустите его целиком"
+	refuse_foreign
+	parts_work
+	private_log "$log"
+	SITE_SERVICE=$(parts get "$file" site)
+	if [[ -n $SITE_SERVICE ]]; then
+		APP_PORT=$(<"$APP_DIR/shared/port")
+		[[ $service != "$SITE_SERVICE" ]] && ! site_answers || site=1
+	fi
+	[[ $service != "$SITE_SERVICE" ]] || patience=$PARTS_WAIT
+	address=$(part_address "$service")
+	part_renew "$service" "$log" || failed=1
+	((failed)) || [[ $(part_address "$service") == "$address" ]] || parts_reread "$service"
+	if ((failed)); then
+		TROUBLE=$(part_trouble "$service") || TROUBLE=""
+		tail -5 "$WORK/up.log" >&2
+	elif part_wait "$service" "$site" "$patience" || { ((LOST)) && part_site "$service" "$log" && part_wait "$service" 1 "$PARTS_WAIT"; }; then
+		if [[ $TROUBLE == *$'\t'"done"$'\t'* ]]; then
+			note "служба ${service} сделала своё и закончила работу без ошибки"
+		else
+			# Закончившую работу раньше теперь поднимут и следующий перезапуск, и откат. Остальных не пересчитываем: приложение мог остановить человек.
+			parts undone "$file" "$service" || true
+		fi
+		return 0
+	fi
+	if ((failed)) && [[ $TROUBLE != *"Docker не запустил"* ]]; then
+		# В TROUBLE сейчас прежний контейнер, и о причине отказа он не говорит.
+		why="Docker не создал контейнер службы ${service} заново: $(tail -1 "$WORK/up.log")"
+	elif [[ -n $(parts_bad "$TROUBLE") || $TROUBLE == *$'\t'flaps$'\t'* ]]; then
+		why=$(parts_why "$log") || why="служба ${service} не работает, причину смотрите в $log на сервере"
+	elif ((LOST)) && [[ $service == "$SITE_SERVICE" ]]; then
+		why="служба ${service} запустилась, но сайт не отвечает (код ${LAST_HEALTH_CODE}). Подробности $(app_tail "$log" "$service")"
+	elif ((LOST)); then
+		why="служба ${service} перезапущена, но сайт после этого не отвечает (код ${LAST_HEALTH_CODE}), и перезапуск службы ${SITE_SERVICE} не помог. Перезапустите приложение целиком"
+	elif [[ $TROUBLE == *$'\t'new$'\t'* ]]; then
+		why="служба ${service} не успела запуститься за $((PARTS_WAIT / 60)) минут. Подробности $(app_tail "$log" "$service")"
+	else
+		why="что стало со службой ${service}, узнать не удалось. Подробности $(app_tail "$log" "$service")"
+	fi
+	# В дашборде причину показывают рядом со службой, без журнала.
+	die "${why%. Подробности в логе выше}"
 }
 
 # parts_clean — папки зависимостей и файлы секретов, которых не знает ни эта версия, ни та, к которой можно откатиться.

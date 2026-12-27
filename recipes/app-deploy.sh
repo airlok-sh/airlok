@@ -1494,16 +1494,17 @@ code_covered() {
 	[[ -z $(python3 "$RECIPES_DIR/runset.py" code "$dir" "$path" null "$workdir") ]] || echo "$path"
 }
 
-# run_told КОД — рассказ о запуске для агента. Публикация не удалась, а прежняя версия работает — действуют её настройки. Удачной могло ещё и не
-# быть: чей остался контейнер, видно по compose.yml.
+# run_told КОД — рассказ о запуске: агенту в файл, а дашборду — в RUN_TOLD, с событием о публикации: её могли сделать и на самом сервере.
+# Публикация не удалась, а прежняя версия работает — действуют её настройки. Удачной могло ещё и не быть: чей остался контейнер, видно по compose.yml.
 run_told() {
 	local shared=$APP_DIR/shared
-	[[ -n ${AIRLOK_RUN_FILE:-} && -n ${RUN_REPORT:-} ]] || return 0
+	RUN_TOLD=""
+	[[ -n ${RUN_REPORT:-} ]] || return 0
+	RUN_TOLD=$RUN_REPORT
 	if (($1)) && { [[ -L $APP_DIR/current ]] || { [[ $APP_STACK != compose && -s $APP_DIR/compose.yml ]] && { ((!${COMPOSE_NEW:-0})) || cmp -s "$APP_DIR/compose.yml" "$shared/compose.prev.yml"; }; }; }; then
-		python3 "$RECIPES_DIR/runset.py" failed "$APP_DIR/shared/run.json" "$RUN_REPORT" "$RUN_VOLUMES" "$APP_DIR/compose.yml" "${RUN_COVERS:-}" >"$AIRLOK_RUN_FILE" || true
-	else
-		printf '%s\n' "$RUN_REPORT" >"$AIRLOK_RUN_FILE" || true
+		RUN_TOLD=$(python3 "$RECIPES_DIR/runset.py" failed "$APP_DIR/shared/run.json" "$RUN_REPORT" "$RUN_VOLUMES" "$APP_DIR/compose.yml" "${RUN_COVERS:-}") || RUN_TOLD=""
 	fi
+	[[ -z ${AIRLOK_RUN_FILE:-} ]] || printf '%s\n' "$RUN_TOLD" >"$AIRLOK_RUN_FILE" || true
 }
 
 # app_container — контейнер приложения. По меткам, а не по compose.yml: тот мог остаться от оборванной публикации.
@@ -2350,7 +2351,7 @@ deploy_finished() {
 	fi
 	# Выкатка, упавшая до создания релиза (например, уже идёт другая), id ещё не имеет. Домен —
 	# только у успешной: после неудачи nginx остался на прежнем адресе.
-	report_deploy "$APP_NAME" "$domain" "${version:-unknown}" "${AIRLOK_RELEASE_TITLE:-}" "$status" "$took" "${DIE_MSG:-}"
+	report_deploy "$APP_NAME" "$domain" "${version:-unknown}" "${AIRLOK_RELEASE_TITLE:-}" "$status" "$took" "${DIE_MSG:-}" "$RUN_TOLD"
 	job_outcome "$PUBLISH_UNIT" "$outcome" "${DIE_MSG:-}"
 }
 

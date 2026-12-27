@@ -498,13 +498,13 @@ def event(kind, app, domain, payload):
         "type": kind, "app": app, "domain": domain, kind: payload}))
 '
 
-# report_deploy ПРИЛОЖЕНИЕ ДОМЕН РЕЛИЗ ЗАГОЛОВОК СТАТУС СЕКУНДЫ СООБЩЕНИЕ
+# report_deploy ПРИЛОЖЕНИЕ ДОМЕН РЕЛИЗ ЗАГОЛОВОК СТАТУС СЕКУНДЫ СООБЩЕНИЕ [РАССКАЗ О ЗАПУСКЕ]
 report_deploy() {
 	[[ -r $DASHBOARD_CONF ]] || return 0
 	report_event "$(python3 -I -c "$EVENT_PY"'
-app, domain, release, title, status, took, message = sys.argv[1:]
+app, domain, release, title, status, took, message, *run = sys.argv[1:]
 event("deploy", app, domain, {"release": release[:64], "title": title[:500], "status": status,
-    "duration_sec": int(took), "message": message[:2000]})
+    "duration_sec": int(took), "message": message[:2000], **({"run": json.loads(run[0])} if any(run) else {})})
 ' "$@")"
 }
 

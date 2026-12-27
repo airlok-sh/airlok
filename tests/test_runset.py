@@ -413,5 +413,43 @@ RECIPES_DIR=$1 RUN=$2 DATA_ENABLED=0 APP_STACK=docker RUN_IMAGE=x APP_NAME=shop;
             self.assertEqual("данные из /app/data в копии не попадают, а записать их туда" in done.stdout, said, done.stdout)
 
 
+class RunToldTest(unittest.TestCase):
+    """app-deploy.sh и lib.sh: рассказ о запуске уходит и с событием, иначе о публикации на самом сервере дашборд не узнал бы."""
+
+    def tell(self, code, *, works=None, run_file=""):
+        with open(os.path.join(RECIPES, "app-deploy.sh"), encoding="utf-8") as f:
+            told = re.search(r"^run_told\(\) \{.*?^\}", f.read(), re.S | re.M).group()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "shared"))
+            with open(os.path.join(tmp, "compose.yml"), "w", encoding="utf-8") as f:
+                f.write(COMPOSE)
+            if works is not None:
+                os.symlink(tmp, os.path.join(tmp, "current"))
+                with open(os.path.join(tmp, "shared", "run.json"), "w", encoding="utf-8") as f:
+                    json.dump(works, f)
+            script = f"""source "$1/lib.sh"; RECIPES_DIR=$1 APP_DIR=$2 APP_STACK=docker COMPOSE_NEW=1 RUN_VOLUMES="" RUN_REPORT=$3 AIRLOK_RUN_FILE=${{4:+$2/$4}}
+{told}
+DASHBOARD_CONF=/dev/null; report_event() {{ printf "%s\\n" "$1"; }}
+run_told {code}; report_deploy shop "" 1 "Заголовок" success 5 "" "$RUN_TOLD"; [[ -z $4 ]] || cat "$2/$4"
+"""
+            report = json.dumps({"build": "docker", "port": 9, "settings": {"port": 9}, "file": {}})
+            done = subprocess.run(["bash", "-c", script, "bash", RECIPES, tmp, report, run_file], capture_output=True, text=True)
+        event, *rest = map(json.loads, done.stdout.splitlines())
+        return event["deploy"]["run"], rest
+
+    def test_success(self):
+        run, _ = self.tell(0, works={"build": "docker", "port": 1, "settings": {}})
+        self.assertEqual(run, {"build": "docker", "port": 9, "settings": {"port": 9}, "file": {}})
+
+    def test_failure_keeps_what_works(self):
+        run, _ = self.tell(1, works={"build": "docker", "port": 1, "settings": {}})
+        self.assertEqual((run["port"], run["settings"]), (1, {}))
+
+    def test_agent_gets_the_same(self):
+        run, (told,) = self.tell(1, run_file="run")
+        self.assertEqual(run, told)
+        self.assertEqual(run["port"], 9, "прежней версии нет — рассказываем о неудачной")
+
+
 if __name__ == "__main__":
     unittest.main()

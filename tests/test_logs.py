@@ -45,6 +45,25 @@ class ParseTest(unittest.TestCase):
 
 
 class BufferTest(unittest.TestCase):
+    def test_mask_lifetime(self):
+        buf = logs.Buffer()
+        with mock.patch.object(logs, "Mask", wraps=logs.Mask) as create:
+            first = buf.mask("shop")
+            first.add_container("c1", ["TOKEN=old-secret-1234"])
+            buf.add("shop", "t", "stdout", "old-secret-1234")
+            self.assertEqual(buf.take_batch()[0]["line"], "[скрыто]")
+            create.assert_called_once_with("shop")
+            buf.keep(set(), {"shop"})
+            self.assertIs(buf.mask("shop"), first)
+            buf.keep(set())
+            self.assertFalse(buf.masks)
+            self.assertFalse(buf.tokens)
+            fresh = buf.mask("shop")
+            self.assertIsNot(fresh, first)
+            fresh.add_container("c2", ["TOKEN=new-secret-1234"])
+            buf.add("shop", "t", "stdout", "new-secret-1234")
+            self.assertEqual(buf.take_batch()[0]["line"], "[скрыто]")
+
     def test_secrets_are_hidden_before_cutting(self):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, "shop", "shared"))

@@ -113,7 +113,9 @@ class Buffer:
 
     def mask(self, app):
         with self.lock:
-            return self.masks.setdefault(app, Mask(app))
+            if app not in self.masks:
+                self.masks[app] = Mask(app)
+            return self.masks[app]
 
     @staticmethod
     def weight(e):
@@ -156,12 +158,15 @@ class Buffer:
         with self.lock:
             return len(self.items)
 
-    def keep(self, apps):
+    def keep(self, apps, reading=frozenset()):
         """Человек закрыл логи: прочитанное, но не отправленное, тоже не уходит."""
         with self.lock:
             self.items = collections.deque(e for e in self.items if e["app"] in apps)
             self.size = sum(self.weight(e) for e in self.items)
-            for counter in (self.skipped, self.lost):
+            # При сбое docker ps читатели ещё работают и нуждаются в масках контейнеров.
+            for app in self.masks.keys() - apps - reading:
+                del self.masks[app]
+            for counter in (self.skipped, self.lost, self.tokens):
                 for app in counter.keys() - apps:
                     del counter[app]
 
@@ -247,6 +252,9 @@ class Follower:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
+        for thread in self.threads:
+            thread.join()
 
 
 def running_containers():
@@ -463,6 +471,8 @@ def main():
             if running is not None:
                 reconcile(apps, running, followers, positions, start, time.time_ns() if apps_known else None)
             if apps_known:
+                if window is None:
+                    buf.keep(apps, {f.app for f in followers.values()})
                 drain_spool(apps, buf, window=window)
             next_scan = now + scan_every(apps, apps_known)
         if now >= next_save:
@@ -473,7 +483,7 @@ def main():
             next_save = now + SAVE_EVERY
         if now >= next_send:
             if window is not None:
-                buf.keep(apps)
+                buf.keep(apps, {f.app for f in followers.values()})
             batch = buf.take_batch()
             code, data = dash.post(batch)
             parsed = parse_response(data) if 200 <= code < 300 else None

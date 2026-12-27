@@ -28,6 +28,18 @@ def ask_many(n):
             approvals.permit("restart", [f"app-{os.getpid()}-{i}"])
 
 
+class DeliveryTest(unittest.TestCase):
+    def test_retry_server_error_only(self):
+        with mock.patch.object(approvals, "dashboard", return_value=("https://example.test", "test")), \
+                mock.patch.object(approvals.time, "sleep"), mock.patch.object(approvals.urllib.request, "urlopen") as send:
+            for status, calls in ((500, 2), (404, 1)):
+                send.reset_mock()
+                send.side_effect = [approvals.urllib.error.HTTPError("", status, "", {}, None), io.BytesIO(b'{"started":true}')]
+                result = approvals.report("approved", {"number": 7, "kind": "restart"})
+                self.assertEqual(send.call_count, calls)
+                self.assertEqual(result, {"started": True} if status == 500 else {})
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

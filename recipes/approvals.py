@@ -301,13 +301,19 @@ def report(state, *found):
             continue
         call = urllib.request.Request(f"{url}/agent/v1/approvals/{item['number']}", data=json.dumps({"answer": state}).encode(), method="POST",
                                       headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(call, timeout=10) as answered:
-                reply = json.loads(answered.read(65536))
-        except urllib.error.HTTPError:
-            reply = {}
-        except (OSError, ValueError):
-            return {}
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(call, timeout=10) as answered:
+                    reply = json.loads(answered.read(65536))
+                break
+            except urllib.error.HTTPError as error:
+                reply = {}
+                error.close()
+                if error.code < 500 or attempt:
+                    break
+                time.sleep(0.5)
+            except (OSError, ValueError):
+                return {}
     return reply if isinstance(reply, dict) else {}
 
 

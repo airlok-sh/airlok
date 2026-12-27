@@ -196,6 +196,14 @@ class ServerTest(unittest.TestCase):
             if not line.lstrip().startswith(("sudo ", "$ sudo ")) and any(len(word) < 40 for word in line.split()):
                 self.assertLessEqual(len(line), 60, line)
 
+    def test_root_programs_are_found_after_plain_su(self):
+        """После su без дефиса в PATH нет /usr/sbin, а nginx лежит там."""
+        self.script(os.path.join(self.bin, "nginx"), f'#!/bin/bash\necho "$PATH" >"{self.root}/path"\n')
+        subprocess.run([sys.executable, os.path.join(self.recipes, "airlokctl.py"), "doctor"], env={**self.env, "PATH": f"{self.bin}:/usr/bin:/bin"},
+                       capture_output=True, timeout=60)
+        with open(self.root + "/path", encoding="utf-8") as f:
+            self.assertIn("/usr/sbin", f.read().strip().split(":"))
+
     def test_views_fit_the_screen_and_have_json(self):
         for name, profile in (("обычный", None), ("закрытый", "closed"), ("с подтверждением", "confirm")):
             if profile:

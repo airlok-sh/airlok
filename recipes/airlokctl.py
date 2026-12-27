@@ -673,7 +673,7 @@ def request_details(item):
         return [f"Служба {data['part']} приложения {data['app']} перезапустится, остальные продолжат работать. Код и данные не изменятся."]
     if kind == "os_upgrade":
         return ["Сервер перезагрузится, приложения ненадолго станут недоступны." if data["action"] == "reboot"
-                else "Поставятся обновления пакетов Ubuntu."]
+                else "Поставятся обновления пакетов системы."]
     if data["login"] == "open":
         return ["На сервер снова можно будет войти по паролю, и пароль начнут подбирать боты. Без этого входят только по ключу."]
     return [f"Войти можно будет только по ключу. Останется вход пользователя {data['user']} по ключам устройств: сервер закроет пароль, "
@@ -1793,6 +1793,10 @@ def main(argv):
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     sys.stdin.reconfigure(errors="replace")
+    # После su без дефиса в Debian программ для root в PATH нет: так же, как в lib.sh.
+    path = os.environ.get("PATH", os.defpath)
+    if "/usr/sbin" not in path.split(":"):
+        os.environ["PATH"] = path + ":/usr/local/sbin:/usr/sbin:/sbin"
     in_menu = not argv and interactive()
     try:
         if in_menu and os.geteuid() == 0:

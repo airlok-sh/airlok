@@ -44,6 +44,7 @@ def func(*names, src=SRC):
 # Настоящие die и отметки install.sh; отметки идут в stdout, где их видно тесту.
 DIE = func("die", "install_mark", "die_as", src=INSTALL_SRC)
 MARKS = {"AIRLOK_INSTALL_FD": "1"}
+SYSTEMS = re.search(r'^SUPPORTED_OS=".*"\n', INSTALL_SRC, re.M).group()
 INSTALL_GIT = func("apt_reason", "apt_repair", "install_git", src=INSTALL_SRC)
 FUNC = func("apt_install", "apt_repair", "apt_reason", "apt_update", "apt_lists_fresh")
 # conf_set пишет через install -D, которого нет в BSD install на macOS.
@@ -65,6 +66,7 @@ class AptCase(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             f.write("#!/bin/bash\n")
         os.chmod(path, 0o755)
+        os.symlink("/usr/bin/env", os.path.join(self.bin, "sudo"))
 
     def fake(self, name, body):
         path = os.path.join(self.bin, name)
@@ -260,7 +262,7 @@ class AptReasonTest(unittest.TestCase):
 
 class CheckServerTest(AptCase):
     """Проверки до установки: подходит ли сервер."""
-    SHARED = ("check_os", "check_resources", "port_program", "port_owner", "port_busy", "docker_holder", "swarm_worker", "swarm_service", "apt_reason", "apt_repair",
+    SHARED = ("check_os", "os_title", "os_names", "check_resources", "port_program", "port_owner", "port_busy", "docker_holder", "swarm_worker", "swarm_service", "apt_reason", "apt_repair",
               "pkg_installed", "iptables_package", "check_firewall")
 
     def setUp(self):
@@ -286,7 +288,7 @@ class CheckServerTest(AptCase):
         funcs = func(*self.SHARED, src=INSTALL_SRC).replace("/etc/os-release", self.root + "/os-release") \
             .replace("/proc/meminfo", self.root + "/meminfo").replace("/var/lib/airlok/setup-started", self.started)
         script = 'set -euo pipefail; eval "$1"; check_os; check_resources; check_firewall; echo "$SERVER_FACTS"'
-        return subprocess.run(["bash", "-c", script, "bash", DIE + funcs], capture_output=True, text=True,
+        return subprocess.run(["bash", "-c", script, "bash", DIE + SYSTEMS + funcs], capture_output=True, text=True,
                               env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
     def refused(self, code, *parts):
@@ -309,11 +311,39 @@ class CheckServerTest(AptCase):
         out = self.check()
         self.assertEqual(out.stdout, "Ubuntu 24.04, 2000 МБ памяти, 20000 МБ на диске\n", out.stderr)
 
+    def test_debian(self):
+        self.os_release("debian", "13", "Debian GNU/Linux 13 (trixie)")
+        self.assertEqual(self.check().stdout, "Debian 13, 2000 МБ памяти, 20000 МБ на диске\n")
+        self.fake("dpkg-query", '[[ $3 != netfilter-persistent ]] || printf "ii "')
+        self.refused("preflight/iptables_rules", "netfilter-persistent")
+
+    def test_recipe_takes_the_list_from_the_installer(self):
+        line = re.search(r"^SUPPORTED_OS=.*\n", SRC, re.M).group()
+        for folder, want in ((RECIPES, SYSTEMS), ("/nonexistent/recipes", 'SUPPORTED_OS=""\n')):
+            out = subprocess.run(["bash", "-c", 'set -euo pipefail; RECIPES_DIR=$1; %secho "SUPPORTED_OS=\\"$SUPPORTED_OS\\""' % line, "bash", os.path.realpath(folder)],
+                                 capture_output=True, text=True)
+            self.assertEqual((out.returncode, out.stdout), (0, want), out.stderr)
+
+    def test_advice_without_sudo(self):
+        os.unlink(os.path.join(self.bin, "sudo"))
+        for tool in ("awk", "sed", "grep", "bash"):
+            os.symlink(shutil.which(tool), os.path.join(self.bin, tool))
+        script = 'PATH=$2; eval "$1"; die_as start/x "sudo не ответил: выполните sudo a && b | sudo tee c (sudo d). --ai-sudo и --ai-bypass, через sudo"'
+        with open(LIB, encoding="utf-8") as f:
+            colors = 'C_RED="" C_0="";' + func("die", "install_mark", "die_as", src=f.read())
+        for source in (DIE, colors):
+            out = subprocess.run([shutil.which("bash"), "-c", script, "bash", source, self.bin], capture_output=True, text=True)
+            self.assertEqual(out.stderr, "Ошибка: sudo не ответил: выполните a && b | tee c (d). --ai-sudo и --ai-bypass, через sudo\n")
+
     def test_other_system_is_named(self):
         self.os_release("debian", "12", "Debian GNU/Linux 12 (bookworm)")
-        self.refused("start/os_unsupported", "а здесь Debian GNU/Linux 12 (bookworm)", "переустановите")
+        self.refused("preflight/os_version", "Airlok ставится на Ubuntu 22.04, Ubuntu 24.04, Ubuntu 26.04 и Debian 13, а здесь Debian GNU/Linux 12 (bookworm) — в ней слишком старый Docker Compose: переустановите")
+        self.os_release("debian", "", "Debian GNU/Linux forky/sid")
+        self.refused("preflight/os_version", "а здесь Debian GNU/Linux forky/sid: переустановите")
         self.os_release("ubuntu", "20.04", "Ubuntu 20.04.6 LTS")
         self.refused("preflight/os_version", "а здесь Ubuntu 20.04.6 LTS")
+        self.os_release("ubuntu", "24.0", "Ubuntu 24.0")
+        self.refused("preflight/os_version")
         self.os_release("arch", "", "Arch Linux")
         self.refused("start/os_unsupported", "а здесь Arch Linux")
 
@@ -353,6 +383,15 @@ class CheckServerTest(AptCase):
     def test_nginx_does_not_block(self):
         self.server(ss='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1,fd=6))')
         self.assertEqual(self.check().returncode, 0)
+
+
+class TempFolderTest(AptCase):
+    def test_projects_are_not_unpacked_into_memory(self):
+        for fstype, preset, want in (("tmpfs", None, "/var/tmp"), ("", None, ""), ("tmpfs", "/own", "/own")):
+            self.fake("findmnt", "echo '%s'" % fstype)
+            env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "TMPDIR": preset or ""}
+            out = subprocess.run(["bash", "-c", 'source "$1"; echo "${TMPDIR:-}"', "bash", LIB], capture_output=True, text=True, env=env)
+            self.assertEqual(out.stdout.strip(), want, (fstype, preset, out.stderr))
 
 
 class TokenTest(AptCase):
@@ -425,8 +464,8 @@ class PreflightTest(AptCase):
         with open(os.path.join(self.root, name), "w", encoding="utf-8") as f:
             f.write(text)
 
-    def os_release(self, version):
-        self.put("os-release", 'ID=ubuntu\nVERSION_ID="%s"\n' % version)
+    def os_release(self, version, name="ubuntu"):
+        self.put("os-release", 'ID=%s\nVERSION_ID="%s"\n' % (name, version))
 
     def run_funcs(self, names, command, **env):
         funcs = func(*names).replace("/etc/os-release", self.root + "/os-release").replace("/proc/meminfo", self.root + "/meminfo") \
@@ -436,7 +475,7 @@ class PreflightTest(AptCase):
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
 
     def preflight(self, first_run="yes", **env):
-        return self.run_funcs((*CheckServerTest.SHARED, "preflight"), "FIRST_RUN=%s; preflight" % first_run, **env)
+        return self.run_funcs((*CheckServerTest.SHARED, "preflight"), SYSTEMS.strip() + "; FIRST_RUN=%s; preflight" % first_run, **env)
 
     def test_good_server(self):
         out = self.preflight()
@@ -632,7 +671,7 @@ class FirewallTest(AptCase):
         if state:
             with open(self.conf, "w") as f:
                 f.write("LETSENCRYPT=1\nFIREWALL=%s\n" % state)
-        script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4 OS_VERSION=24.04; %s firewall' % (PORTABLE_WRITE, setup)
+        script = 'source "$1"; eval "$2"; %s; SERVER_CONF=$3 FIRST_RUN=$4 SERVER_OS=ubuntu-24.04; %s firewall' % (PORTABLE_WRITE, setup)
         out = subprocess.run(["bash", "-c", script, "bash", LIB, func("firewall", "ufw_run", "docker_ports", "pkg_installed", "iptables_package"), self.conf, "yes" if first_run else "no"],
                              capture_output=True, text=True, env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -653,6 +692,12 @@ class FirewallTest(AptCase):
         self.assertEqual(calls[-3:], ["default deny incoming", "default allow outgoing", "--force enable"], "сначала разрешаем, потом включаем")
         self.assertIn("51820/udp", out.stdout)
         self.assertEqual(self.state(), "FIREWALL=airlok\n")
+
+    def test_second_firewall_is_named(self):
+        self.assertNotIn("nftables", self.run_firewall(first_run=True).stdout)
+        os.remove(self.conf)
+        self.fake("systemctl", '[[ $* == "is-enabled -q nftables" ]]')
+        self.assertIn("не перезапускайте её: она сотрёт правила ufw и Docker", self.run_firewall(first_run=True).stdout)
 
     def test_first_run_with_no_firewall_option(self):
         self.run_firewall(first_run=True, AIRLOK_FIREWALL="off")
@@ -1377,12 +1422,15 @@ class DockerPackagesTest(AptCase):
         if snap:
             open(snap_docker, "w").close()
         funcs = func("pkg_installed", "apt_candidate", "docker_packages").replace("/snap/bin/docker", snap_docker)
-        script = 'source "$1"; eval "$2"; docker_packages; echo "${DOCKER_PKGS[*]:-}|${DOCKER_NOTE}"'
+        script = 'source "$1"; eval "$2"; SERVER_OS=${SERVER_OS:-ubuntu-24.04}; docker_packages; echo "${DOCKER_PKGS[*]:-}|${DOCKER_NOTE}"'
         return subprocess.run([shutil.which("bash"), "-c", script, "bash", LIB, funcs],
                               capture_output=True, text=True, env={**os.environ, **MARKS, "PATH": self.bin, **env})
 
     def test_clean_server_gets_ubuntu_docker(self):
         self.assertEqual(self.packages().stdout, "docker.io docker-compose-v2 docker-buildx|docker\n")
+
+    def test_debian_names_packages_differently(self):
+        self.assertEqual(self.packages(SERVER_OS="debian-13").stdout, "docker.io docker-cli docker-compose docker-buildx|docker\n")
 
     def test_docker_io_keeps_getting_compose_and_buildx(self):
         self.docker()
@@ -1409,14 +1457,14 @@ class DockerPackagesTest(AptCase):
         self.assertTrue(out.stdout.endswith("docker.io docker-compose-v2 docker-buildx|docker\n"))
         self.assertIn("snap", out.stdout)
 
-    def install_packages(self, installed, state="", **env):
+    def install_packages(self, installed, state="", setup="", **env):
         self.docker()
         conf = os.path.join(os.path.dirname(self.bin), "server.env")
         with open(conf, "w") as f:
             f.write(state)
         funcs = func("pkg_installed", "apt_candidate", "docker_packages", "iptables_package", "needs_ufw", "packages").replace("/snap/bin/docker", "/nonexistent")
-        script = ('source "$1"; eval "$2"; write_if_changed() { cat >/dev/null; return 1; }; '
-                  'apt_install() { echo "apt_install $*"; }; OS_VERSION=24.04 SERVER_CONF=$3; packages')
+        script = ('source "$1"; eval "$2"; write_if_changed() { cat >/dev/null; return 1; }; ' + setup +
+                  'apt_install() { echo "apt_install $*"; }; SERVER_OS=${SERVER_OS:-ubuntu-24.04} SERVER_CONF=$3; packages')
         return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, conf], capture_output=True, text=True,
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "INSTALLED": installed, **env})
 
@@ -1428,6 +1476,17 @@ class DockerPackagesTest(AptCase):
         self.assertNotIn("apt_install", self.install_packages(everything, STATE="hi ").stdout, "замороженный пакет apt обновлять отказался бы")
         out = self.install_packages(everything.replace(" rsync", ""), STATE="hi ")
         self.assertIn("apt_install пакеты rsync\n", out.stdout, "рядом с замороженными просим только недостающее")
+
+    def test_sudo_for_advice(self):
+        everything = "docker.io docker-cli docker-compose docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync ufw nftables"
+        self.assertNotIn("apt_install", self.install_packages(everything, SERVER_OS="debian-13").stdout)
+        # sudo бывает на машине, где идут тесты: рецепт не должен его увидеть.
+        no_sudo = 'command() { [[ $* != "-v sudo" ]] && builtin command "$@"; };'
+        self.assertIn("apt_install пакеты sudo\n", self.install_packages(everything, setup=no_sudo, SERVER_OS="debian-13").stdout)
+
+    def test_ban_works_on_debian(self):
+        others = "docker.io docker-cli docker-compose docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync ufw"
+        self.assertIn("apt_install пакеты nftables\n", self.install_packages(others, SERVER_OS="debian-13").stdout)
 
     def test_ufw_is_not_forced(self):
         others = "docker.io docker-compose-v2 docker-buildx nginx fail2ban unattended-upgrades python3-yaml openssl rsync"

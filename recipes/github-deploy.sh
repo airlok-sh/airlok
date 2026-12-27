@@ -248,7 +248,7 @@ deploy() {
 		((!${#BRANCHES[@]})) || die "строгий режим: коммита ${SHA:0:12} нет в разрешённых ветках ${REPO} (${BRANCHES[*]}), публиковать его нельзя"
 		die "строгий режим: коммита ${SHA:0:12} нет ни в одной ветке ${REPO}, публиковать его нельзя"
 	fi
-	SRC=$(mktemp -d /tmp/airlok-src.XXXXXX)
+	SRC=$(mktemp -d "${TMPDIR:-/tmp}/airlok-src.XXXXXX")
 	local src=$SRC tree=$SHA
 	if [[ -n $root ]]; then
 		[[ $(git --git-dir="$GIT_DIR_PATH" cat-file -t "${SHA}:${root}" 2>/dev/null) == tree ]] ||

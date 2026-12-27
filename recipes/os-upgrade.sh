@@ -67,7 +67,7 @@ apt_failure() {
 	case $tail in
 	*"No space left"* | *"not enough free space"* | *"You don't have enough free space"*) echo "на диске кончилось место: освободите его и запустите обновление ещё раз" ;;
 	*"Could not get lock"* | *"Unable to acquire the dpkg frontend lock"*) echo "систему заняла другая установка: попробуйте ещё раз через несколько минут" ;;
-	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "серверу не удалось скачать пакеты: зеркало Ubuntu недоступно или нет сети. Попробуйте ещё раз позже" ;;
+	*"Temporary failure resolving"* | *"Failed to fetch"* | *"Could not connect"* | *"Connection timed out"*) echo "серверу не удалось скачать пакеты: зеркало с ними недоступно или нет сети. Попробуйте ещё раз позже" ;;
 	*"Cannot allocate memory"* | *"Out of memory"*) echo "установке не хватило памяти: попробуйте ещё раз, когда сервер будет меньше загружен" ;;
 	*) echo "установка не прошла, система осталась рабочей, а что успело поставиться — поставилось. Подробности: ${APT_LOG} на сервере" ;;
 	esac

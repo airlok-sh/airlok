@@ -39,6 +39,12 @@ def os_release(name="ubuntu", version="24.04", pretty="Ubuntu 24.04.3 LTS"):
     return 'PRETTY_NAME="%s"\nID=%s\nVERSION_ID="%s"\n' % (pretty, name, version)
 
 
+DEBIAN = os_release("debian", "13", "Debian GNU/Linux 13 (trixie)")
+# Список систем и функции, которые из него берут названия.
+SYSTEMS = re.search(r'^SUPPORTED_OS=.*', INSTALL, re.M).group()
+NAMES = ("os_title", "os_names")
+
+
 class ReadyServer(AccessServer):
     """Чистый сервер, к которому установка готова."""
 
@@ -185,7 +191,10 @@ class ConnectTest(FindingsTest):
             self.assertEqual(list(self.warnings(server)), [expected])
             self.assertTrue(self.last["connect"]["ready"])
         self.assertEqual(self.warnings(ReadyServer([steady], packages=["docker.io"])), {}, "поднимется сам")
-        self.assertEqual(self.warnings(ReadyServer([busy], packages=[*checkup.AIRLOK_DOCKER, *checkup.AIRLOK_PACKAGES])), {}, "ставить нечего, и Docker не обновится")
+        self.assertEqual(self.warnings(ReadyServer([busy], packages=[*checkup.AIRLOK_DOCKER["ubuntu"], *checkup.AIRLOK_PACKAGES])), {}, "ставить нечего, и Docker не обновится")
+        debian = [*checkup.AIRLOK_DOCKER["debian"], *checkup.AIRLOK_PACKAGES]
+        self.assertEqual(self.warnings(ReadyServer([busy], packages=debian, release=DEBIAN)), {}, "в Debian пакеты Docker называются иначе")
+        self.assertEqual(list(self.warnings(ReadyServer([busy], packages=debian))), ["docker_restart"])
 
         foreign = self.connect(ReadyServer(there=["/etc/nginx/nginx.conf"], texts=NGINX))
         self.assertTrue(foreign["ready"], "папку для сайтов установка заведёт сама")
@@ -267,10 +276,16 @@ class RecipesTest(FindingsTest):
         self.folder = folder.name
 
     def test_system(self):
-        for name, version in (("ubuntu", "22.04"), ("ubuntu", "24.04"), ("ubuntu", "26.04"), ("ubuntu", "20.04"), ("ubuntu", "25.10"), ("ubuntu", "28.04"), ("debian", "12"), ("almalinux", "9.7")):
+        for name, version in (("ubuntu", "22.04"), ("ubuntu", "24.04"), ("ubuntu", "26.04"), ("ubuntu", "20.04"), ("ubuntu", "25.10"), ("ubuntu", "28.04"), ("debian", "11"), ("debian", "12"), ("debian", "13"), ("debian", "14"), ("almalinux", "9.7")):
             text = os_release(name, version)
             with self.subTest(name=name, version=version):
-                self.assertEqual(self.seen(ReadyServer(release=text)), self.refusal(["check_os"], "check_os", OS_RELEASE=self.file(text)))
+                self.assertEqual(self.seen(ReadyServer(release=text)), self.refusal(["check_os", *NAMES], SYSTEMS + "; check_os", OS_RELEASE=self.file(text)))
+
+    def test_same_systems(self):
+        done = subprocess.run(["bash", "-c", "%s\n%s\nos_names" % (SYSTEMS, functions(INSTALL, *NAMES))], stdout=subprocess.PIPE, check=True)
+        self.assertEqual(done.stdout.decode().strip(), "%s и %s" % (", ".join(checkup.AIRLOK_SYSTEMS[:-1]), checkup.AIRLOK_SYSTEMS[-1]))
+        for name, packages in checkup.AIRLOK_DOCKER.items():
+            self.assertIn("DOCKER_PKGS=(%s)" % " ".join(packages), SERVER_BASE, name)
 
     def test_resources_and_ports(self):
         rows = [("0.0.0.0:80", "nginx", 1)], [("0.0.0.0:80", "caddy", 1)], [("[::]:443", "xray", 1)], [("127.0.0.1:443", "node", 1)], [("0.0.0.0:80", "", 1)]
@@ -278,25 +293,26 @@ class RecipesTest(FindingsTest):
                 (2048, 20000, False, row) for row in rows]:
             with self.subTest(memory=memory, disk=disk, started=started, sockets=sockets):
                 there = ["/var/lib/airlok/setup-started"] if started else []
-                expected = self.refusal(["check_resources", "port_program", "port_owner", "port_busy"], "check_resources", MEMINFO=self.file("MemTotal: %d kB\n" % (memory * 1024)),
-                                        DISK=str(disk), STARTED=self.file("") if started else "/nonexistent", SS=ss(*sockets).replace("tcp ", ""), OS_VERSION="24.04")
+                expected = self.refusal(["check_resources", "os_title", "port_program", "port_owner", "port_busy"], "check_resources", MEMINFO=self.file("MemTotal: %d kB\n" % (memory * 1024)),
+                                        DISK=str(disk), STARTED=self.file("") if started else "/nonexistent", SS=ss(*sockets).replace("tcp ", ""), SERVER_OS="ubuntu-24.04")
                 self.assertEqual(self.seen(ReadyServer(memory=memory, disk=disk, there=there, sockets=sockets)), expected)
         self.assertIn("'( sport = :80 or sport = :443 )'", SERVER_BASE, "других портов установка не проверяет")
 
     def test_firewall_rules(self):
-        for version in checkup.AIRLOK_UBUNTU:
+        for system in re.findall(r"[a-z]+-[\d.]+", SYSTEMS):
+            name, version = system.split("-")
             for package in ("", "iptables-persistent", "netfilter-persistent"):
-                with self.subTest(version=version, package=package):
+                with self.subTest(system=system, package=package):
                     expected = self.refusal(["iptables_package", "check_firewall"], 'dpkg-query() { [[ $3 != "$PACKAGES" ]] || printf "ii "; }; check_firewall',
-                                            OS_VERSION=version, PACKAGES=package or "none")
-                    self.assertEqual(self.seen(ReadyServer(release=os_release(version=version), packages=[package], docker=False)), expected)
+                                            SERVER_OS=system, PACKAGES=package or "none")
+                    self.assertEqual(self.seen(ReadyServer(release=os_release(name, version), packages=[package], docker=False)), expected)
 
     def test_docker(self):
         every = [(packages, snap, there, compose, candidate) for packages in ((), ("docker.io",), ("docker-ce",)) for snap in (False, True) for there in (False, True)
                  for compose in (False, True) for candidate in (False, True) if there or not (packages or compose)]
         for packages, snap, there, compose, candidate in every:
             with self.subTest(packages=packages, snap=snap, there=there, compose=compose, candidate=candidate):
-                expected = self.refusal(["docker_packages"], "docker_packages", PACKAGES=" ".join(packages), SNAP=self.file("") if snap else "/nonexistent",
+                expected = self.refusal(["docker_packages"], "docker_packages", SERVER_OS="ubuntu-24.04", PACKAGES=" ".join(packages), SNAP=self.file("") if snap else "/nonexistent",
                                         DOCKER="1" if there or snap else "", COMPOSE="1" if compose else "", CANDIDATE="1" if candidate else "")
                 answer = {"docker": "Docker Compose version v2" if compose else ""} if there else {}
                 policy = "  Candidate: %s\n" % ("2.40" if candidate else "(none)")

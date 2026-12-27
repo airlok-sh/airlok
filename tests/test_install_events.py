@@ -281,9 +281,9 @@ class FailureTest(InstallCase):
         self.refused("start", "bad_option", "--ai", "gpt")
         self.refused("start", "bad_option", "--ai-sudo")
         self.refused("start", "bad_option", "--allow-repo")
-        self.os_release("debian", "12")
+        self.os_release("almalinux", "9.7")
         self.refused("start", "os_unsupported")
-        self.assertEqual({(e["os"], e["os_version"]) for e in self.dash.events}, {("debian", "12")})
+        self.assertEqual({(e["os"], e["os_version"]) for e in self.dash.events}, {("almalinux", "9.7")})
 
     def test_odd_system_facts_are_not_sent(self):
         self.write("etc/os-release", 'ID=\'a"b\'\nVERSION_ID="12 (x)"\n')
@@ -295,8 +295,10 @@ class FailureTest(InstallCase):
         self.assertNotIn("os_version", self.dash.events[0])
 
     def test_preflight(self):
-        self.os_release("ubuntu", "20.04")
-        self.refused("preflight", "os_version")
+        for name, version in (("ubuntu", "20.04"), ("debian", "12")):
+            self.os_release(name, version)
+            self.refused("preflight", "os_version")
+            self.assertEqual({(e["os"], e["os_version"]) for e in self.dash.events}, {(name, version)})
         self.os_release()
         self.fake("ss", "echo 'LISTEN 0 511 *:80 *:* users:((\"my-secret-app\",pid=8,fd=4))'")
         self.refused("preflight", "ports_busy", owner="other")

@@ -5064,7 +5064,8 @@ def upgrades(server):
 REBOOT_DAYS = 30
 # До какого дня система бесплатно получает исправления безопасности.
 SUPPORTED = {("ubuntu", "18.04"): "2023-05-31", ("ubuntu", "20.04"): "2025-05-31", ("ubuntu", "22.04"): "2027-04-30", ("ubuntu", "24.04"): "2029-04-30",
-             ("ubuntu", "24.10"): "2025-07-10", ("ubuntu", "25.04"): "2026-01-15", ("ubuntu", "25.10"): "2026-07-31", ("debian", "10"): "2024-06-30", ("debian", "11"): "2026-08-31", ("debian", "12"): "2028-06-30"}
+             ("ubuntu", "24.10"): "2025-07-10", ("ubuntu", "25.04"): "2026-01-15", ("ubuntu", "25.10"): "2026-07-31", ("debian", "10"): "2024-06-30", ("debian", "11"): "2026-08-31", ("debian", "12"): "2028-06-30",
+             ("debian", "13"): "2030-06-30"}
 LISTS_DAYS = 14
 
 
@@ -5883,7 +5884,7 @@ def show_process(server, pid):
 
 # Готовность к Airlok. Условия — те, на которых останавливаются install.sh и recipes/server-base.sh; совпадение проверяет тест.
 
-AIRLOK_UBUNTU = ("22.04", "24.04", "26.04")
+AIRLOK_SYSTEMS = ("Ubuntu 22.04", "Ubuntu 24.04", "Ubuntu 26.04", "Debian 13")
 AIRLOK_MEMORY_MB = 700
 AIRLOK_DISK_MB = 5000
 AIRLOK_PORTS = (80, 443)
@@ -5891,7 +5892,7 @@ AIRLOK_PORTS = (80, 443)
 AIRLOK_CONNECTED = "/etc/airlok/dashboard.env"
 AIRLOK_MARKS = ("/etc/nginx/snippets/airlok-security-headers.conf", "/etc/airlok/dashboard.env", "/etc/airlok/server.env")
 AIRLOK_PACKAGES = ("nginx", "ufw", "fail2ban")
-AIRLOK_DOCKER = ("docker.io", "docker-compose-v2", "docker-buildx")
+AIRLOK_DOCKER = {"ubuntu": ("docker.io", "docker-compose-v2", "docker-buildx"), "debian": ("docker.io", "docker-cli", "docker-compose", "docker-buildx")}
 VPN_PROGRAMS = re.compile(r"(?:3?x-ui|xray\S*|v2ray\S*|sing-box)$")
 
 
@@ -5925,10 +5926,10 @@ def wrong_system(server):
     release = {}
     with contextlib.suppress(Skip):
         release = dict(re.findall(r"^(ID|VERSION_ID|PRETTY_NAME)=[\"']?([\w .()/+-]*)", server.read("/etc/os-release"), re.M))
-    if release.get("ID") == "ubuntu" and release.get("VERSION_ID") in AIRLOK_UBUNTU:
+    if f"{release.get('ID', '').capitalize()} {release.get('VERSION_ID')}" in AIRLOK_SYSTEMS:
         return None
-    return blocker("os", f"Airlok ставится на Ubuntu {', '.join(AIRLOK_UBUNTU[:-1])} и {AIRLOK_UBUNTU[-1]}, а здесь {release.get('PRETTY_NAME') or 'другая система'}",
-                   "Взять для Airlok отдельный сервер с Ubuntu 24.04. Переустанавливать этот — только если на нём нет ничего нужного: все данные сотрутся. "
+    return blocker("os", f"Airlok ставится на {', '.join(AIRLOK_SYSTEMS[:-1])} и {AIRLOK_SYSTEMS[-1]}, а здесь {release.get('PRETTY_NAME') or 'другая система'}",
+                   "Взять для Airlok отдельный сервер с Ubuntu 24.04 или Debian 13. Переустанавливать этот — только если на нём нет ничего нужного: все данные сотрутся. "
                    "Остальной отчёт от этого не зависит.")
 
 
@@ -6012,7 +6013,7 @@ def wrong_docker(server):
 
 
 def lost_rules(server, version):
-    """С Ubuntu 24.04 ufw вытесняет пакеты, которые возвращают правила файрвола после перезагрузки."""
+    """В Debian и с Ubuntu 24.04 ufw вытесняет пакеты, которые возвращают правила файрвола после перезагрузки."""
     if version == "22.04" or exists(server, "/etc/airlok/server.env") and "FIREWALL=off" in server.read("/etc/airlok/server.env").split("\n"):
         return None
     kept = next((name for name in ("iptables-persistent", "netfilter-persistent") if has_package(server, name)), None)
@@ -6056,7 +6057,8 @@ def install_warnings(server):
         note("firewalld", "Работает firewalld, а установка включит рядом ufw. Два файрвола мешают друг другу: оставить один или запретить установке включать ufw ключом `--no-firewall`.")
     if exists(server, "/etc/nginx/nginx.conf"):
         note("nginx_config", "На сервере есть nginx. Если в его настройках ошибка, установка остановится. Проверить заранее: `sudo nginx -t`.")
-    if fragile and package("docker.io") and not all(map(package, AIRLOK_PACKAGES + AIRLOK_DOCKER)):
+    system = "debian" if re.search(r"^ID=[\"']?debian\b", server.read("/etc/os-release"), re.M) else "ubuntu"
+    if fragile and package("docker.io") and not all(map(package, AIRLOK_PACKAGES + AIRLOK_DOCKER[system])):
         note("docker_restart", "Вместе с недостающими пакетами может обновиться Docker, и контейнеры остановятся. Чтобы они поднялись сами, заранее включить автозапуск: "
              "`docker update --restart unless-stopped ИМЯ`.")
     if not ufw_works(server):
@@ -6118,7 +6120,7 @@ def readiness(server):
     release = re.search(r'^VERSION_ID="?([\d.]+)', server.read("/etc/os-release"), re.M)
     version = release.group(1) if release else ""
     if not exists(server, "/run/systemd/system"):
-        blockers.append(blocker("no_systemd", "на сервере не работает systemd, а через него Airlok запускает службы", "Взять обычный сервер с KVM и Ubuntu 24.04."))
+        blockers.append(blocker("no_systemd", "на сервере не работает systemd, а через него Airlok запускает службы", "Взять обычный сервер с KVM и Ubuntu 24.04 или Debian 13."))
     with doubt("порты 80 и 443"):
         busy, hidden = busy_ports(server)
         blockers += busy

@@ -102,7 +102,7 @@ export async function envCommand(api, sub, names, opts, io) {
       if (stubs.length) io.err(`Похоже на заглушку, а не на настоящее значение: ${stubs.join(', ')}. Проверьте и при необходимости задайте заново.`)
       const set = app.hosted ? await setHosted(api, app, vars) : await setServer(api, app, vars, io)
       json({ set })
-      io.err(`✓ Заданы: ${set.join(', ')}. ${app.hosted ? 'Применятся со следующего запроса к сайту.' : 'Попадут на сервер при следующей публикации.'}`)
+      io.err(`✓ Заданы: ${set.join(', ')}. ${app.hosted ? 'Применятся со следующего запроса к сайту.' : 'Попадут на сервер при следующей публикации или перезапуске.'}`)
       return 0
     }
     case 'rm':
@@ -113,7 +113,7 @@ export async function envCommand(api, sub, names, opts, io) {
         throw err
       })
       json({ deleted: names[0] })
-      io.err(`✓ ${names[0]} удалена${app.hosted ? '' : ': с сервера пропадёт при следующей публикации'}.`)
+      io.err(`✓ ${names[0]} удалена${app.hosted ? '' : ': с сервера пропадёт при следующей публикации или перезапуске'}.`)
       return 0
     default:
       throw new EnvError('env list | set | rm — см. npx @airlok/cli help')

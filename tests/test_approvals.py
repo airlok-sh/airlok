@@ -19,7 +19,7 @@ import strict  # noqa: E402
 from test_strict import CID, HandleTest, server_shell  # noqa: E402
 
 SHA = "a" * 40
-DEPLOY = ("shop", "owner/new", "main", "shop.ru", SHA, "")
+DEPLOY = ("shop", "owner/new", "main", "shop.ru", SHA, "", "")
 
 
 def ask_many(n):
@@ -89,7 +89,7 @@ class PermitTest(Case):
 
     def test_every_field_matters(self):
         self.approve("deploy", *DEPLOY)
-        for i, other in enumerate(("blog", "owner/other", "dev", "evil.ru", "b" * 40, "admin")):
+        for i, other in enumerate(("blog", "owner/other", "dev", "evil.ru", "b" * 40, "admin", '{"port":5432}')):
             self.ask("deploy", *DEPLOY[:i], other, *DEPLOY[i + 1:])
         approvals.permit("deploy", DEPLOY, "job")
 
@@ -273,12 +273,12 @@ class DeployTest(Case):
     def test_consent_to_a_domain_is_not_consent_to_a_branch(self):
         self.enable("owner/shop#main")
         self.app()
-        values = ("shop", "owner/shop", "", "shop.ru", SHA, "")
+        values = ("shop", "owner/shop", "", "shop.ru", SHA, "", "")
         self.approve("deploy", *values)
         approvals.permit("deploy", values, "job")
         self.assertEqual(self.recipe("job", approvals.branches, "owner/shop"), "main")
         self.app("blog", **{"git.repo": "owner/blog\n"})
-        values = ("blog", "owner/shop", "", "", SHA, "")
+        values = ("blog", "owner/shop", "", "", SHA, "", "")
         self.approve("deploy", *values)
         approvals.permit("deploy", values, "job2")
         self.assertEqual(self.recipe("job2", approvals.branches, "owner/shop"), "main")
@@ -288,7 +288,7 @@ class DeployTest(Case):
         self.enable("owner/shop#main")
         self.app()
         for i, repo in enumerate(("owner/shop.git", "https://github.com/Owner/shop.git")):
-            values = ("shop", repo, "dev", "", SHA, "")
+            values = ("shop", repo, "dev", "", SHA, "", "")
             self.approve("deploy", *values)
             approvals.permit("deploy", values, f"job{i}")
             self.assertEqual(self.recipe(f"job{i}", approvals.branches, "owner/shop"), "dev")
@@ -301,7 +301,7 @@ class DeployTest(Case):
         self.app("blog", **{"git.repo": "owner/blog\n"})
         with open(strict.DOMAINS, "w") as f:
             f.write("shop.ru shop\nother.ru shop\n")
-        values = ("blog", "owner/blog", "", "shop.ru", SHA, "")
+        values = ("blog", "owner/blog", "", "shop.ru", SHA, "", "")
         self.enable("owner/shop", "owner/blog")
         self.approve("deploy", *values)
         approvals.permit("deploy", values, "job")

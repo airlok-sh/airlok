@@ -626,7 +626,7 @@ parts_why() {
 	elif [[ $APP_KIND == worker ]]; then
 		printf 'Docker не запустил службы, причина %s' "$where"
 	else
-		printf 'сайт (служба %s) не ответил на порту %s. Если сайт — другая служба, укажите её в airlok.yml: app.stack: compose и run.service, а если порт другой — run.port. Если это бот или другая программа без сайта — app.stack: compose и app.type: worker. Подробности %s' \
+		printf 'сайт (служба %s) не ответил на порту %s. Другую службу или порт задайте в настройках запуска приложения или в airlok.yml: app.stack: compose, run.service и run.port. Если это бот или другая программа без сайта — app.stack: compose и app.type: worker. Подробности %s' \
 			"$SITE_SERVICE" "$LISTEN_PORT" "$where"
 	fi
 }
@@ -824,6 +824,7 @@ parts_deploy() {
 	private_log "$log"
 	[[ ! -L $APP_DIR/current ]] || prev=$(readlink -f "$APP_DIR/current")
 	parts_inspect
+	run_known
 	parts_slice
 	parts_render
 	before=("$APP_DIR/shared/parts.json")
@@ -938,8 +939,8 @@ parts_deploy() {
 	why="все службы работают"
 	[[ -z $TROUBLE ]] || why="остальные службы работают"
 	if [[ $APP_KIND == worker ]]; then ok "$why"; else ok "сайт отвечает на 127.0.0.1:${APP_PORT}, $why"; fi
-	clean_releases
-	parts_clean
+	clean_releases || true
+	parts_clean || true
 }
 
 # parts_restart ИМЯ — та же версия с новыми переменными: службы получают их из compose.yml, поэтому он собирается заново по коду выпуска. Не
@@ -952,6 +953,9 @@ parts_restart() {
 	# Переменные из дашборда уже записаны, а самого файла агента может не быть.
 	AIRLOK_PANEL_ENV="" parts_work
 	export AIRLOK_BUILT_AS=compose
+	# Настройки работающей версии, а не последние заданные: с теми публикация могла и не удаться.
+	AIRLOK_RUN_SETTINGS=$(python3 "$RECIPES_DIR/runset.py" works "$APP_DIR/shared/run.json") || die "$APP_DIR/shared/run.json не прочитать: опубликуйте приложение снова"
+	export AIRLOK_RUN_SETTINGS
 	load_manifest "$RELEASE"
 	APP_NAME=$name
 	why=$(missing_env $ENV_NAMES)

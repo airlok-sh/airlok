@@ -698,21 +698,21 @@ class ComposeDatabaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "shared"))
             script = ('source "$1"; eval "$2"; write_if_changed() { cat >"$1"; }; step() { :; }; ok() { :; }; APP_DIR=$3 DOCKER_DB_NAMES=$4 DOCKER_DB_ENV=$5\n'
-                      'DB_ENABLED=1 UPLOADS_ENABLED=0 DATA_ENABLED=0 CONTAINER_PORT=3000 LISTEN_PORT=3000 APP_PORT=3100 DOCKER_DEFAULTS="" ENV_NAMES="" APP_NAME=shop '
+                      'DB_ENABLED=1 UPLOADS_ENABLED=0 DATA_ENABLED=0 DATA_PATHS="" DATA_GONE=() CONTAINER_PORT=3000 LISTEN_PORT=3000 APP_PORT=3100 DOCKER_DEFAULTS="" ENV_NAMES="" APP_NAME=shop '
                       'APP_STACK=docker APP_KIND=web RUN_CMD="" RUN_IMAGE=x APP_UID=1 APP_GID=1 MEMORY_MB=512 PG_IMAGE=postgres:16\n' + call)
             out = subprocess.run(["bash", "-c", script, "bash", LIB, func("secrets") + func("app_env") + func("write_compose"), tmp, names, env], capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
             return out.stdout
 
     def test_variables(self):
-        out = self.run_sh('secrets >/dev/null; cat "$APP_DIR/shared/db.env" "$APP_DIR/shared/app.env"', "postgres",
+        out = self.run_sh('secrets >/dev/null; cat "$APP_DIR/shared/db.env" "$APP_DIR/shared/app.env.new"', "postgres",
                           "DATABASE_URL=postgresql+asyncpg://app:{password}@postgres:5432/app\nPGPASS={password}")
         values = [line.split("=", 1) for line in out.splitlines()]
         password = dict(values)["POSTGRES_PASSWORD"]
         self.assertEqual(len(password), 48)
         self.assertEqual([v for k, v in values if k == "DATABASE_URL"], [f"postgresql+asyncpg://app:{password}@postgres:5432/app"])
         self.assertEqual(dict(values)["PGPASS"], password)
-        out = self.run_sh('secrets >/dev/null; cat "$APP_DIR/shared/app.env"', "", "")
+        out = self.run_sh('secrets >/dev/null; cat "$APP_DIR/shared/app.env.new"', "", "")
         self.assertRegex(out, r"(?m)^DATABASE_URL=postgres://app:\w{48}@db:5432/app$")
 
     def test_names(self):

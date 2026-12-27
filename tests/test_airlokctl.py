@@ -121,7 +121,7 @@ class ServerTest(unittest.TestCase):
         self.recipes, self.bin, self.calls = (os.path.join(self.root, n) for n in ("recipes", "bin", "calls"))
         for path in (self.recipes, self.bin, *(self.root + p for p in (*self.PATHS, "/run", "/var/lib/airlok/health"))):
             os.makedirs(path, exist_ok=True)
-        for name in ("airlokctl.py", "approvals.py", "dbquery.py", "sshkeys.py", "strict.py", "envkey.py", "osupdates.py", "lib.sh"):
+        for name in ("airlokctl.py", "approvals.py", "dbquery.py", "sshkeys.py", "strict.py", "envkey.py", "osupdates.py", "runset.py", "lib.sh"):
             with open(os.path.join(RECIPES, name), encoding="utf-8") as f:
                 text = f.read()
             for path in self.PATHS:
@@ -470,7 +470,7 @@ class ServerTest(unittest.TestCase):
 
     def test_menu_live(self):
         self.enable("owner/shop", profile="confirm")
-        text, code = self.terminal(("Номер: ", "2\n"), ("Номер: ", "3\n"), ("Номер правила", "4\n"), ("Номер: ", "7\n"), ("Нет такого", ""), ("Номер: ", "3\n"),
+        text, code = self.terminal(("Номер: ", "2\n"), ("Номер: ", "3\n"), ("Номер правила", "5\n"), ("Номер: ", "7\n"), ("Нет такого", ""), ("Номер: ", "3\n"),
                                    ("Enter", "\n"), ("Номер: ", "8\n"), ("Enter", "\n"), ("Номер: ", "0\n"))
         self.assertEqual(code, 0)
         self.assertIn("$ sudo airlokctl policy set restart deny", text)
@@ -487,7 +487,7 @@ class ServerTest(unittest.TestCase):
     def test_request_is_read_and_approved(self):
         self.enable("owner/shop", profile="confirm")
         self.fits(self.ctl("approvals"))
-        number = self.ask_server("deploy", "shop", "evil/shop", "main", "", "a" * 40, "")
+        number = self.ask_server("deploy", "shop", "evil/shop", "main", "", "a" * 40, "", "")
         self.fits(self.ctl("approvals"))
         self.says("публикация shop", self.ctl("approvals"))
         self.assertEqual(json.loads(self.ctl("approvals", "--json"))[0]["fields"]["repo"], "evil/shop")
@@ -534,12 +534,12 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.says("Дальше дашборд сделает всё сам", text)
         for sha, want in (("b" * 40, "сам дашборд этого не повторит: приложение уже новее. Если это ещё нужно, повторите"), ("c" * 40, "Разрешили. Теперь повторите")):
-            number = self.ask_server("deploy", "shop", "evil/shop", "main", "", sha, "")
+            number = self.ask_server("deploy", "shop", "evil/shop", "main", "", sha, "", "")
             text, code = self.terminal(("Имя: ", "shop\n"), args=("approve", number))
             self.assertEqual(code, 0, text)
             self.says(want, text)
-        self.ctl("deny", self.ask_server("deploy", "shop", "evil/shop", "main", "", "d" * 40, ""))
-        self.ask_server("deploy", "shop", "evil/shop", "main", "", "e" * 40, "")
+        self.ctl("deny", self.ask_server("deploy", "shop", "evil/shop", "main", "", "d" * 40, "", ""))
+        self.ask_server("deploy", "shop", "evil/shop", "main", "", "e" * 40, "", "")
         self.ctl("deny", "--all")
         self.assertEqual(got[0], (f"/agent/v1/approvals/{reboot}", "Bearer airlok_srv_x", "approved"))
         self.assertEqual([answer for _, _, answer in got], ["approved"] * 3 + ["denied"] * 5, "отозваны и разрешения, которые не пригодились")
@@ -602,6 +602,58 @@ class ServerTest(unittest.TestCase):
             with mock.patch.object(ctl, "SITES", self.root):
                 self.assertIn("пока его не уберут с этого домена, публикация не пройдёт", " ".join(ctl.deploy_details(data)))
             self.assertIn("из airlok.yml", " ".join(ctl.deploy_details({**data, "domain": ""})))
+
+    def test_screen_shows_new_settings(self):
+        shared = os.path.join(self.root, "srv/apps/shop/shared")
+        with mock.patch.multiple(strict, APPS_ROOT=self.root + "/srv/apps", DOMAINS=self.root + "/etc/airlok/domains"), \
+                mock.patch.object(strict, "read_policy", lambda: strict.Policy(True, ("owner/shop",), "confirm")):
+            data = {"app": "shop", "repo": "owner/shop", "ref": "main", "domain": "", "sha": "a" * 40, "root_dir": "", "settings": '{"port":5432}'}
+            text = " ".join(ctl.deploy_details(data))
+            self.assertIn("Настройки запуска: порт 5432. Сейчас: нет, как в airlok.yml.", text)
+            self.assertNotIn("ВНИМАНИЕ", text)
+            with open(os.path.join(shared, "settings.json"), "w", encoding="utf-8") as f:
+                f.write('{"data":"/app/data"}\n')
+            self.assertIn("ВНИМАНИЕ. В /app/data приложение больше не увидит своих файлов", " ".join(ctl.deploy_details(data)))
+            text = " ".join(ctl.deploy_details({**data, "settings": '{"data":"/config"}'}))
+            self.assertIn("ВНИМАНИЕ. Постоянная папка одна: прежние файлы приложение увидит в /config, а в /app/data начнёт с пустого.", text)
+            for same in ("", '{"data":"/app/data"}'):
+                self.assertNotIn("Настройки запуска", " ".join(ctl.deploy_details({**data, "settings": same})))
+
+    def test_settings(self):
+        self.says("Заданы: нет, как в airlok.yml.", self.ctl("settings", "shop"))
+        self.says("порт 3001, постоянная папка /app/data", self.ctl("settings", "shop", "--port", "3001", "--data", "/app/data/"))
+        self.assertEqual(self.shared("settings.json"), '{"data":"/app/data","port":3001}\n')
+        self.says("постоянная папка /app/data.", self.ctl("settings", "shop", "--port", ""))
+        self.assertEqual(json.loads(self.ctl("settings", "shop", "--json"))["settings"], {"data": "/app/data"})
+        with open(os.path.join(self.root, "srv/apps/shop/shared/run.json"), "w", encoding="utf-8") as f:
+            json.dump({"build": "docker", "port": 3000, "settings": {}, "file": {}, "volumes": ["/config"]}, f)
+        text = self.ctl("settings", "shop")
+        self.says("Работает: порт 3000.", text)
+        self.says("в копии не попадает /config. Постоянная папка одна, сейчас это /app/data", text)
+        self.assertNotIn("--data /config", text, "готовая команда отняла бы папку, где уже лежат данные")
+        self.ctl("settings", "shop", "--data", "")
+        self.assertIn("sudo airlokctl settings shop --data /config", self.ctl("settings", "shop"))
+        with open(os.path.join(self.root, "srv/apps/shop/shared/run.json"), "w", encoding="utf-8") as f:
+            json.dump({"build": "docker", "settings": {}, "file": {}, "stuck": ["/srv"]}, f)
+        text = self.ctl("settings", "shop")
+        self.says("данные из /srv не попадают в копии, и постоянной папкой это место не сделать", text)
+        self.assertNotIn("--data", text)
+        self.ctl("settings", "shop", "--data", "/app/data")
+        for bad in (("--port", "70000"), ("--port", "x"), ("--data", "/etc"), ("--data", "data"), ("--service", "a b"), ("--port",), ("--memory", "1")):
+            self.ctl("settings", "shop", *bad, code=1)
+        self.assertEqual(self.shared("settings.json"), '{"data":"/app/data"}\n', "ошибка ничего не меняет")
+        self.ctl("settings", "nope", code=1)
+        self.ctl("settings", "shop", "--port", "1", "--json", code=1)
+
+    def test_service_needs_compose(self):
+        home = os.path.join(self.root, "srv/apps/shop")
+        self.ctl("settings", "shop", "--service", "web")
+        os.symlink("releases/1", os.path.join(home, "current"))
+        self.says("shop работает без compose", self.ctl("settings", "shop", "--service", "web", code=1))
+        self.says("Настройки запуска shop: нет", self.ctl("settings", "shop", "--service", ""))
+        with open(os.path.join(home, "shared/parts.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.says("служба-сайт web", self.ctl("settings", "shop", "--service", "web"))
 
     def test_foreign_key_file_does_not_break_the_screen(self):
         bad = "ssh-ed25519 A airlok-device:0192e000-0000-7000-8000-000000000001\n"

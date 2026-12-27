@@ -1165,9 +1165,9 @@ def find_site(files, services, wanted, report):
         name = min(built, key=lambda n: (bool(INNER_NAME.search(n.lower())), services[n]["command"] is not None, built.index(n)))
         return (None, []) if is_worker(files, services[name]["build"]) else ({"service": name, "port": 0}, [])
     if not names and built:
-        report.note(f"ни у одной службы не назван порт, поэтому сайта у приложения не будет. Если он есть, укажите его службу в airlok.yml: app.stack: compose и run.service ({', '.join(built)})")
+        report.note(f"ни у одной службы не назван порт, поэтому сайта у приложения не будет. Если он есть, выберите его службу в настройках запуска приложения или в airlok.yml: app.stack: compose и run.service ({', '.join(built)})")
     if len(names) > 1:
-        report.note(f"сайтом выбрали службу {names[0]}. Если это не она, укажите в airlok.yml app.stack: compose и run.service: {', '.join(names[1:])}")
+        report.note(f"сайтом выбрали службу {names[0]}. Если это не она, выберите другую в настройках запуска приложения или в airlok.yml (app.stack: compose и run.service): {', '.join(names[1:])}")
     return ({"service": names[0], "port": site_port(services[names[0]])}, names[1:]) if names else (None, [])
 
 
@@ -1494,7 +1494,7 @@ def read(root, values=None, site="", optional=False, kept=(), project="", lost=N
     if not found:
         ready = [name for name, s in services.items() if not s["build"] and not around(s["image"].lower())]
         report.note("службы, которую открывают в браузере, в файле нет: приложение будет фоновым, без сайта" + (
-            f". Если сайт — одна из служб {', '.join(ready)}, укажите в airlok.yml app.stack: compose, run.service и run.port" if ready else ""))
+            f". Если сайт — одна из служб {', '.join(ready)}, выберите её и порт в настройках запуска приложения или в airlok.yml: app.stack: compose, run.service и run.port" if ready else ""))
     elif closed:
         report.note(f"наружу открыт только сайт; остальные порты доступны внутри проекта по имени службы: {', '.join(dict.fromkeys(closed))}")
     secrets, configs = (missing_files(context[key], {ref["name"] for s in services.values() for ref in s[key]}, kind, variables, report)

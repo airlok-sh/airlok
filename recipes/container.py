@@ -3,13 +3,22 @@
 
     container.py writable КАТАЛОГ   — служебные папки образа, которым нужна запись; в каталоге — их архивы из docker cp, в имени вместо / — _
     container.py ports PID          — порты, которые слушает процесс контейнера: «ПОРТ any» или «ПОРТ local»
-    container.py why [compose]      — причина неудачного запуска по логу приложения в stdin; не узнали — пусто. compose — это служба из compose
-                                      проекта: базу, папки и соседей ей задаёт он, а не Airlok
+    container.py why [compose|ПАПКА [КОНТЕЙНЕР]] — причина неудачного запуска по логу приложения в stdin; не узнали — пусто. compose — это служба
+                                      из compose проекта: базу, папки и соседей ей задаёт он, а не Airlok. ПАПКА — рабочая папка образа, КОНТЕЙНЕР —
+                                      где посмотреть, какие папки в нём уже есть
 """
+import json
 import os
+import posixpath
 import re
+import subprocess
 import sys
 import tarfile
+
+# Файл запускают от root прямо из клона рецептов: __pycache__ там ни к чему.
+sys.dont_write_bytecode = True
+
+import runset  # noqa: E402
 
 SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
 # Кэши пакетных менеджеров: приложение в них не пишет.
@@ -22,7 +31,12 @@ DOCKER_DNS = "0B00007F"
 
 # С вопросом — предположение запускающего скрипта nginx, а не сбой.
 READ_ONLY = re.compile(r"EROFS|read-only file system(?!\?)", re.I)
+# Node создаёт папку вместе с вложенными и на диске только для чтения отвечает, что её нет.
+NO_FOLDER = re.compile(r"(?:EROFS: read-only file system|ENOENT: no such file or directory), mkdir ['\"](?!/tmp\b)([\w.@+/-]{1,200})['\"]")
 SQLITE = re.compile(r"unable to open database file|SQLITE_CANTOPEN|attempt to write a readonly database", re.I)
+# Куда не записали, программы пишут в кавычках после ошибки (Node, Python) или перед ней (Go).
+WRITTEN_AFTER = re.compile(r"read-only file system[,:] *(?:(\w+) )?['\"]([^'\"\s]{1,200})['\"]", re.I)
+WRITTEN_BEFORE = re.compile(r"\b(open|mkdir|create|rename|remove) ([\w.@+/-]{1,200}): read-only file system", re.I)
 PATH_IN_LINE = re.compile(r"(?:(?<![\w.])|\.)/(?!/)[\w.@+-]+(?:/[\w.@+-]+)*")
 NO_TABLE = re.compile(r"relation \"[^\"]+\" does not exist|no such table: |The table `[^`]+` does not exist", re.I)
 # Имя с подчёркиванием или сразу после слов «environment variable»: иначе за переменную сошло бы любое слово заглавными.
@@ -54,7 +68,11 @@ OTHER_PROCESSOR = re.compile(r"exec format error", re.I)
 WINDOWS_LINES = re.compile(r"^(?:\S{1,60}/)?env: .*(?:\\r|\r)|^(?:\S{1,60}/)?env: can't execute '[^']*$")
 NO_INTERPRETER = re.compile(r"^(?:\S{1,60}/)?env: (?:can't execute )?['‘\"]?([\w.+-]{1,60})['’\"]?: No such file or directory", re.I)
 CLOSED = re.compile(r"can(?:no|')t open (?:file )?['\"]?(/[^\s'\":]{1,200})['\"]?: (?:\[Errno 13\] )?Permission denied", re.I)
-NO_RIGHTS = re.compile(r"(?:PermissionError: \[Errno 13\] Permission denied:|EACCES: permission denied, \w+) ['\"]([^'\"\s]{1,200})['\"]")
+NO_RIGHTS = re.compile(r"(?:PermissionError: \[Errno 13\] Permission denied:|EACCES: permission denied, (\w+)) ['\"]([^'\"\s]{1,200})['\"]")
+# С такими файлами папку в git кладут пустой.
+EMPTY_FILES = {".gitkeep", ".keep", ".gitignore"}
+MAX_ENTRIES = 200
+ABSENT = re.compile(r"could not find the file|no such container:path", re.I)
 NOT_EXECUTABLE = re.compile(r"(?<!\S)(\S{1,200}\.sh): (?:line \d+: )?Permission denied", re.I)
 BAD_TOKEN = re.compile(r"\bTokenValidationError\b|telegram\.error\.InvalidToken|\bTelegramUnauthorizedError\b|\bToken is invalid!")
 BAD_TOKEN_SAID = "Telegram не принял токен бота: проверьте его в переменных приложения"
@@ -120,6 +138,92 @@ def read_only_path(line):
     return next((path for at, path in found if at > said), found[-1][1] if found else "")
 
 
+def written(line):
+    """(куда программа не смогла записать, точно ли это папка) — или ("", False)."""
+    folder = NO_FOLDER.search(line)
+    if folder:
+        return folder[1], True
+    named = WRITTEN_AFTER.search(line) or WRITTEN_BEFORE.search(line)
+    if named:
+        return named[2], (named[1] or "").lower() == "mkdir"
+    return (read_only_path(line), False) if READ_ONLY.search(line) else ("", False)
+
+
+def is_file(path, folder):
+    return not folder and posixpath.splitext(path)[1] != ""
+
+
+class Contents:
+    """Что лежит в контейнере. Он может быть уже остановлен, поэтому спрашиваем у Docker."""
+
+    def __init__(self, container=""):
+        self.container = container
+
+    def look(self, path):
+        """absent, file, empty — папка без файлов, full — с файлами; "" — не узнать. Читаем только до первого файла: папка бывает большой."""
+        if not self.container:
+            return ""
+        copy = subprocess.Popen(["timeout", "10", "docker", "cp", f"{self.container}:{path}", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=copy.stdout, mode="r|") as archive:
+                for count, entry in enumerate(archive):
+                    if not count and not entry.isdir():
+                        return "file"
+                    if count > MAX_ENTRIES or not entry.isdir() and posixpath.basename(entry.name) not in EMPTY_FILES:
+                        return "full"
+            return "empty"
+        except (OSError, tarfile.TarError):
+            return "absent" if ABSENT.search(copy.stderr.read(4096).decode(errors="replace")) else ""
+        finally:
+            copy.terminate()
+            copy.communicate()
+
+    def mounts(self):
+        """(постоянная папка, тома Docker) — куда они подключены; папки нет — пусто."""
+        if not self.container:
+            return "", []
+        try:
+            found = subprocess.run(["docker", "inspect", "-f", "{{json .Mounts}}", self.container], capture_output=True, text=True, timeout=10)
+            mounts = json.loads(found.stdout) or []
+            return (next((m["Destination"] for m in mounts if m["Type"] == "bind" and m["Source"].endswith("/shared/data")), ""),
+                    [m["Destination"] for m in mounts if m["Type"] == "volume"])
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            return "", []
+
+
+def folder_to_keep(path, folder, workdir, contents, volumes):
+    """Какую папку сделать постоянной, чтобы приложение записало path; "" — такой нет. Берём самую верхнюю из тех, где в образе ничего не лежит: файлы
+    проекта постоянная папка закрыла бы, и новые версии до приложения не доходили бы."""
+    home = posixpath.dirname(path) if is_file(path, folder) else path
+    for volume in volumes:
+        if runset.inside(home, volume) and runset.usable(volume):
+            return volume
+    for place in [home[:m.start()] for m in re.finditer("/", home) if m.start()] + [home]:
+        if not runset.usable(place) or runset.inside(workdir, place):
+            continue
+        there = contents.look(place)
+        if there in ("absent", "empty") or not there and place == home:
+            return place
+    return ""
+
+
+def advice(path, folder, workdir, contents, so=""):
+    """Что сделать, если туда пишутся данные приложения. so — что это даст."""
+    kept, volumes = contents.mounts()
+    if kept and not runset.inside(path, kept):
+        return f"храните их в постоянной папке {kept}: она у приложения одна. Временные файлы — в /tmp"
+    keep = folder_to_keep(path, folder, workdir, contents, volumes) if path.startswith("/") else ""
+    own = posixpath.join(workdir, "data")
+    what = f"сделайте папку {keep} постоянной" if keep else (
+        f"держите {'этот файл' if is_file(path, folder) else 'их'} в отдельной папке, например {own if runset.usable(own) else '/app/data'}, и сделайте её постоянной")
+    return f"{what}{so}: «Настройки» → «Запуск» в дашборде или capabilities.data в airlok.yml, тогда это /data. Временные файлы — в /tmp"
+
+
+def full_path(path, workdir):
+    """Путь часто назван от рабочей папки образа, а в настройках запуска нужен полный."""
+    return posixpath.normpath(posixpath.join(workdir, path)) if path else ""
+
+
 def no_variable(line):
     """Имя переменной, без которой приложение не работает, или ""."""
     found = NO_KEY.search(line) or (None if WITHOUT_VARIABLE.search(line) and not ERROR_NAME.search(line) else NO_VARIABLE.search(line))
@@ -167,7 +271,7 @@ def why_part(line):
         return f"пишет в {read_only_path(line) or 'папку контейнера'}, а она только для чтения. Подключите к ней том в compose"
     rights = NO_RIGHTS.search(line)
     if rights:
-        return (f"нет прав на {rights[1]}: служба работает не от root. Если она туда пишет, подключите к этой папке том в compose, а если только читает, добавьте в "
+        return (f"нет прав на {rights[2]}: служба работает не от root. Если она туда пишет, подключите к этой папке том в compose, а если только читает, добавьте в "
                 "Dockerfile chmod -R a+rX")
     if NO_HOST.search(line):
         name = next((title for word, title in SERVICES.items() if re.search(rf"\b{word}", line, re.I)), "")
@@ -186,9 +290,9 @@ def why_part(line):
 
 def telling(lines):
     """Строки лога с конца. Ниже по логу программа упала с ошибкой, которую не узнали, — значит, предупреждения о переменных и соседях выше ни при чём."""
-    crashed, gave_up, last, named = False, False, "", any(READ_ONLY.search(line) and read_only_path(line) for line in lines)
+    crashed, gave_up, last, named = False, False, "", any(READ_ONLY.search(line) and written(line)[0] for line in lines)
     for line in reversed(lines):
-        if named and READ_ONLY.search(line) and not read_only_path(line):
+        if named and READ_ONLY.search(line) and not written(line)[0]:
             # Node повторяет ошибку по частям: «code: 'EROFS'», а путь — в другой строке.
             continue
         name = no_variable(line)
@@ -202,7 +306,7 @@ def telling(lines):
             crashed = crashed or not NOT_A_REASON.search(last)
 
 
-def why(log, compose=False):
+def why(log, compose=False, workdir="", contents=None):
     lines = log.splitlines()
     if compose:
         return next(filter(None, map(why_part, telling(lines))), "")
@@ -210,11 +314,18 @@ def why(log, compose=False):
         if BAD_TOKEN.search(line):
             return BAD_TOKEN_SAID
         if SQLITE.search(line):
-            return ("приложение не может создать или изменить файл базы SQLite: папка проекта в контейнере только для чтения. Включите постоянную папку "
-                    "(capabilities.data в airlok.yml) и держите файл базы в /data")
-        if READ_ONLY.search(line):
-            return (f"приложение пишет в {read_only_path(line) or 'папку контейнера'}, а она только для чтения. Данные храните в /data (capabilities.data в airlok.yml), "
-                    "временные файлы — в /tmp")
+            return ("приложение не может создать или изменить файл базы SQLite: папка проекта в контейнере только для чтения. Держите файл базы в отдельной "
+                    "папке и сделайте её постоянной: «Настройки» → «Запуск» в дашборде или capabilities.data в airlok.yml, тогда это /data")
+        path, folder = written(line)
+        if path or READ_ONLY.search(line):
+            path = full_path(path, workdir)
+            where = f"файл {path}, а он" if is_file(path, folder) else f"{path or 'папку контейнера'}, а она"
+            return f"приложение пишет в {where} только для чтения. Если это данные, {advice(path, folder, workdir, contents or Contents())}"
+        rights = NO_RIGHTS.search(line)
+        if rights:
+            path, folder = full_path(rights[2], workdir), rights[1] == "mkdir"
+            return (f"приложению нельзя писать в {path}: оно работает не от root. Если там его данные, "
+                    f"{advice(path, folder, workdir, contents or Contents(), ', и права появятся')}")
         if NO_HOST.search(line):
             name = next((title for word, title in SERVICES.items() if re.search(rf"\b{word}", line, re.I)), "")
             if name:
@@ -224,7 +335,8 @@ def why(log, compose=False):
             base = " или включите базу Airlok (capabilities.database в airlok.yml)" if name == "DATABASE_URL" else ""
             return f"приложению не хватает переменной {name}: задайте её в переменных приложения{base}"
         if NO_VOLUME.search(line):
-            return "приложению нужна постоянная папка для данных: включите capabilities.data в airlok.yml, она будет в /data"
+            return ("приложению нужна постоянная папка для данных: задайте её в дашборде («Настройки» → «Запуск») или включите capabilities.data в airlok.yml, "
+                    "тогда она будет в /data")
         if NO_TABLE.search(line):
             return "в базе нет таблиц, которые ждёт приложение: укажите команду миграций в run.release в airlok.yml"
     return ""
@@ -252,8 +364,10 @@ def main():
             print(port, "any" if outside else "local")
     elif sys.argv[1:] in (["why"], ["why", "compose"]):
         print(why(sys.stdin.read(), len(sys.argv) == 3))
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == "why" and sys.argv[2].startswith("/"):
+        print(why(sys.stdin.read(), workdir=sys.argv[2], contents=Contents(*sys.argv[3:])))
     else:
-        sys.exit("использование: container.py writable КАТАЛОГ | ports PID | why [compose]")
+        sys.exit("использование: container.py writable КАТАЛОГ | ports PID | why [compose|ПАПКА [КОНТЕЙНЕР]]")
 
 
 if __name__ == "__main__":

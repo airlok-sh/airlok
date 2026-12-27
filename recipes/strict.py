@@ -72,6 +72,8 @@ ACTIONS = {
     "deploy": Action("публикация из разрешённых репозиториев", "allow", "allow"),
     "deploy_new": Action("публикация из нового репозитория или ветки", "deny", "ask"),
     "domain": Action("смена домена приложения", "allow", "ask"),
+    # Чужой порт или служба открыли бы посетителям базу или её панель, а без постоянной папки приложение не увидело бы своих данных.
+    "app_settings": Action("порт, постоянная папка и служба-сайт", "deny", "ask"),
     "restart": Action("перезапуск приложения", "allow", "allow"),
     "remove": Action("удаление приложения, данные остаются", "allow", "ask"),
     "remove_data": Action("удаление приложения вместе с данными", "deny", "deny", "ask"),
@@ -96,7 +98,7 @@ ACTIONS = {
 # нет, строгий режим не пропускает: забытая запись должна закрывать новую команду, а не открывать её
 # взломанному дашборду.
 KINDS = {
-    "deploy": ("deploy", "deploy_new", "domain"),
+    "deploy": ("deploy", "deploy_new", "domain", "app_settings"),
     "restart": ("restart",),
     "remove": ("remove", "remove_data"),
     "update": ("update",),
@@ -396,6 +398,19 @@ def shared_file(app, name):
     return os.path.join(APPS_ROOT, app, "shared", name)
 
 
+def current_settings(app):
+    """Запомненные настройки запуска в том виде, в каком их пишет runset.py; None — не узнать."""
+    if not APP_NAME.fullmatch(app):
+        return None
+    try:
+        with open(shared_file(app, "settings.json"), encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return "{}"
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def has_binding(app):
     return os.path.lexists(shared_file(app, "git.repo"))
 
@@ -555,8 +570,8 @@ def claim_domain(app, repo, domain):
 
 def requested(policy, kind, values):
     """Действия, из которых состоит команда: на неё нужны ответы на все. Пусто — такой команды сервер не знает.
-    Значения те же, что разобрал агент: у публикации это приложение, репозиторий, ветка и домен."""
-    first, second, ref, domain = (*values, None, None, None, None)[:4]
+    Значения те же, что разобрал агент: у публикации это приложение, репозиторий, ветка, домен, коммит, папка и настройки запуска."""
+    first, second, ref, domain, _, _, settings = (*values, *[None] * 7)[:7]
     if kind == "deploy":
         branches = allowed_branches(policy.repos, second or "")
         # Ветку называет дашборд, и верить ему нельзя: что коммит из неё, проверит github-deploy.sh.
@@ -564,7 +579,9 @@ def requested(policy, kind, values):
         found = ["deploy"] if known else ["deploy", "deploy_new"]
         # Человек мог отдать домен другому приложению, а за прежним он ещё записан: вернуть его — тоже смена.
         same = domain is not None and domain == current_domain(first) and read_domains().get(domain, first) == first
-        return found if same else [*found, "domain"]
+        found += [] if same else ["domain"]
+        # Пусто — дашборд настроек не прислал, и действуют запомненные.
+        return [*found, "app_settings"] if settings and settings != current_settings(first or "") else found
     if kind == "remove":
         return ["remove", "remove_data"] if second == "1" else ["remove"]
     if kind == "os_upgrade":
@@ -615,6 +632,9 @@ def decide(policy, kind, *values):
         return answer, f"строгий режим: сначала нужно согласие человека на самом сервере ({titles})"
     if "deploy_new" in asked:
         return answer, f"строгий режим: {hint}"
+    if asked == ["app_settings"]:
+        return answer, (f"строгий режим: порт, постоянную папку и службу-сайт дашборду менять нельзя. Уберите их из дашборда («Настройки» → «Запуск») и опубликуйте "
+                        f"снова, а задают их на самом сервере: sudo airlokctl settings {values[0]}")
     if "remove_data" in asked:
         return answer, f"строгий режим: удалять приложение вместе с данными из дашборда нельзя. {hint}"
     if policy.profile == "closed" and kind in REFUSED:

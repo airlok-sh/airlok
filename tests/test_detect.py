@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "recipes"))
 
@@ -691,6 +692,38 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(parse(None, project({"go.mod": "module x\n", "main.go": "package main\n"}))["DATA_ENABLED"], 0)
         with self.assertRaisesRegex(ManifestError, "у статического сайта"):
             parse({"version": 1, "capabilities": {"data": {"enabled": True}}}, project({"index.html": "<html>"}))
+
+    def with_settings(self, settings, data, files):
+        with mock.patch.dict(os.environ, {"AIRLOK_RUN_SETTINGS": json.dumps(settings)}):
+            return parse(data, project(files))
+
+    def test_run_settings_win(self):
+        docker = {"Dockerfile": "FROM node:22\nEXPOSE 3000\n"}
+        file = {"version": 1, "run": {"port": 8000}, "capabilities": {"data": {"enabled": True}}}
+        values = self.with_settings({}, file, docker)
+        self.assertEqual([values[k] for k in ("DOCKER_PORT", "DATA_PATHS", "FILE_PORT", "FILE_DATA", "OWN_PORT")], [8000, "/data", 8000, 1, 0])
+        values = self.with_settings({"port": 3001, "data": "/app/data"}, file, docker)
+        self.assertEqual([values[k] for k in ("DOCKER_PORT", "DATA_PATHS", "FILE_PORT", "FILE_DATA", "OWN_PORT")], [3001, "/data /app/data", 8000, 1, 3001])
+        values = self.with_settings({"data": "/app/data"}, None, docker)
+        self.assertEqual((values["DATA_ENABLED"], values["DATA_PATHS"], values["FILE_DATA"]), (1, "/app/data", 0))
+        values = self.with_settings({"data": "/data"}, file, docker)
+        self.assertEqual(values["DATA_PATHS"], "/data")
+
+    def test_run_settings_are_checked_again(self):
+        for bad in ({"data": "/etc"}, {"port": 70000}, {"memory": 1}, [1]):
+            with self.assertRaises(ManifestError, msg=str(bad)):
+                self.with_settings(bad, None, {"go.mod": "module x\n", "main.go": "package main\n"})
+
+    def test_run_settings_do_not_fit(self):
+        site = {"index.html": "<html>"}
+        values = self.with_settings({"data": "/app/data"}, None, site)
+        self.assertEqual((values["APP_STACK"], values["DATA_ENABLED"], values["DATA_PATHS"]), ("static", 0, ""))
+        self.assertIn("постоянная папка из настроек запуска не нужна: это сайт из готовых файлов", values["RUNTIME_WARNINGS"])
+        with self.assertRaisesRegex(ManifestError, "у статического сайта"):
+            self.with_settings({"data": "/app/data"}, {"version": 1, "capabilities": {"data": {"enabled": True}}}, site)
+        uploads = {"version": 1, "capabilities": {"uploads": {"enabled": True, "allowed": ["png"]}}}
+        with self.assertRaisesRegex(ManifestError, "уже лежат загрузки"):
+            self.with_settings({"data": "/data/uploads"}, uploads, {"go.mod": "module x\n", "main.go": "package main\n"})
 
     def test_without_manifest(self):
         values = parse(None, project({"requirements.txt": "flask\n", "app.py": "app = Flask(__name__)\n"}))

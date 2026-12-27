@@ -51,7 +51,7 @@ MAX_ANSWERED = 50
 MAX_REQUEST = 128 * 1024
 # Часы после загрузки подводят. Ответ «из будущего» дальше этого не действует: иначе переведённые назад часы продлили бы его.
 CLOCK_SKEW = 60
-FIELDS = {"deploy": ("app", "repo", "ref", "domain", "sha", "root_dir"), "restart": ("app",), "remove": ("app", "with_data"),
+FIELDS = {"deploy": ("app", "repo", "ref", "domain", "sha", "root_dir", "settings"), "restart": ("app",), "remove": ("app", "with_data"),
           "update": ("sha",), "os_upgrade": ("action",), "ssh_password": ("login", "user")}
 
 
@@ -114,6 +114,8 @@ def context(data):
     if "domain" in data:
         found["domain"] = strict.current_domain(data["app"])
         found["holder"] = strict.read_domains().get(data["domain"], "")
+    if data.get("settings"):
+        found["settings"] = strict.current_settings(data["app"])
     return found
 
 
@@ -260,7 +262,7 @@ def find(number):
     if not item:
         raise Refused(f"запроса {number} нет: на него уже ответили или его срок вышел")
     if item["context"] != context(item["fields"]):
-        raise Refused(f"пока запрос {number} ждал, у приложения сменился репозиторий или домен. Повторите действие в дашборде, "
+        raise Refused(f"пока запрос {number} ждал, у приложения сменился репозиторий, домен или настройки запуска. Повторите действие в дашборде, "
                       "придёт новый запрос")
     return item
 

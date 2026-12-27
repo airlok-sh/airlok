@@ -219,7 +219,7 @@ report_save() {
 }
 
 has_db() { grep -q '^  db:' "$APP_DIR/compose.yml"; }
-has_data() { grep -q '/shared/data:/data' "$APP_DIR/compose.yml"; }
+has_data() { grep -q '/shared/data:/' "$APP_DIR/compose.yml"; }
 
 # missed_night — ночная копия так и не дождалась замка. Остальные виды заказывает человек или публикация: они узнают сразу.
 missed_night() {

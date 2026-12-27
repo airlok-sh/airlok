@@ -22,6 +22,10 @@
   env list ИМЯ              имена переменных
   env set ИМЯ ПЕРЕМЕННАЯ    задать; значение спросит сам
   env unset ИМЯ ПЕРЕМЕННАЯ  убрать
+  settings ИМЯ              порт, постоянная папка и служба
+  settings ИМЯ --port N --data ПУТЬ --service СЛУЖБА
+                            задать; пустое значение "" —
+                            как в airlok.yml
   logs ИМЯ [--lines N] [--follow]
                             вывод приложения
   logs ИМЯ --share|--hide   показать вывод дашборду на час
@@ -77,6 +81,7 @@ sys.dont_write_bytecode = True
 import approvals  # noqa: E402
 import envkey  # noqa: E402
 import osupdates  # noqa: E402
+import runset  # noqa: E402
 import sshkeys  # noqa: E402
 import strict  # noqa: E402
 
@@ -708,7 +713,30 @@ def deploy_details(data):
         lines += [f"ВНИМАНИЕ. {domain} закреплён за приложением {holder}: его посетители попадут в {app}."]
         if serves(holder, domain):
             lines += [f"Сейчас там работает сайт {holder}: пока его не уберут с этого домена, публикация не пройдёт."]
-    return lines
+    return lines + settings_details(app, data.get("settings", ""))
+
+
+def folder_change(now, new):
+    """Что станет с файлами приложения от новых настроек запуска; пусто — ничего."""
+    if not now.get("data") or now["data"] == new.get("data"):
+        return ""
+    if new.get("data"):
+        return f"Постоянная папка одна: прежние файлы приложение увидит в {new['data']}, а в {now['data']} начнёт с пустого."
+    return f"В {now['data']} приложение больше не увидит своих файлов. Сами файлы останутся на сервере."
+
+
+def settings_details(app, text):
+    """Чем настройки запуска из дашборда отличаются от тех, что на сервере."""
+    if not text or text == strict.current_settings(app):
+        return []
+    new = runset.parse(text)
+    try:
+        now = runset.load(app)
+    except runset.Bad:
+        now = {}
+    lines = ["", f"Настройки запуска: {runset.describe(new)}.", f"Сейчас: {runset.describe(now)}."]
+    lost = folder_change(now, new)
+    return lines + [f"ВНИМАНИЕ. {lost}"] * bool(lost)
 
 
 def db_details(data):
@@ -994,6 +1022,78 @@ def cmd_env(args, as_json):
         else:
             say("Внимание: эта же переменная задана в дашборде, и работает значение оттуда. Уберите её там.")
     return offer_restart(app, name)
+
+
+def cmd_settings(args, as_json):
+    """Порт, постоянная папка и служба-сайт, если в проект не положить airlok.yml. Подействуют при публикации."""
+    rest, given = [], {}
+    args = iter(args)
+    for arg in args:
+        if arg[:2] == "--" and arg[2:] in runset.KEYS:
+            given[arg[2:]] = next(args, None)
+            if given[arg[2:]] is None:
+                raise CtlError(f"после {arg} нужно значение")
+        else:
+            rest.append(arg)
+    app = plain(rest, 1)[0]
+    if as_json and given:
+        raise CtlError("с --json работают только команды, которые показывают")
+    # Настройки нужны и до первой удачной публикации: без них чужой проект может и не запуститься.
+    shared_dir(app, claimed=True)
+    if not given:
+        return show_settings(app, as_json)
+    if "port" in given:
+        if not re.fullmatch(r"[0-9]{0,5}", given["port"]):
+            raise CtlError("порт: нужно число от 1 до 65535")
+        given["port"] = int(given["port"] or 0)
+    if given.get("service") and os.path.islink(os.path.join(strict.APPS_ROOT, app, "current")) and not os.path.exists(strict.shared_file(app, "parts.json")):
+        raise CtlError(f"{app} работает без compose, и служба у него одна: выбирать сайт не из чего. С этой настройкой публикация не прошла бы. "
+                       "Чтобы запустить compose целиком, создайте новое приложение под другим именем")
+    try:
+        now = runset.load(app)
+    except runset.Bad:
+        now = {}
+    try:
+        new = runset.clean({**now, **given})
+        lost = folder_change(now, new)
+        if lost and interactive() and not yes(f"{lost} Продолжить?"):
+            raise CtlError("ничего не изменилось")
+        runset.save(app, new)
+    except runset.Bad as e:
+        raise CtlError(str(e)) from e
+    say(f"Готово. Настройки запуска {app}: {runset.describe(new)}.")
+    say("Подействуют при следующей публикации. Если настройки запуска заданы и в дашборде, публикация оттуда заменит эти целиком.")
+    return 0
+
+
+def show_settings(app, as_json):
+    try:
+        chosen = runset.load(app)
+    except runset.Bad as e:
+        raise CtlError(str(e)) from e
+    running = runset.read_json(strict.shared_file(app, "run.json")) or {}
+    if as_json:
+        emit({"app": app, "settings": chosen, "running": running})
+        return 0
+    say(f"Заданы: {runset.describe(chosen)}.")
+    if not running:
+        say("С какими настройками приложение работает, сервер узнает при следующей публикации.")
+        return 0
+    say(f"Работает: {runset.describe(running)}." if any(running.get(key) for key in runset.KEYS) else "Работает: без порта и постоянной папки.")
+    folder = chosen.get("data") or running.get("data")
+    if running.get("volumes"):
+        left = f"Внимание: в копии не попадает {', '.join(map(str, running['volumes']))}."
+        if folder:
+            say(f"{left} Постоянная папка одна, сейчас это {folder}. Если сменить её, прежние файлы окажутся на новом месте, а в {folder} приложение начнёт с пустого.")
+        else:
+            say(f"{left} Одну такую папку можно сделать постоянной:")
+            hint(f"settings {app} --data {running['volumes'][0]}")
+    if running.get("stuck"):
+        say(f"Внимание: данные из {', '.join(map(str, running['stuck']))} не попадают в копии, и постоянной папкой это место не сделать: оно общее или системное. "
+            "Если приложение умеет хранить данные в другом месте, укажите ему отдельную папку, например /app/data.")
+    if running.get("services"):
+        say(f"Службы: {', '.join(str(service.get('name')) for service in running['services'])}.")
+    return 0
 
 
 def show_env(app, user, panel, as_json):
@@ -1427,7 +1527,7 @@ def cmd_doctor(args, as_json):
 
 
 COMMANDS = {"status": cmd_status, "policy": cmd_policy, "approvals": cmd_approvals, "approve": cmd_approve, "deny": cmd_deny,
-            "repo": cmd_repo, "domain": cmd_domain, "env": cmd_env, "logs": cmd_logs,
+            "repo": cmd_repo, "domain": cmd_domain, "env": cmd_env, "settings": cmd_settings, "logs": cmd_logs,
             "restart": cmd_restart, "remove": cmd_remove, "backup": cmd_backup, "update": cmd_update, "panel": cmd_panel, "log": cmd_log,
             "doctor": cmd_doctor}
 # Команды, которые меняют сервер: ответа в JSON у них нет.
@@ -1504,8 +1604,8 @@ def apps_screen():
     do("status")
     if not (app := pick_app()):
         return
-    title = ["Показать логи", "Перезапустить", "Сделать копию", "Сменить репозиторий", "Закрепить домен", "Убрать, данные оставить",
-             "Убрать вместе с данными"]
+    title = ["Показать логи", "Перезапустить", "Сделать копию", "Сменить репозиторий", "Закрепить домен", "Порт и постоянная папка",
+             "Убрать, данные оставить", "Убрать вместе с данными"]
     window = approvals.logs_window()
     shared = window is not None and app in window
     if window is not None:
@@ -1517,9 +1617,20 @@ def apps_screen():
     elif choice == 5:
         do("domain")
         do("domain", "bind", app, ask("Домен: "))
+    elif choice == 6:
+        settings_screen(app)
     elif choice:
-        do(*(("logs", app), ("restart", app), ("backup", "now", app), (), (), ("remove", app), ("remove", app, "--with-data"),
+        do(*(("logs", app), ("restart", app), ("backup", "now", app), (), (), (), ("remove", app), ("remove", app, "--with-data"),
              ("logs", app, "--hide" if shared else "--share"))[choice - 1])
+
+
+def settings_screen(app):
+    do("settings", app)
+    fields = (("port", "Порт"), ("data", "Постоянная папка"), ("service", "Служба-сайт (для compose)"))
+    choice = choose([f"Изменить: {title}" for _, title in fields])
+    if choice:
+        key, title = fields[choice - 1]
+        do("settings", app, f"--{key}", ask(f"{title}, пусто — как в airlok.yml: "))
 
 
 def approvals_screen():

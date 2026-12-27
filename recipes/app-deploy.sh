@@ -96,6 +96,16 @@ EOF
 	[[ $(findmnt -no OPTIONS --target "$dir") == *noexec* ]] || die "не удалось смонтировать ${dir} с noexec"
 }
 
+# folder_forgotten — приложение убирали, оставив данные, и завели снова. Настройки в дашборде теперь новые, а где была папка, помнит только сервер: без неё
+# приложение молча начало бы с пустого места.
+folder_forgotten() {
+	local was now="постоянная папка не задана"
+	[[ $APP_STACK != compose && ! -L $APP_DIR/current && ! -e $APP_DIR/compose.yml ]] || return 0
+	was=$(python3 "$RECIPES_DIR/runset.py" data "$(python3 "$RECIPES_DIR/runset.py" get "$APP_NAME" 2>/dev/null)" 2>/dev/null) || was=""
+	((!DATA_ENABLED)) || now="постоянная папка — ${DATA_PATHS// /, }"
+	[[ -z $was || " $DATA_PATHS " == *" $was "* ]] || die "на сервере остались данные этого приложения: ${APP_DIR}/shared/data. Раньше они были подключены как ${was}, а сейчас ${now}, и приложение начало бы без них. Укажите ${was} в дашборде («Настройки» → «Запуск») и опубликуйте снова. Если данные не нужны, удалите файлы из этой папки"
+}
+
 layout() {
 	step "Каталоги"
 	install -d -m 755 -o root -g root "$APPS_ROOT" "$APP_DIR" "$APP_DIR/shared"
@@ -122,10 +132,12 @@ layout() {
 		ok "загрузки в ${APP_DIR}/shared/uploads: единственное место с записью, noexec"
 	fi
 	if ((DATA_ENABLED)); then
+		! has_files "$APP_DIR/shared/data" || folder_forgotten
 		install -d -m 750 -o "$APP_USER" -g "$APP_USER" "$APP_DIR/shared/data"
 		mount_noexec "$APP_DIR/shared/data"
-		ok "постоянная папка ${APP_DIR}/shared/data, в приложении — /data, noexec"
-	elif [[ -d $APP_DIR/shared/data ]]; then
+		ok "постоянная папка ${APP_DIR}/shared/data, в приложении — ${DATA_PATHS// /, }, noexec"
+	elif [[ -d $APP_DIR/shared/data ]] && has_files "$APP_DIR/shared/data"; then
+		folder_forgotten
 		note "постоянная папка больше не подключена, данные остались в ${APP_DIR}/shared/data"
 	fi
 }
@@ -163,7 +175,8 @@ allocate_port() {
 	die "не нашли свободный порт в диапазоне 3100–3299"
 }
 
-# app_env — переменные, которые задаёт сам рецепт, и пароль базы, которую он заводит.
+# app_env — переменные, которые задаёт сам рецепт, и пароль базы, которую он заводит. Действовать они начнут вместе с новой версией: порт и
+# постоянную папку человек меняет, и прежняя с чужими не заработала бы.
 app_env() {
 	local db_env=$APP_DIR/shared/db.env pw=""
 	if ((DB_ENABLED)); then
@@ -191,8 +204,8 @@ app_env() {
 			echo "UPLOAD_DIR=/data/uploads"
 			echo "UPLOAD_MAX_BYTES=$((UPLOAD_MAX_MB * 1024 * 1024))"
 		fi
-		if ((DATA_ENABLED)); then echo "DATA_DIR=/data"; fi
-	} | write_if_changed "$APP_DIR/shared/app.env" 0600 || true
+		if ((DATA_ENABLED)); then echo "DATA_DIR=${DATA_PATHS##* }"; fi
+	} | write_if_changed "$APP_DIR/shared/app.env.new" 0600 || true
 	# Значения из compose.yml проекта слабее всех остальных: файл стоит первым в env_file.
 	if [[ -n $DOCKER_DEFAULTS ]]; then
 		printf '%s\n' "$DOCKER_DEFAULTS" | write_if_changed "$APP_DIR/shared/defaults.env" 0600 || true
@@ -1147,6 +1160,7 @@ compose_command() {
 }
 
 write_compose() {
+	COMPOSE_NEW=1
 	{
 		cat <<EOF
 name: ${APP_NAME}
@@ -1172,9 +1186,9 @@ EOF
     tmpfs:
       - /tmp:size=64m,noexec,nosuid,nodev
 EOF
-		local dir
+		local dir item mounts=()
 		while IFS= read -r dir; do
-			[[ -z $dir ]] || echo "      - ${dir}:size=32m,mode=0755,noexec,nosuid,nodev,uid=${APP_UID},gid=${APP_GID}"
+			[[ -z $dir ]] || over_data "$dir" || echo "      - ${dir}:size=32m,mode=0755,noexec,nosuid,nodev,uid=${APP_UID},gid=${APP_GID}"
 		done <<<"${WRITABLE_DIRS:-}"
 		if [[ $APP_STACK == nextjs ]]; then
 			echo "      - /app/.next/cache:size=128m,noexec,nosuid,nodev,uid=${APP_UID},gid=${APP_GID}"
@@ -1216,11 +1230,15 @@ EOF
       - path: shared/panel.env
         required: false
 EOF
-		if [[ $APP_STACK != docker ]] || ((UPLOADS_ENABLED || DATA_ENABLED)); then echo "    volumes:"; fi
-		if [[ $APP_STACK != docker ]]; then echo "      - ${RELEASE}:/app:ro"; fi
-		if [[ $APP_STACK == static ]]; then echo "      - ${APP_DIR}/shared/static.conf:/etc/nginx/conf.d/default.conf:ro"; fi
-		if ((DATA_ENABLED)); then echo "      - ${APP_DIR}/shared/data:/data"; fi
-		if ((UPLOADS_ENABLED)); then echo "      - ${APP_DIR}/shared/uploads:/data/uploads"; fi
+		if [[ $APP_STACK != docker ]]; then mounts+=("${RELEASE}:/app:ro"); fi
+		if [[ $APP_STACK == static ]]; then mounts+=("${APP_DIR}/shared/static.conf:/etc/nginx/conf.d/default.conf:ro"); fi
+		for dir in $DATA_PATHS; do mounts+=("${APP_DIR}/shared/data:$dir"); done
+		if ((UPLOADS_ENABLED)); then mounts+=("${APP_DIR}/shared/uploads:/data/uploads"); fi
+		for item in "${DATA_GONE[@]}"; do mounts+=("${item/ /:}"); done
+		if ((${#mounts[@]})); then
+			echo "    volumes:"
+			printf '      - %s\n' "${mounts[@]}"
+		fi
 		if [[ $APP_KIND == web ]]; then echo "    ports: [\"127.0.0.1:${APP_PORT}:${LISTEN_PORT}\"]"; fi
 		cat <<EOF
     mem_limit: ${MEMORY_MB}m
@@ -1247,11 +1265,12 @@ EOF
       test: ["CMD-SHELL", "pg_isready -U app -d app"]
       interval: 5s
       retries: 30
-volumes:
-  pgdata:
 EOF
 		fi
-	} | write_if_changed "$APP_DIR/compose.yml" 0600 || true
+		if ((DB_ENABLED || ${#DATA_GONE[@]})); then echo "volumes:"; fi
+		if ((DB_ENABLED)); then echo "  pgdata:"; fi
+		for item in "${DATA_GONE[@]}"; do printf '  %s:\n    external: true\n    name: %s\n' "${item%% *}" "${item%% *}"; done
+	} | write_if_changed "$APP_DIR/compose.yml" 0600 || (($? == 1)) || die "настройки запуска не записались в ${APP_DIR}/compose.yml: проверьте, есть ли место на сервере"
 }
 
 # </dev/null: compose exec читает stdin и съел бы команды скрипта, который вызвал деплой.
@@ -1329,6 +1348,17 @@ previous_static() {
 	static_conf "$1"
 }
 
+# last_undone ЛОГ — прошлую публикацию оборвали, или вернуть настройки прежней версии ей не удалось. Делаем это сначала: без них не понять, что сейчас
+# главное, том или постоянная папка.
+last_undone() {
+	[[ $(NAME=$APP_NAME unfinished phase) == publish ]] && ! has_parts || return 0
+	if [[ -L $APP_DIR/current ]]; then
+		[[ ! -s $APP_DIR/shared/compose.prev.yml ]] || publish_back "$1"
+	else
+		first_back "$1" settings
+	fi || die "прошлая публикация оборвалась, а настройки прежней версии вернуть не удалось: проверьте, работает ли Docker и есть ли место на диске сервера. Новая версия не запущена"
+}
+
 # save_compose — откат возвращает прежний compose.yml как есть (publish_back): новая версия могла собираться иначе, и по её настройкам прежнюю уже не
 # запустить.
 save_compose() {
@@ -1341,6 +1371,9 @@ save_compose() {
 		((cut)) || replace_file "$shared/static.conf" "$shared/static.prev.conf" || return 1
 	fi
 	((!cut)) || return 0
+	rm -f "$shared/app.prev.env"
+	[[ -f $APP_DIR/compose.yml ]] || rm -f "$shared/compose.prev.yml"
+	[[ ! -f $shared/app.env ]] || replace_file "$shared/app.env" "$shared/app.prev.env" || return 1
 	[[ ! -f $APP_DIR/compose.yml ]] || replace_file "$APP_DIR/compose.yml" "$shared/compose.prev.yml"
 }
 
@@ -1372,12 +1405,14 @@ previous_back() {
 	# Ту же версию публикуют снова, например с другими переменными.
 	[[ $name != "$RELEASE_ID" ]] || same=1
 	RELEASE=$1 BACK_TROUBLE=""
+	data_unused
 	if ! publish_back "$2"; then
 		PUBLISHING=0 BACK_TROUBLE="не вернулась: не удалось записать её настройки. Сервер попробует ещё раз через минуту"
-	elif ! app_back "$2"; then
+	elif data_undo; ! app_back "$2"; then
 		publish_retry
 		BACK_TROUBLE="тоже не запустилась. Сервер будет пробовать запустить её раз в минуту"
 	else
+		cron_back
 		publish_undone
 		previous_answers || BACK_TROUBLE="после возврата не отвечает"
 	fi
@@ -1404,13 +1439,338 @@ listen_port() {
 	((LISTEN_PORT)) || LISTEN_PORT=$(docker image inspect -f '{{json .Config}}' "$RUN_IMAGE" | python3 "$RECIPES_DIR/dockerfile.py" guess-port)
 	known_port
 	[[ $APP_KIND == web ]] && note "приложение слушает порт ${LISTEN_PORT}"
-	# Такой том docker создаст сам, и данные в нём не попадут ни в копии, ни в перенос.
-	local volumes
-	volumes=$(docker image inspect -f '{{json .Config.Volumes}}' "$RUN_IMAGE")
-	if ((!DATA_ENABLED)) && [[ $volumes != null ]]; then
-		note "внимание: образ объявляет VOLUME ${volumes}, но эти данные не копируются. Включите capabilities.data и храните их в /data"
-	fi
 	return 0
+}
+
+# over_data ПАПКА — временная папка закрыла бы собой постоянную: то, что пишет туда приложение, пропадало бы при перезапуске. А на место тома Compose
+# вторую папку не подключает и не запускает приложение совсем.
+over_data() {
+	local dir
+	for dir in $DATA_PATHS; do [[ $1/ != "$dir"/* ]] || return 0; done
+	[[ " ${DATA_GONE[*]#* } " == *" $1 "* ]]
+}
+
+# run_report — как запущено приложение: порт, постоянная папка и служба-сайт, что из этого задал человек, а что — airlok.yml. Одной строкой JSON.
+run_report() {
+	local args=("file_port=$FILE_PORT" "file_data=$FILE_DATA" "file_service=$FILE_SERVICE") paths=$DATA_PATHS
+	((!UPLOADS_ENABLED)) || paths+=" /data/uploads"
+	[[ $APP_KIND != web ]] || args+=("port=$LISTEN_PORT")
+	case $APP_STACK in
+	compose) args+=(build=compose "service=$SITE_SERVICE" "services=$(parts services "$WORK")") ;;
+	docker) args+=(build=docker "volumes=$RUN_VOLUMES" "covers=${RUN_COVERS:-}") ;;
+	static) args+=(build=static) ;;
+	*) args+=(build=files) ;;
+	esac
+	[[ -z ${DATA_FROM:-} ]] || args+=("since=$(date -u +%FT%TZ)")
+	python3 "$RECIPES_DIR/runset.py" report "$RUN_SETTINGS" "${args[@]}" "paths=$paths" "works=$APP_DIR/shared/run.json"
+}
+
+# run_known — запомнить, как запускаем: об этом дашборд узнает и тогда, когда публикация не удастся.
+run_known() {
+	local loose stuck
+	RUN_VOLUMES=null RUN_COVERS=""
+	if [[ $APP_STACK == docker ]]; then
+		RUN_VOLUMES=$(docker image inspect -f '{{json .Config.Volumes}}' "$RUN_IMAGE") || RUN_VOLUMES=null
+		RUN_COVERS=$(code_covered) || RUN_COVERS=""
+	fi
+	[[ -z $RUN_COVERS ]] || note "внимание: VOLUME ${RUN_COVERS} в Dockerfile закрывает код приложения. Том с первым кодом Docker подключит и к новым версиям, и правки на сайт не попадут. Уберите эту строку из Dockerfile, а для данных возьмите отдельную папку, например /app/data"
+	RUN_REPORT=$(run_report) || RUN_REPORT=""
+	loose=$(python3 "$RECIPES_DIR/runset.py" loose "$RUN_REPORT") || loose=""
+	if [[ -n $loose ]] && ((DATA_ENABLED)); then
+		note "внимание: данные из ${loose} в копии не попадают. Постоянная папка у приложения одна, сейчас это ${DATA_PATHS// /, }"
+	elif [[ -n $loose ]]; then
+		note "внимание: данные из ${loose} в копии не попадают, а записать их туда приложение сможет, только если это разрешает образ. Сделайте папку постоянной: в дашборде «Настройки» → «Запуск» или на сервере sudo airlokctl settings ${APP_NAME}"
+	fi
+	stuck=$(python3 "$RECIPES_DIR/runset.py" stuck "$RUN_REPORT") || stuck=""
+	[[ -z $stuck ]] || note "внимание: данные из ${stuck} в копии не попадают, и постоянной папкой это место не сделать: оно общее или системное. Если приложение умеет хранить данные в другом месте, укажите ему отдельную папку, например /app/data, и сделайте её постоянной"
+}
+
+# code_covered — папка образа, где лежит его код, если Dockerfile объявил её томом. У WordPress и Nextcloud она в образе пустая: код туда кладёт запуск.
+code_covered() {
+	local workdir path dir
+	workdir=$(docker image inspect -f '{{.Config.WorkingDir}}' "$RUN_IMAGE") && path=$(python3 "$RECIPES_DIR/runset.py" covers "$RUN_VOLUMES" "$workdir") || return 1
+	[[ -n $path ]] || return 0
+	dir=$(image_files "$path" "$RUN_IMAGE") || return 1
+	[[ -z $(python3 "$RECIPES_DIR/runset.py" code "$dir" "$path" null "$workdir") ]] || echo "$path"
+}
+
+# run_told КОД — рассказ о запуске для агента. Публикация не удалась, а прежняя версия работает — действуют её настройки. Удачной могло ещё и не
+# быть: чей остался контейнер, видно по compose.yml.
+run_told() {
+	local shared=$APP_DIR/shared
+	[[ -n ${AIRLOK_RUN_FILE:-} && -n ${RUN_REPORT:-} ]] || return 0
+	if (($1)) && { [[ -L $APP_DIR/current ]] || { [[ $APP_STACK != compose && -s $APP_DIR/compose.yml ]] && { ((!${COMPOSE_NEW:-0})) || cmp -s "$APP_DIR/compose.yml" "$shared/compose.prev.yml"; }; }; }; then
+		python3 "$RECIPES_DIR/runset.py" failed "$APP_DIR/shared/run.json" "$RUN_REPORT" "$RUN_VOLUMES" "$APP_DIR/compose.yml" "${RUN_COVERS:-}" >"$AIRLOK_RUN_FILE" || true
+	else
+		printf '%s\n' "$RUN_REPORT" >"$AIRLOK_RUN_FILE" || true
+	fi
+}
+
+# app_container — контейнер приложения. По меткам, а не по compose.yml: тот мог остаться от оборванной публикации.
+app_container() {
+	local ids
+	ids=$(app_ids -a --filter label=com.docker.compose.oneoff=False) || return 1
+	echo "${ids%%$'\n'*}"
+}
+
+# has_files ПАПКА — есть ли в ней данные. Пустые папки не в счёт: Docker сам заводит их под вложенные подключения.
+has_files() {
+	local found
+	[[ -d $1 ]] || return 1
+	found=$(find "$1" -mindepth 1 ! -type d -print -quit) || return 2
+	[[ -n $found ]]
+}
+
+# filled ПАПКА — то же, но не посмотрели — это не «файлов нет»: новая версия начала бы с пустой папки.
+filled() {
+	local rc
+	has_files "$1" && rc=0 || rc=$?
+	((rc < 2)) || die "не удалось посмотреть, что лежит в ${1}: новая версия не запущена"
+	return "$rc"
+}
+
+# image_files ПУТЬ ОБРАЗ — что лежит по этому пути в самом образе: папка временного тома (его уберёт deploy_finished).
+image_files() {
+	# Без «_»: в именах томов compose он есть всегда, и чужой том под это имя не попадёт.
+	local seed=airlok-seed-$APP_NAME
+	docker volume rm "$seed" >/dev/null 2>&1 || true
+	docker volume create "$seed" >/dev/null && volume_from "$seed" "$1" "$2" && volume_path "$seed"
+}
+
+# untouched ПАПКА ПУТЬ КОНТЕЙНЕР — приложение сюда ничего не записало: в томе только то, что положил образ.
+untouched() {
+	local image dir
+	image=$(docker inspect -f '{{.Image}}' "$3") && dir=$(image_files "$2" "$image") && diff -rq --no-dereference "$dir" "$1" >/dev/null 2>&1
+}
+
+# data_plan — откуда взять файлы для постоянной папки. Включают её и приложению, которое давно пишет в свой том Docker: молча потерять эти
+# файлы нельзя. Работающего приложения здесь ещё не касаемся, поэтому отказ оставит всё как было.
+#
+# shared/data.from — отметка, что всё в папке положила туда эта же публикация: «ТОМ ПУТЬ», откуда перенесли файлы, или «- -», если своих у
+# приложения не было. Пока новая версия не заработала, главный — том, и после неудачи папку очищает data_undo (lib.sh). Приложение уже пишет в
+# саму папку — главная она: compose.yml указывает на неё только после переноса.
+data_plan() {
+	local data=$APP_DIR/shared/data uploads=$APP_DIR/shared/uploads id mounted="" volumes=null workdir=/app what name path dir copied=() lines own gone paths=$DATA_PATHS
+	DATA_FROM="" DATA_SEED="" DATA_WAS="" DATA_KEPT=() DATA_GONE=() DATA_LOST=() DATA_SPARE=0 DATA_HOME=0
+	[[ $APP_STACK != static ]] || paths=""
+	id=$(app_container) || die "Docker не ответил, работает ли приложение: новая версия не запущена"
+	[[ -z $id ]] || mounted=$(docker inspect -f '{{json .Mounts}}' "$id") || die "Docker не ответил, где приложение хранит данные: новая версия не запущена"
+	if [[ -z $id ]] || folder_stale "$mounted"; then
+		# Контейнер убрали или он не от работающей версии: где лежат данные, помнят compose.yml и app.mounts (data_known).
+		id=""
+		mounted=$(python3 "$RECIPES_DIR/runset.py" mounts "$APP_DIR/compose.yml" "$APP_DIR/shared/app.mounts") || die "не прочитать, где приложение хранит данные: новая версия не запущена"
+		[[ -e $APP_DIR/shared/app.mounts || ! -L $APP_DIR/current || $APP_STACK != docker ]] ||
+			note "контейнера приложения на сервере нет. Если оно хранило данные в своём томе, новая версия их не увидит: тома показывает docker volume ls"
+	fi
+	if [[ $mounted == *"\"Source\":\"$data\""* ]]; then
+		DATA_HOME=1
+		data_settled
+	fi
+	if ((!DATA_HOME)) && [[ -s $data.from ]]; then
+		data_orphan && gone=0 || gone=$?
+		case $gone in
+		0) data_settled ;;
+		1)
+			DATA_SPARE=1
+			mapfile -t copied <"$data.from"
+			[[ ${copied[0]} != -* ]] || copied=()
+			;;
+		*) die "Docker не ответил, цел ли том с файлами приложения: новая версия не запущена" ;;
+		esac
+	fi
+	if [[ $APP_STACK == docker ]]; then
+		volumes=$(docker image inspect -f '{{json .Config.Volumes}}' "$RUN_IMAGE")
+		workdir=$(docker image inspect -f '{{.Config.WorkingDir}}' "$RUN_IMAGE")
+	fi
+	lines=$(python3 "$RECIPES_DIR/runset.py" plan "$paths" "$volumes" "$mounted" "$workdir" "$data" "$( ((!UPLOADS_ENABLED)) || echo /data/uploads)" "${copied[@]}" 2>&1) || die "$lines"
+	while read -r what name path; do
+		if [[ -z $id || $mounted != *"\"$name\""* ]] && [[ $what =~ ^(from|keep|under|cover)$ && $name != - ]]; then
+			volume_gone "$name" && gone=0 || gone=$?
+			((gone < 2)) || die "Docker не ответил, цел ли том ${name} с файлами приложения: новая версия не запущена"
+			((gone)) || { note "тома Docker ${name}, где приложение хранило данные, на сервере больше нет"; continue; }
+		fi
+		case $what in
+		under)
+			dir=$data
+			[[ $name == - ]] || dir=$(volume_path "$name") || die "том Docker ${name}, где приложение хранит данные, не открыть: новая версия не запущена"
+			filled "$dir${path#* }" || continue
+			what="Выберите ${path%% *} целиком"
+			python3 "$RECIPES_DIR/runset.py" clean <<<"{\"data\":\"${path%% *}\"}" >/dev/null 2>&1 || what="Саму ${path%% *} постоянной сделать нельзя, поэтому этому приложению постоянная папка не подойдёт: уберите её из настроек запуска"
+			die "постоянная папка: файлы приложения уже лежат внутри ${path%% *}, и новая папка закрыла бы часть из них. ${what}"
+			;;
+		cover)
+			dir=$data
+			[[ $name == - ]] || dir=$(volume_path "$name") || die "том Docker ${name}, где приложение хранит данные, не открыть: новая версия не запущена"
+			dir+=${path#* }
+			filled "$dir" && ! filled "$uploads" || continue
+			[[ -z $id || $path != *" /." ]] || ! untouched "$dir" "${path%% *}" "$id" || continue
+			die "загрузки (capabilities.uploads) подключаются как /data/uploads, а там у приложения уже лежат файлы, и новая версия их не увидела бы. Скопируйте их: sudo cp -r ${dir}/. ${uploads}/ && sudo chown -R --reference=${uploads} ${uploads} — и опубликуйте снова"
+			;;
+		bound)
+			[[ " $paths " != *" $name "* ]] || die "к ${name} приложения сейчас подключена папка сервера ${path}: её подключили руками, и постоянная папка закрыла бы её файлы. Уберите постоянную папку из настроек запуска или airlok.yml, и всё останется как есть. Или скопируйте файлы из ${path} в ${data}, удалите контейнер — sudo docker rm -f ${id:0:12} — и опубликуйте снова"
+			note "внимание: к ${name} приложения руками подключена папка сервера ${path}. Новая версия её не увидит, а файлы в ней целы"
+			;;
+		moved)
+			DATA_WAS=$name
+			note "внимание: постоянная папка была подключена как ${name}, а теперь — как ${paths// /, }. Её файлы приложение увидит на новом месте, а в ${name} начнёт с пустого"
+			;;
+		from)
+			# Такой том Docker отключает вместе с контейнером, и папка на его месте выглядит пустой.
+			what=$(docker volume inspect -f '{{.Driver}}{{range $k, $v := .Options}} {{$k}}{{end}}' "$name") || die "том Docker ${name}, где приложение хранит ${path}, не открыть: новая версия не запущена"
+			[[ $what == local ]] || die "в ${path} приложения подключён том Docker ${name} с другого диска или по сети: сам Airlok его файлы не перенесёт. Уберите постоянную папку из настроек запуска или airlok.yml, и приложение продолжит работать с этим томом"
+			DATA_KEPT+=("$name $path")
+			;;
+		keep) DATA_GONE+=("$name $path") ;;
+		lost)
+			dir=$(volume_path "$name" 2>/dev/null) && has_files "$dir" || continue
+			[[ -z $id ]] || ! untouched "$dir" "$path" "$id" || continue
+			DATA_LOST+=("$name $path")
+			note "внимание: новая версия не просит сохранять ${path}, где у приложения лежат файлы, и не увидит их. Они целы, том Docker — ${name}$( ((DATA_ENABLED)) || echo ". Если нужны, укажите ${path} как постоянную папку")"
+			;;
+		fresh) DATA_GONE+=("${APP_NAME}_data-$(date +%s)$RANDOM $name") ;;
+		esac
+	done <<<"$lines"
+	data_source "$id"
+	# Папка новая, но в образе или проекте по этому пути уже что-то лежит: без этих файлов приложение может и не запуститься.
+	own=$(python3 "$RECIPES_DIR/runset.py" data "$RUN_SETTINGS")
+	[[ -n $own && $APP_STACK != static ]] || return 0
+	# Образ сам называет папку внутри постоянной или другой свой том: с путём до постоянной он не нашёл бы своих файлов.
+	dir=$([[ $APP_STACK != docker ]] || docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$RUN_IMAGE" | sed -n 's/^DATA_DIR=//p')
+	[[ -z $dir || $dir != "$own"/* && ($dir == "$own" || $volumes != *"\"$dir\""*) ]] || sed -i '/^DATA_DIR=/d' "$APP_DIR/shared/app.env.new"
+	if [[ $APP_STACK != docker ]]; then
+		[[ $own == /app/* ]] || return 0
+		lines=$(python3 "$RECIPES_DIR/runset.py" place "$RELEASE" "${own#/app/}" 2>&1) || die "$lines"
+		dir=$RELEASE/${own#/app/}
+	elif [[ $mounted == *"\"Source\":\"$data\",\"Destination\":\"$own\""* ]] && filled "$data"; then
+		return 0
+	else
+		dir=$(image_files "$own" "$RUN_IMAGE") ||
+			die "не удалось посмотреть, что лежит в ${own} у образа: новая версия не запущена"
+	fi
+	what=$(python3 "$RECIPES_DIR/runset.py" code "$dir" "$own" "$volumes" "$workdir")
+	[[ -z $what ]] || die "в папке ${own} лежит код приложения (${what}), и постоянная папка закрыла бы его. Выберите для данных отдельную папку"
+	[[ -z $DATA_FROM ]] && { ((DATA_SPARE)) || ! filled "$data"; } || return 0
+	what=$(ls -A "$dir") || die "не удалось посмотреть, что лежит в ${own} у образа: новая версия не запущена"
+	[[ -z $what ]] || DATA_SEED=$dir
+}
+
+# data_source КОНТЕЙНЕР — какие файлы приложения перенести в постоянную папку: DATA_FROM, пусто — никаких.
+data_source() {
+	local data=$APP_DIR/shared/data item name path dir used=""
+	DATA_FROM=""
+	for item in "${DATA_KEPT[@]}"; do
+		name=${item%% *} path=${item#* }
+		dir=$(volume_path "$name") || die "том Docker ${name}, где приложение хранит ${path}, не открыть: новая версия не запущена"
+		filled "$dir" || continue
+		# В папке файлы есть, а в томе — только начальные: переносить нечего.
+		if ((!DATA_SPARE)) && [[ -n $1 ]] && filled "$data" && untouched "$dir" "$path" "$1"; then continue; fi
+		[[ -z $DATA_FROM || $DATA_FROM == "$dir" ]] || die "постоянная папка одна, а файлы у приложения сейчас в двух: ${used} и ${path}. /data просит airlok.yml, другую — настройки запуска. Если главное в /data, очистите путь в настройках, а если в другой — уберите capabilities.data из airlok.yml"
+		DATA_FROM=$dir used=$path
+	done
+	[[ -n $DATA_FROM ]] && ((!DATA_SPARE)) && filled "$data" || return 0
+	[[ -z $DATA_WAS ]] || die "постоянная папка одна, и сейчас это ${DATA_WAS}: с её файлами приложение работает. А в ${used} у него лежат другие, и папка закрыла бы их. Чтобы всё осталось как есть, верните в настройках запуска ${DATA_WAS}"
+	die "в постоянной папке уже есть файлы, а в ${used} у приложения сейчас лежат другие. Чтобы ничего не потерять, новую версию не запускаем. Файлы папки: ${data}, файлы приложения: ${DATA_FROM}. $([[ -z $1 ]] || echo "Остановите приложение, чтобы оно не писало дальше: sudo docker stop ${1:0:12}. ")Оставьте нужные в одном из этих мест, другое очистите и опубликуйте снова"
+}
+
+# data_keep — запомнить, где файлы прежней версии. До смены: после возврата она должна найти свои.
+data_keep() {
+	local item name file=$APP_DIR/shared/compose.prev.yml list=$APP_DIR/shared/app.volumes
+	for item in "${DATA_KEPT[@]}"; do
+		[[ ! -s $file ]] || name=$(python3 "$RECIPES_DIR/runset.py" attach "$file" "${item%% *}" "${item#* }" 2>&1) ||
+			die "${name:-настройки прежней версии не записать}. После неудачи она осталась бы без своих файлов, поэтому новую версию не запускаем"
+	done
+	# Приложению без своих настроек запуска правленный руками compose.yml публиковаться не мешал, не мешает и здесь.
+	for item in "${DATA_LOST[@]}" "${DATA_GONE[@]}"; do
+		[[ ! -s $file ]] || name=$(python3 "$RECIPES_DIR/runset.py" attach "$file" "${item%% *}" "${item#* }" 2>&1) || note "внимание: ${name}. Если вернётся прежняя версия, том ${item%% *} придётся подключить руками"
+	done
+	for item in "${DATA_KEPT[@]}" "${DATA_GONE[@]}" "${DATA_LOST[@]}"; do
+		name=${item%% *}
+		grep -qxF -- "$name" "$list" 2>/dev/null || printf '%s\n' "$name" >>"$list" || return 1
+	done
+	for item in "${DATA_GONE[@]}"; do
+		docker volume create --label "com.docker.compose.project=$APP_NAME" "${item%% *}" >/dev/null || return 1
+	done
+}
+
+# data_mark — записать, что главное сейчас не папка (см. data_plan).
+data_mark() {
+	rm -f "$APP_DIR/shared/data.used"
+	if ((${#DATA_KEPT[@]})); then printf '%s\n' "${DATA_KEPT[@]}"; else echo "- -"; fi | write_if_changed "$APP_DIR/shared/data.from" 0600 || true
+	sync "$APP_DIR/shared/data.from"
+}
+
+# data_switch ЛОГ — перенести файлы в постоянную папку. Приложение стоит, пока они копируются: файл базы, снятый на ходу, бывает битым.
+# Звать до write_compose: оборвётся перенос — compose.yml не должен указывать на папку, где файлов только часть.
+data_switch() {
+	local data=$APP_DIR/shared/data id from=${DATA_FROM:-$DATA_SEED} size jobs
+	((DATA_ENABLED || DATA_SPARE)) || return 0
+	id=$(app_container) || die "Docker не ответил, работает ли приложение: файлы не переносим"
+	if [[ -z $from ]] && { [[ -z $id ]] || ((!${#DATA_KEPT[@]})) || { ((!DATA_SPARE)) && filled "$data"; }; }; then
+		((!DATA_SPARE)) || { data_drop && data_settled; } || die "не удалось освободить постоянную папку — причина выше"
+		# Файлов пока нет, но прежняя версия после возврата запишет в своё место, а новая до этого — в папку.
+		((!DATA_ENABLED || DATA_HOME)) || [[ -z $id && -z ${DATA_KEPT[*]} ]] || filled "$data" || data_mark
+		return 0
+	fi
+	# Файлы работающего приложения исчезают на ходу, и du на это жалуется.
+	size=$(du -sB1 "$from" 2>/dev/null | cut -f1) || true
+	((${size:-0} <= $(disk_room "$APP_DIR"))) ||
+		die "не хватает места на диске, чтобы перенести файлы приложения в постоянную папку: нужно $((size / 1048576 + 1)) МБ$([[ ! -d $data.undone ]] || echo ". Место занимают и файлы неудачных публикаций: ${data}.undone")"
+	stage start "переносим файлы в постоянную папку"
+	CRON_OFF=1
+	stop_cron "$APP_NAME"
+	jobs=$(app_ids --filter label=com.docker.compose.oneoff=True) || die "Docker не ответил, идут ли задачи по расписанию: файлы не переносим"
+	# shellcheck disable=SC2086 # id без пробелов
+	[[ -z $jobs ]] || docker stop $jobs >>"$1" 2>&1 || die "задача по расписанию не остановилась, поэтому файлы не переносим"
+	if [[ -n $id ]]; then
+		SWAPPED=1
+		publish_stopped "$id" || die "не удалось записать шаг публикации на диск: проверьте, есть ли место на сервере"
+		docker stop "$id" >>"$1" 2>&1 || die "приложение не остановилось, поэтому файлы не переносим"
+	fi
+	((!DATA_SPARE)) || { data_drop && data_settled; } || die "не удалось освободить постоянную папку — причина выше"
+	# Первые файлы приложение могло записать, пока его останавливали. Легли они в саму папку — начальные туда уже нельзя.
+	data_source "$id"
+	[[ -n $DATA_FROM ]] || ! filled "$data" || return 0
+	data_mark
+	from=${DATA_FROM:-$DATA_SEED}
+	[[ -n $from ]] || return 0
+	cp -a -- "$from/." "$data/" && chown -hR "$APP_UID:$APP_GID" "$data" && chmod 750 "$data" && sync -f "$data" ||
+		die "файлы приложения не скопировались в постоянную папку — причина выше"
+	if [[ -n $DATA_FROM ]]; then
+		ok "файлы приложения перенесены в постоянную папку; прежние остались в томе Docker"
+	else
+		((!DATA_HOME)) && [[ -n $id || -n ${DATA_KEPT[*]} ]] || data_settled
+		ok "в постоянную папку скопированы начальные файлы"
+	fi
+}
+
+# data_settled — с этой минуты главная постоянная папка, а не том, из которого её заполнили.
+data_settled() { rm -f "$APP_DIR/shared/data.from" "$APP_DIR/shared/data.used"; }
+
+# data_used — сейчас с папкой начнёт работать новая версия: с этой минуты там не только копия.
+data_used() { [[ ! -e $APP_DIR/shared/data.from ]] || { touch "$APP_DIR/shared/data.used" && sync "$APP_DIR/shared/data.used"; }; }
+
+# cron_back — снова запустить задачи по расписанию, которые остановил data_switch.
+cron_back() {
+	((${CRON_OFF:-0})) || return 0
+	CRON_OFF=0
+	start_cron_timers "$APP_NAME" || note "внимание: задачи по расписанию не запустились. Запустить: sudo airlokctl restart ${APP_NAME}"
+}
+
+# data_known — запомнить, в каких томах приложение хранит данные. Уберут контейнер — имя безымянного тома больше взять неоткуда. А названный в
+# compose.yml том найдут и перезапуск, и служба возврата, и сам человек.
+data_known() {
+	local id mounted moved="" name path by dir list=$APP_DIR/shared/app.volumes
+	id=$(app_container) && [[ -n $id ]] && mounted=$(docker inspect -f '{{json .Mounts}}' "$id") &&
+		moved=$(python3 "$RECIPES_DIR/runset.py" remember "$APP_DIR/shared/app.mounts" "$mounted") &&
+		python3 "$RECIPES_DIR/runset.py" attach "$APP_DIR/compose.yml" "$mounted" || note "внимание: не удалось записать, в каких томах приложение хранит данные"
+	while read -r name path by; do
+		[[ -n $name ]] || continue
+		grep -qxF -- "$name" "$list" 2>/dev/null || printf '%s\n' "$name" >>"$list" || true
+		[[ $by == volume ]] && dir=$(volume_path "$name" 2>/dev/null) && has_files "$dir" || continue
+		note "внимание: раньше ${path} приложения лежала в томе Docker ${name}, а сейчас там другой том. Прежние файлы целы"
+	done <<<"$moved"
+	[[ ! -d $APP_DIR/shared/data.undone ]] || ! has_files "$APP_DIR/shared/data.undone" ||
+		note "в ${APP_DIR}/shared/data.undone лежат файлы неудачных публикаций. Если они не нужны, удалите их"
 }
 
 # release_command ПРЕДЫДУЩИЙ_РЕЛИЗ — run.release из airlok.yml (миграции базы): после бэкапа базы
@@ -1427,10 +1787,19 @@ release_command() {
 	stage start "команда перед запуском"
 	if ! python3 "$RECIPES_DIR/cron.py" release "$APP_NAME" "$RELEASE_CMD"; then
 		# compose.yml уже указывает на новую версию: перезапуск из дашборда поднял бы именно её.
-		if [[ -n $prev ]]; then
+		if [[ -n $prev ]] && { ((${SWAPPED:-0})) || [[ -z $(app_ids --filter label=com.docker.compose.oneoff=False) ]]; }; then
+			# Прежнюю версию останавливали ради переноса файлов, или её контейнера не было и до публикации.
+			previous_back "$prev" "$APP_DIR/shared/deploy.log"
+			die "команда перед запуском (run.release) не прошла — новая версия не запущена, ${BACK}. Причина в выводе выше"
+		elif [[ -n $prev ]]; then
 			RELEASE=$prev
 			# Прежний контейнер не останавливали, и трогать его не надо: с новыми переменными он пересоздался бы.
-			if publish_back "$APP_DIR/shared/deploy.log"; then publish_undone; else PUBLISHING=0; fi
+			if publish_back "$APP_DIR/shared/deploy.log"; then
+				data_undo
+				publish_undone
+			else
+				PUBLISHING=0
+			fi
 		fi
 		die "команда перед запуском (run.release) не прошла — новая версия не запущена${prev:+, работает прежняя}. Причина в выводе выше"
 	fi
@@ -1451,6 +1820,21 @@ cron_setup() {
 	ok "задач: ${n}, время московское, вывод — в логах приложения и в journalctl -u 'airlok-cron@${APP_NAME}_*'"
 }
 
+# copy_before — копия базы и постоянной папки перед публикацией.
+copy_before() {
+	local copy
+	if ! copy=$("$RECIPES_DIR/app-backup.sh" "$APP_NAME" --before-deploy 2>&1); then
+		printf '%s\n' "$copy"
+		die "копия данных перед публикацией не удалась, деплой остановлен: $(sed -n 's/^.*Ошибка:[^ ]* //p' <<<"$copy" | tail -1)"
+	fi
+	if [[ -z $copy ]]; then
+		note "копии данных перед публикацией нет: у прежней версии нет ни базы, ни постоянной папки"
+		return 0
+	fi
+	printf '%s\n' "$copy"
+	ok "копия данных перед публикацией"
+}
+
 deploy() {
 	if [[ $APP_STACK == compose ]]; then
 		parts_deploy
@@ -1461,28 +1845,30 @@ deploy() {
 	# Дальше копия базы, миграции и смена контейнера: оборванные посередине, они оставили бы сайт
 	# лежать. Отсюда остановку публикации on_term не выполняет, а доводит её до конца.
 	job_phase "$PUBLISH_UNIT" finish
-	local prev="" log=$APP_DIR/shared/deploy.log
+	local prev="" was="" log=$APP_DIR/shared/deploy.log
 	[[ -L $APP_DIR/current ]] && prev=$(readlink -f "$APP_DIR/current")
 
-	if ((DB_ENABLED || DATA_ENABLED)) && [[ -n $prev ]]; then
-		local copy
-		if ! copy=$("$RECIPES_DIR/app-backup.sh" "$APP_NAME" --before-deploy 2>&1); then
-			printf '%s\n' "$copy"
-			die "копия данных перед публикацией не удалась, деплой остановлен: $(sed -n 's/^.*Ошибка:[^ ]* //p' <<<"$copy" | tail -1)"
-		fi
-		printf '%s\n' "$copy"
-		ok "копия данных перед публикацией"
-	fi
+	((!DB_ENABLED && !DATA_ENABLED)) || [[ -z $prev ]] || copy_before
 
 	private_log "$log"
 	listen_port
+	run_known
+	last_undone "$log"
+	data_plan
 	publish_ready
-	save_compose && publish_begin "$prev" || die "не удалось записать шаг публикации на диск: проверьте, есть ли место на сервере"
+	# Ни одна версия ещё не признана рабочей, а приложение работает: после неудачи останется тем же.
+	[[ -n $prev ]] || was=$(app_ids --filter label=com.docker.compose.oneoff=False) || die "Docker не ответил, работает ли приложение: новая версия не запущена"
+	save_compose || die "не удалось записать шаг публикации на диск: проверьте, есть ли место на сервере"
+	data_keep || die "не удалось записать, где прежняя версия хранит файлы, поэтому новую не запускаем — причина выше"
+	publish_begin "$prev" "${was%%$'\n'*}" || die "не удалось записать шаг публикации на диск: проверьте, есть ли место на сервере"
+	data_switch "$log"
 	[[ $APP_STACK == static ]] && static_conf
+	[[ ! -f $APP_DIR/shared/app.env.new ]] || mv -f "$APP_DIR/shared/app.env.new" "$APP_DIR/shared/app.env"
 	write_compose
 	if ((DB_ENABLED)); then
 		compose up -d --wait db >"$log" 2>&1 || die "база не запустилась, лог: ${log}$(hub_hint "$log")"
 	fi
+	data_used || die "не удалось записать шаг публикации на диск: проверьте, есть ли место на сервере"
 	release_command "$prev"
 	# Без базы лог копится от публикации к публикации: про Docker Hub смотрим только этот запуск.
 	local mark
@@ -1509,8 +1895,15 @@ deploy() {
 			((crashed)) && die "новая версия падает при запуске (${reason:-причина ${where}}), ${BACK}"
 			die "новая версия не запустилась${reason:+ (${reason})}, ${BACK}"
 		fi
+		if [[ -n $prev ]] && settings_new; then
+			[[ -n $reason || ${LAST_HEALTH_CODE:-000} != 000 || $APP_KIND == worker ]] || ((crashed)) || reason="на порту ${LISTEN_PORT} никто не ответил"
+			previous_back "$prev" "$log"
+			die "с новыми настройками запуска приложение не заработало (${reason:-причина ${where}}), ${BACK}"
+		fi
 		# Возвращаться не к чему: приложение остаётся как есть и может ещё подняться.
 		publish_undone
+		data_settled
+		data_known
 		[[ -z $reason ]] || die "$reason"
 		if ((crashed)) || [[ $APP_KIND == worker ]]; then
 			die "приложение падает при запуске — причина ${where}. Если ему не хватает переменных окружения, задайте их $(env_where "$APP_NAME") и опубликуйте снова"
@@ -1524,6 +1917,10 @@ deploy() {
 		die "приложение не ответило за 2 минуты: оно должно слушать порт из переменной PORT на 0.0.0.0"
 	fi
 	release_works
+	data_settled
+	data_known
+	cron_back
+	# Журнал — последним: оборвут раньше, и служба возврата снимет отметки о переносе и включит задачи по расписанию.
 	publish_end
 	if [[ $APP_KIND == worker ]]; then
 		ok "фоновое приложение работает"
@@ -1531,7 +1928,8 @@ deploy() {
 		ok "приложение отвечает на 127.0.0.1:${APP_PORT}"
 		unknown_host
 	fi
-	clean_releases
+	# Версия уже работает: неудачная уборка не делает публикацию неудачной.
+	clean_releases || true
 }
 
 # unknown_host — предупредить, если сайт отвечает на проверку, а посетителю, который пришёл по домену, отказывает: Django, Vite и другие пускают
@@ -1550,7 +1948,12 @@ unknown_host() {
 
 # release_works — новая версия работает: с этой минуты приложение на ней. По built_as узнаем способ запуска, когда приложение уберут, оставив данные.
 release_works() {
+	# Остановка службы публикации отсюда уже ничего не отменяет, а шаг, оборванный вместе с ней, назвал бы удачную публикацию неудачной.
+	trap '' TERM INT HUP
+	WORKS=1
 	ln -sfn "$RELEASE" "$APP_DIR/current"
+	RUN_REPORT=$(run_report) || RUN_REPORT=""
+	[[ -z $RUN_REPORT ]] || printf '%s\n' "$RUN_REPORT" | write_if_changed "$APP_DIR/shared/run.json" 0600 || true
 	rm -f "${RELEASE}.untried"
 	case $APP_STACK in
 	compose) rm -f "$APP_DIR/shared/built_as" ;;
@@ -1881,24 +2284,32 @@ claim_domain() {
 # put_back ЛОГ — публикация упала между сменой настроек и своим откатом: настройки снова прежние, и приложение запущено. Не вышло — журнал остаётся, и
 # доделает служба airlok-recover.
 put_back() {
-	local base=0
+	local base=0 works=0 trouble="Прежняя версия не запустилась, сервер будет пробовать запустить её раз в минуту"
+	data_unused
 	if publish_back "$1"; then
 		if has_parts || [[ ! -L $APP_DIR/current ]]; then
-			publish_undone
-			return 0
+			if has_parts || first_back "$1"; then
+				publish_undone
+				return 0
+			fi
+			# В журнале остаётся прежний шаг: по нему служба возврата знает, какой контейнер запустить.
+			trouble="Приложение остановилось, сервер будет пробовать запустить его раз в минуту"
+		else
+			# Базу могла впервые включить новая версия, а в прежних настройках её нет. В подоболочке: start_again снимает CUT, а он ещё нужен app_back.
+			! grep -qs '^  db:' "$APP_DIR/compose.yml" || (start_again compose up -d --no-deps db) >>"$1" 2>&1 || base=1
+			# Прежний контейнер работает — не трогаем: с новыми переменными он пересоздался бы.
+			((${SWAPPED:-0})) || [[ -z $(compose ps -q --status running app 2>/dev/null) ]] || works=1
+			data_undo
+			if { ((works)) || app_back "$1"; } && ((!base)); then
+				publish_undone
+				return 0
+			fi
+			publish_retry
 		fi
-		# Базу могла впервые включить новая версия, а в прежних настройках её нет. В подоболочке: start_again снимает CUT, а он ещё нужен app_back.
-		! grep -qs '^  db:' "$APP_DIR/compose.yml" || (start_again compose up -d --no-deps db) >>"$1" 2>&1 || base=1
-		# Прежний контейнер работает — не трогаем: с новыми переменными он пересоздался бы.
-		if { ((!${SWAPPED:-0})) && [[ -n $(compose ps -q --status running app 2>/dev/null) ]] || app_back "$1"; } && ((!base)); then
-			publish_undone
-			return 0
-		fi
-		publish_retry
 	fi
 	PUBLISHING=0
 	BACK_TROUBLE="не запустилась"
-	DIE_MSG="${DIE_MSG:-публикация оборвалась}. Прежняя версия не запустилась, сервер будет пробовать запустить её раз в минуту"
+	DIE_MSG="${DIE_MSG:-публикация оборвалась}. $trouble"
 	# Итог для дашборда агент берёт из последней такой строки.
 	printf '%sОшибка:%s %s\n' "$C_RED" "$C_0" "$DIE_MSG" >&2
 }
@@ -1906,7 +2317,7 @@ put_back() {
 deploy_finished() {
 	# RELEASE_ID, а не RELEASE: при откате RELEASE указывает уже на предыдущую версию.
 	local code=$1 version=${RELEASE_ID:-} took=$((SECONDS - STARTED))
-	local what="версия ${version}${AIRLOK_RELEASE_TITLE:+ «${AIRLOK_RELEASE_TITLE}»}" status domain="" outcome=failed
+	local what="версия ${version}${AIRLOK_RELEASE_TITLE:+ «${AIRLOK_RELEASE_TITLE}»}" status domain="" outcome=failed where
 	((code == 0)) && outcome=success
 	((${INTERRUPTED:-0})) && outcome=interrupted
 	# Упали посреди смены версии там, где прежнюю сами не возвращали.
@@ -1916,7 +2327,10 @@ deploy_finished() {
 		own_back
 		clean_releases || true
 	fi
-	rm -rf "${WORK:-/nonexistent}"
+	cron_back
+	run_told "$code"
+	docker volume rm "airlok-seed-$APP_NAME" >/dev/null 2>&1 || true
+	rm -rf "${WORK:-/nonexistent}" "$APP_DIR/shared/app.env.new"
 	if ((code == 0)); then
 		status=success
 		domain=$APP_DOMAIN
@@ -1926,7 +2340,10 @@ deploy_finished() {
 		notify "⚠️ ${APP_NAME}: ${what} не поднялась, вернули предыдущую (${ROLLED_BACK}). Сайт работает на ней. Логи: ${APP_DIR}/shared/deploy.log"
 	elif [[ -L $APP_DIR/current ]]; then
 		status=failed
-		notify "❌ ${APP_NAME}: публикация ${what} не удалась: ${DIE_MSG:-неизвестная ошибка}.$([[ -n ${BACK_TROUBLE:-} ]] || echo " Сайт остался на прежней версии.")"
+		where=" Сайт остался на прежней версии."
+		[[ -z ${BACK_TROUBLE:-} ]] || where=""
+		((!${WORKS:-0})) || where=" Приложение уже работает на новой версии, но публикация не доведена до конца: опубликуйте снова."
+		notify "❌ ${APP_NAME}: публикация ${what} не удалась: ${DIE_MSG:-неизвестная ошибка}.${where}"
 	else
 		status=failed
 		notify "❌ ${APP_NAME}: первая публикация не удалась: ${DIE_MSG:-неизвестная ошибка}."
@@ -2028,6 +2445,26 @@ save_panel_domain() {
 	fi
 }
 
+# run_settings — порт, постоянная папка и служба-сайт, заданные в дашборде (приходят с командой) или на сервере (airlokctl settings). Команды нет —
+# берём запомненные: публикация с самого сервера не должна оставить приложение без его данных.
+run_settings() {
+	if [[ -n ${AIRLOK_APP_SETTINGS:-} ]]; then
+		RUN_SETTINGS=$(printf '%s' "$AIRLOK_APP_SETTINGS" | python3 "$RECIPES_DIR/runset.py" clean 2>&1) || die "$RUN_SETTINGS"
+	else
+		RUN_SETTINGS=$(python3 "$RECIPES_DIR/runset.py" get "$APP_NAME" 2>&1) || die "$RUN_SETTINGS"
+	fi
+	export AIRLOK_RUN_SETTINGS=$RUN_SETTINGS
+}
+
+save_run_settings() {
+	[[ -n ${AIRLOK_APP_SETTINGS:-} && $(python3 "$RECIPES_DIR/runset.py" get "$APP_NAME" 2>/dev/null) != "$RUN_SETTINGS" ]] || return 0
+	local why
+	why=$(python3 "$RECIPES_DIR/runset.py" save "$APP_NAME" "$RUN_SETTINGS" 2>&1) || die "$why"
+}
+
+# settings_new — работающая версия запущена с другими настройками.
+settings_new() { [[ $(python3 "$RECIPES_DIR/runset.py" works "$APP_DIR/shared/run.json") != "$RUN_SETTINGS" ]]; }
+
 # has_data — остались ли данные, которые хранит сам Airlok: база, постоянная папка, загрузки.
 has_data() {
 	local volumes
@@ -2058,6 +2495,15 @@ app_lives() {
 	return 1
 }
 
+# has_volumes — остались ли файлы в томах, куда приложение писало само.
+has_volumes() {
+	local name dir
+	while read -r name; do
+		dir=$(volume_path "$name" 2>/dev/null) && has_files "$dir" && return 0
+	done < <(python3 "$RECIPES_DIR/runset.py" names "$APP_DIR/shared/app.mounts")
+	return 1
+}
+
 # built_as — как приложение запущено сейчас: compose, docker (по Dockerfile), files (по файлам проекта); пусто — ещё никак. Приложение, которое
 # убирали, оставив данные, тоже чем-то было (shared/built_as): база рецепта и тома служб друг другу не подходят.
 built_as() {
@@ -2067,7 +2513,7 @@ built_as() {
 		echo compose
 	elif [[ -L $APP_DIR/current ]]; then
 		echo "$way"
-	elif has_data && [[ $(cat "$APP_DIR/shared/built_as" 2>/dev/null) =~ ^(docker|files)$ ]]; then
+	elif { has_data || has_volumes; } && [[ $(cat "$APP_DIR/shared/built_as" 2>/dev/null) =~ ^(docker|files)$ ]]; then
 		echo "${BASH_REMATCH[1]}"
 	elif [[ ${AIRLOK_MOVED:-} == 1 ]]; then
 		# Следом дашборд перенесёт сюда базу и файлы, а положить их умеем только туда, где их держит сам Airlok.
@@ -2108,10 +2554,13 @@ main() {
 	# Данные приедут следом, и лечь им будет некуда. Старое место пока работает.
 	[[ ${AIRLOK_MOVED:-} != 1 || $AIRLOK_BUILT_AS != compose ]] && [[ ${AIRLOK_MOVED:-} != compose || $AIRLOK_BUILT_AS == compose ]] ||
 		die "на этом сервере остались данные прежнего приложения ${APP_NAME}, и запускалось оно иначе, чем то, что переезжает. Выберите для переезда другое имя или удалите прежние данные"
+	run_settings
 	parts_work
 	load_manifest "$src"
 	APP_NAME=$name
 	panel_domain
+	# Порт, который назвал человек, приложение, собранное по файлам, получит и в PORT.
+	[[ $APP_STACK == static ]] || ((!OWN_PORT)) || CONTAINER_PORT=$OWN_PORT
 	if [[ $APP_KIND == web && -z $APP_DOMAIN ]]; then
 		APP_DOMAIN=$(default_domain)
 		[[ -f $src/airlok.yml ]] || note "airlok.yml нет: ${APP_FRAMEWORK}, адрес ${APP_DOMAIN}, $( ((DB_ENABLED)) && echo "база PostgreSQL, загрузок нет" || echo "без базы и загрузок")"
@@ -2144,6 +2593,7 @@ main() {
 	ensure_users
 	layout
 	save_panel_domain
+	save_run_settings
 	((SOURCE_CHANGED)) || save_git_slug
 	[[ $APP_KIND == web ]] && allocate_port
 	secrets
@@ -2155,6 +2605,7 @@ main() {
 	# Есть ли у приложения из compose тома, известно после публикации.
 	[[ $APP_STACK == compose ]] || backup_setup
 	deploy
+	trap on_term TERM INT HUP
 	[[ $APP_STACK != compose ]] || backup_setup
 	save_source
 	cron_setup

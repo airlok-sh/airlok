@@ -185,6 +185,9 @@ class SwitchBackTest(unittest.TestCase):
     SCRIPT = r"""
 source "$T/deploy.sh"
 APPS_ROOT=$T/apps APP_DIR=$T/apps/shop APP_NAME=shop APP_DOMAIN="" APP_STACK=node APP_KIND=web APP_PORT=3100 DB_ENABLED=0 DATA_ENABLED=0 RELEASE_CMD="" REUSED=0
+FILE_PORT=0 FILE_DATA=0 FILE_SERVICE="" OWN_PORT=0 DATA_PATHS="" UPLOADS_ENABLED=0 RUN_SETTINGS={} LISTEN_PORT=3100
+# Перенос файлов в постоянную папку — в test_run_data.py.
+docker() { :; }; run_known() { :; }; data_plan() { DATA_FROM="" DATA_SEED="" DATA_KEPT=() DATA_GONE=() DATA_LOST=() DATA_SPARE=0 DATA_HOME=0; }; data_known() { :; }
 PUBLISH_UNIT=u STARTED=0 INTERRUPTED=0 HEALTH_WAIT=4 BACK_WAIT=4 UNFINISHED_DIR=$T/unfinished
 RELEASE=$APP_DIR/releases/${NEW:-new} RELEASE_ID=${NEW:-new}
 private_log() { :; }; listen_port() { :; }; recover_later() { echo recover >>"$T/calls"; }; clean_releases() { :; }; unknown_host() { :; }; app_tail() { echo "в логе"; }; app_reason() { :; }
@@ -241,6 +244,27 @@ deploy
         self.assertIn("итог: success", self.deploy(0))
         self.assertEqual((self.read("app"), self.read("calls").count("recover")), ("new ok", 1))
 
+    def test_journal_is_closed_last(self):
+        """Оборвут сразу после удачи — задачи по расписанию, остановленные ради переноса файлов, включить больше некому."""
+        self.write("new", "ok")
+        out = self.deploy(0, STUBS='CRON_OFF=1; start_cron_timers() { [[ ! -e $T/unfinished/shop ]] || echo "задачи включены, журнал открыт"; }')
+        self.assertIn("задачи включены, журнал открыт", out)
+        self.assertIn("не запустились", self.deploy(0, STUBS="CRON_OFF=1; start_cron_timers() { return 143; }"), "версия работает, и публикация удалась")
+
+    def test_stopped_when_the_version_works(self):
+        """TERM получает вся служба разом: команда, оборванная после смены версии, не должна назвать удачную публикацию неудачной."""
+        self.write("new", "ok")
+        for step in ("data_known", "unknown_host", "clean_releases"):
+            with self.subTest(step):
+                self.assertIn("итог: success", self.deploy(0, STUBS=step + "() { command sleep 0.2 & kill -TERM $! $$; wait $!; }; APP_DOMAIN=example.ru"))
+        self.assertIn("итог: success", self.deploy(0, STUBS="clean_releases() { return 1; }"))
+
+    def test_failed_when_the_version_works(self):
+        self.write("new", "ok")
+        out = self.deploy(STUBS="unknown_host() { exit 1; }")
+        self.assertIn("Приложение уже работает на новой версии", out)
+        self.assertNotIn("остался на прежней", out)
+
     def test_back_and_answers(self):
         for busy in ("0", "1"):
             with self.subTest(busy=busy):
@@ -249,6 +273,44 @@ deploy
                 self.assertIn("вернули предыдущую (old)", out)
                 self.assertIn("итог: rolled_back", out)
                 self.assertEqual((self.read("app"), self.read("apps/shop/compose.yml").split()[1]), ("old ok", "old"))
+
+    def test_command_before_start_failed(self):
+        """Команда поработала с новой постоянной папкой и упала. Прежняя версия папку не знает: оставленное в ней не должно сойти за данные."""
+        folder = os.path.join(self.t, "apps/shop/shared/data")
+        os.makedirs(folder)
+        stubs = """RELEASE_CMD=migrate
+data_plan() { DATA_ENABLED=1 DATA_FROM="" DATA_SEED="" DATA_KEPT=() DATA_GONE=() DATA_LOST=() DATA_SPARE=0 DATA_HOME=0; }
+docker() { [[ "$1 $2" != "ps -q" ]] || echo c0ffee; }
+python3() { [[ $1 == */cron.py ]] || { command python3 "$@"; return; }; command sleep 0.05; echo начато >"$APP_DIR/shared/data/db"; return 1; }"""
+        self.assertIn("команда перед запуском (run.release) не прошла", self.deploy(STUBS=stubs))
+        self.assertEqual((self.read("app"), os.listdir(folder)), ("old ok", []))
+        self.assertFalse(os.path.exists(folder + ".from"))
+        (attempt,) = os.listdir(folder + ".undone")
+        self.assertEqual(self.read(f"apps/shop/shared/data.undone/{attempt}/db"), "начато")
+
+    def test_command_before_start_failed_and_nothing_works(self):
+        """Контейнер прежней версии убрали руками ещё до публикации: сказать «работает прежняя» мало, её надо запустить."""
+        self.write("app", "нет")
+        out = self.deploy(STUBS='RELEASE_CMD=migrate; python3() { [[ $1 == */cron.py ]] && return 1; command python3 "$@"; }')
+        self.assertIn("новая версия не запущена, вернули предыдущую (old)", out)
+        self.assertEqual(self.read("app"), "old ok")
+
+    def test_last_publication_was_not_undone(self):
+        """Прошлую публикацию оборвали, а служба возврата ещё не успела: в compose.yml — её настройки, а не прежней версии."""
+        self.write("apps/shop/compose.yml", "image: cut\n    ports:\n")
+        self.write("apps/shop/shared/compose.prev.yml", "image: old\n    ports:\n")
+        self.write("unfinished/shop", f"phase=publish\nprev={os.path.realpath(self.t)}/apps/shop/releases/old\n")
+        self.assertIn("вернули предыдущую (old)", self.deploy(journal=True))
+        self.assertEqual((self.read("app"), self.read("apps/shop/compose.yml").split()[1]), ("old ok", "old"))
+
+    def test_running_app_before_the_first_success(self):
+        """Прошлую публикацию удачной не признали, но приложение работает. Новая не запустилась — остаётся прежнее, со своими настройками."""
+        os.remove(os.path.join(self.t, "apps/shop/current"))
+        self.write("busy", "1")
+        docker = 'docker() { echo "docker $*" >>"$T/calls"; case $* in "ps -q"* | *"if not .State.Error"*) echo c0ffee ;; esac; }'
+        self.assertIn("приложение не запустилось", self.deploy(STUBS=docker))
+        self.assertEqual(self.read("apps/shop/compose.yml").split()[1], "old")
+        self.assertIn("docker start c0ffee", self.read("calls"))
 
     def test_old_version_does_not_start(self):
         """Порт занят и для прежней: журнал остаётся, и служба пробует раз в минуту."""

@@ -14,9 +14,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 AGENT = os.path.join(os.path.dirname(__file__), "..", "recipes", "agent.sh")
 LIB = os.path.join(os.path.dirname(__file__), "..", "recipes", "lib.sh")
+RECIPES = os.path.dirname(AGENT)
 with open(AGENT, encoding="utf-8") as f:
     SOURCE = f.read()
 PARSE_PY = re.search(r"PARSE_PY='\n(.*?)\n'\n", SOURCE, re.S).group(1)
@@ -28,7 +30,7 @@ CHAT = "5f0c2a1e-8d3b-4c7a-9e21-0b6d4f3a2c19"
 def parse(cmd, env_path=os.devnull, query_path=os.devnull, keys_path=os.devnull):
     # Правила, токен проекта и MCP-сервер PARSE_PY пишет в файлы — здесь их некуда девать.
     out = subprocess.run([sys.executable, "-c", PARSE_PY, env_path, query_path, keys_path, os.devnull, os.devnull, os.devnull], input=json.dumps(cmd).encode(),
-                         capture_output=True, check=True)
+                         capture_output=True, check=True, env={**os.environ, "RECIPES_DIR": RECIPES})
     return out.stdout.decode().split("\0")[:-1]
 
 
@@ -201,7 +203,7 @@ class ParseTest(unittest.TestCase):
         sha = "a" * 40
         got = parse({"id": CID, "kind": "deploy", "deploy": {"app": "shop", "repo": "acme/shop", "sha": sha, "ref": "main",
                                                              "root_dir": "web", "title": "Новая  корзина\n", "github_token": ""}})
-        self.assertEqual(got, ["ok", CID, "deploy", "shop", "acme/shop", sha, "main", "web", "Новая корзина", "", "", "0", "", "0"],
+        self.assertEqual(got, ["ok", CID, "deploy", "shop", "acme/shop", sha, "main", "web", "Новая корзина", "", "", "0", "", "0", ""],
                          "без env в команде агент не трогает файл переменных")
 
     def test_deploy_by_link(self):
@@ -209,7 +211,7 @@ class ParseTest(unittest.TestCase):
         deploy = {"app": "shop", "repo": "https://gitflic.ru/project/acme/shop.git", "sha": sha, "ref": "main", "git_auth": auth}
         got = parse({"id": CID, "kind": "deploy", "deploy": deploy})
         self.assertEqual(got[:5], ["ok", CID, "deploy", "shop", "https://gitflic.ru/project/acme/shop.git"])
-        self.assertEqual(got[-2], auth)
+        self.assertEqual(got[-3], auth)
         for repo in ("https://gitverse.ru/acme.git", "http://gitverse.ru/acme/shop.git", "https://gitverse.ru/acme/../shop.git",
                      "https://user:x@gitverse.ru/acme/shop.git", "https://gitverse.ru/acme/shop", "https://gitverse.ru/-x/shop.git"):
             self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "repo": repo}})[0], "bad", repo)
@@ -219,27 +221,36 @@ class ParseTest(unittest.TestCase):
     def test_deploy_domain(self):
         deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
         for domain in ("shop.example.ru", "xn--80aairftm.xn--p1ai", "a1.b-c.io"):
-            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "domain": domain}})[-4], domain)
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "domain": domain}})[-5], domain)
         for domain in ("Shop.Example.ru", "shop..ru", "-shop.ru", "shop.ru; reboot", "shop.ru\n", "shop", "x" * 250 + ".ru", 42):
             self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "domain": domain}})[0], "bad", domain)
 
     def test_deploy_moved(self):
         deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
         for moved, want in ((True, "1"), (False, "0")):
-            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": moved}})[-1], want)
-        self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": True, "compose": True}})[-1], "compose")
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": moved}})[-2], want)
+        self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": True, "compose": True}})[-2], "compose")
         for bad in ({"moved": "да"}, {"moved": True, "compose": 1}):
             self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, **bad}})[0], "bad")
+
+    def test_deploy_settings(self):
+        deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
+        for settings, want in ((None, ""), ({}, "{}"), ({"port": 3001, "data": "/app/data/"}, '{"data":"/app/data","port":3001}'), ({"service": "web", "port": 0}, '{"service":"web"}')):
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "settings": settings}})[-1], want)
+        for bad in ("x", [], {"port": "80"}, {"port": 70000}, {"data": "/etc"}, {"data": "/app/../etc"}, {"data": "/x\n"}, {"service": "a b"}, {"database": True}):
+            got = parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "settings": bad}})
+            self.assertEqual(got[0], "bad", bad)
+            self.assertIn("настройки запуска", got[2])
 
     def test_deploy_env(self):
         deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "env.json")
             env = [{"name": "API_KEY", "value": "v1:QUJD", "extra": "x"}]
-            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": env}}, path)[-3], "1")
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": env}}, path)[-4], "1")
             with open(path) as f:
                 self.assertEqual(json.load(f), [{"name": "API_KEY", "value": "v1:QUJD"}])
-            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": []}}, path)[-3], "1",
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "env": []}}, path)[-4], "1",
                              "пустой список — в дашборде переменных не осталось, файл очистится")
             for env in ("x", [{"name": "A B", "value": "v1:QUJD"}], [{"name": "A", "value": "plain"}],
                         [{"name": "A", "value": "v1:QUJD\nB=1"}], [{"name": "A"}]):
@@ -321,6 +332,15 @@ class PayloadTest(unittest.TestCase):
             f.write("Корзина\n")
         self.assertEqual(self.payload("result", "success", "Готово", path)["title"], "Корзина")
         self.assertNotIn("title", self.payload("result", "success", "Готово"), "у GitHub заголовок дашборд знает сам")
+
+    def test_run_goes_with_result(self):
+        path = os.path.join(self.tmp.name, "command.run")
+        for text, want in (('{"build": "docker", "port": 3001}\n', {"build": "docker", "port": 3001}), ("", None), ("{", None), ("[1]", None)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            with mock.patch.dict(os.environ, {"RUN_FILE": path}):
+                self.assertEqual(self.payload("result", "failed", "Ошибка").get("run"), want, text)
+        self.assertNotIn("run", self.payload("result", "success", "Готово"))
 
     def test_copy_parts_go_with_result(self):
         """run_data_move отдаёт состав, который записал рецепт, и при неудаче: база уже может быть в хранилище."""
@@ -473,12 +493,17 @@ def server_shell():
     return bash.returncode == 0
 
 
+# Так Docker называет безымянные тома.
+ANONYMOUS = "abc123" + "0" * 58
+
+
 @unittest.skipUnless(server_shell(), "нужны bash 4+ и GNU coreutils, как на сервере")
 class RemoveTest(unittest.TestCase):
     """app-remove.sh: без --with-data данные приложения не трогаются, а чужие контейнеры проекта — никогда."""
 
     STUBS = {
-        "docker": 'echo "docker $*" >>"$CALLS"\ncase "$1 $2" in "ps -a") cat "$PS" ;; esac',
+        "docker": 'echo "docker $*" >>"$CALLS"\ncase "$1 $2" in "ps -a") cat "$PS" ;; "ps -q") [ ! -e "$PS.app" ] || echo c0ffee ;; "inspect -f") cat "$PS.app" ;; '
+                  '"ps "*) ;; "volume inspect") for n; do :; done; [ ! -e "$PS.gone" ] || exit 1; [ ! -e "$PS.label.$n" ] || cat "$PS.label.$n" ;; "volume rm") [ ! -e "$PS.busy.$3" ] ;; esac',
         "systemd-escape": "echo srv-apps-shop-shared-uploads.mount",
         "systemctl": 'echo "systemctl $*" >>"$CALLS"',
         "userdel": 'echo "userdel $*" >>"$CALLS"',
@@ -490,7 +515,7 @@ class RemoveTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(AGENT), "app-remove.sh"), encoding="utf-8") as f:
             src = f.read()
         self.funcs = "\n".join([re.search(r"^compose\(\) \{.*\}$", src, re.M).group(0)] + [
-            re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0) for name in ("stop_containers", "part_volumes", "remove_files")])
+            re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0) for name in ("stop_containers", "remember_mounts", "part_volumes", "drop_moved", "remove_files", "data_left")])
         self.tmp = tempfile.TemporaryDirectory()
         self.bin = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.bin)
@@ -519,10 +544,11 @@ class RemoveTest(unittest.TestCase):
             f.writelines("\t".join(row) + "\n" for row in rows)
 
     def remove(self, with_data):
-        script = 'source "$1"; eval "$2"; APPS_ROOT=$(dirname "$3") APP_DIR=$3 NAME=shop WITH_DATA=$4; stop_containers; remove_files'
+        script = 'source "$1"; eval "$2"; RECIPES_DIR=$(dirname "$1") APPS_ROOT=$(dirname "$3") APP_DIR=$3 NAME=shop WITH_DATA=$4; stop_containers; remove_files'
         env = {**os.environ, "PATH": self.bin + ":" + os.environ["PATH"], "CALLS": self.calls, "PS": self.ps}
         out = subprocess.run(["bash", "-c", script, "bash", LIB, self.funcs, self.app, with_data], env=env, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
+        self.said = out.stdout + out.stderr
         with open(self.calls) as f:
             return f.read().splitlines()
 
@@ -546,6 +572,86 @@ class RemoveTest(unittest.TestCase):
                          "удаляется только том базы приложения, а не все тома с меткой проекта")
         self.assertIn("userdel app-shop", calls)
         self.assertFalse(os.path.exists(self.app))
+
+    def test_volumes_left_after_the_move_to_the_folder(self):
+        with open(self.ps + ".label.shop_data-1", "w") as f:
+            f.write("shop\n")
+        for with_data, want in (("0", []), ("1", [f"docker volume rm {ANONYMOUS}", "docker volume rm shop_data-1", "docker volume rm shop_pgdata"])):
+            with open(os.path.join(self.app, "shared/app.volumes"), "w") as f:
+                f.write(f"{ANONYMOUS}\nshop_data-1\n")
+            self.assertEqual([c for c in self.remove(with_data) if c.startswith("docker volume rm")], want)
+
+    def test_foreign_volume_is_never_deleted(self):
+        """Том другой программы человек подключил к приложению сам: в записях он есть, но удалять его нельзя."""
+        with open(self.ps + ".label.crm_files", "w") as f:
+            f.write("crm\n")
+        with open(self.ps + ".app", "w") as f:
+            json.dump([{"Type": "volume", "Name": "crm_files", "Destination": "/files"}, {"Type": "volume", "Name": ANONYMOUS, "Destination": "/app/data"}], f)
+        with open(os.path.join(self.app, "shared/app.volumes"), "w") as f:
+            f.write("by_hand\n")
+        calls = self.remove("1")
+        self.assertEqual([c for c in calls if c.startswith("docker volume rm")], [f"docker volume rm {ANONYMOUS}", "docker volume rm shop_pgdata"])
+        for name in ("crm_files", "by_hand"):
+            self.assertIn(f"том Docker {name} был подключён к приложению, но завёл его не Airlok", self.said)
+
+    def test_busy_volume_does_not_stop_the_removal(self):
+        open(self.ps + f".busy.{ANONYMOUS}", "w").close()
+        with open(os.path.join(self.app, "shared/app.volumes"), "w") as f:
+            f.write(ANONYMOUS + "\n")
+        self.remove("1")
+        self.assertIn(f"том Docker {ANONYMOUS} с данными приложения остался на сервере", self.said)
+        self.assertFalse(os.path.exists(self.app))
+
+    def test_list_that_cannot_be_written(self):
+        """Приложение убирают и ради места на диске: список томов не записался, но убрать их всё равно надо."""
+        with open(self.ps + ".app", "w") as f:
+            json.dump([{"Type": "volume", "Name": ANONYMOUS, "Destination": "/app/data"}], f)
+        os.mkdir(os.path.join(self.app, "shared/app.volumes"))
+        self.assertIn(f"docker volume rm {ANONYMOUS}", self.remove("1"))
+        self.assertFalse(os.path.exists(self.app))
+        self.assertNotIn("Traceback", self.said)
+
+    def test_container_of_the_undone_version(self):
+        """Прежнюю версию вернуть не вышло, и остался контейнер новой: где данные, знает compose.yml прежней."""
+        with open(self.ps + ".app", "w") as f:
+            json.dump([{"Type": "bind", "Source": f"{self.app}/shared/data", "Destination": "/app/data"}], f, separators=(",", ":"))
+        with open(os.path.join(self.app, "compose.yml"), "w") as f:
+            f.write(f"services:\n  app:\n    volumes:\n      - kept-1:/app/data\nvolumes:\n  kept-1:\n    external: true\n    name: {ANONYMOUS}\n")
+        self.remove("0")
+        with open(os.path.join(self.app, "shared/app.mounts"), encoding="utf-8") as f:
+            self.assertEqual([m["Name"] for m in json.load(f)], [ANONYMOUS])
+
+    def test_says_where_the_data_is(self):
+        with open(os.path.join(self.app, "shared/app.mounts"), "w") as f:
+            json.dump([{"Type": "volume", "Name": ANONYMOUS, "Destination": "/app/data"}], f)
+        env = {**os.environ, "PATH": self.bin + ":" + os.environ["PATH"], "CALLS": self.calls, "PS": self.ps}
+        script = 'source "$1"; eval "$2"; RECIPES_DIR=$(dirname "$1") APP_DIR=$3 NAME=shop; data_left'
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, self.funcs, self.app], env=env, capture_output=True, text=True)
+        self.assertEqual(out.stdout, f"тома Docker shop_pgdata {ANONYMOUS} и {self.app}/shared\n")
+        open(self.ps + ".gone", "w").close()
+        out = subprocess.run(["bash", "-c", script, "bash", LIB, self.funcs, self.app], env=env, capture_output=True, text=True)
+        self.assertEqual(out.stdout, f"{self.app}/shared\n", "пропавших томов не называем")
+
+    def test_volumes_are_remembered(self):
+        """Без контейнера имя безымянного тома не узнать, а публикация под тем же именем должна его найти."""
+        with open(self.ps + ".app", "w") as f:
+            f.write(f'[{{"Type":"volume","Name":"{ANONYMOUS}","Source":"/v","Destination":"/app/data"}},{{"Type":"bind","Source":"/x","Destination":"/data"}}]')
+        want = [{"Type": "volume", "Name": ANONYMOUS, "Destination": "/app/data"}]
+        self.remove("0")
+        with open(self.ps + ".app", "w") as f:
+            json.dump([*want, {"Type": "bind", "Source": f"{self.app}/shared/data", "Destination": "/config"}], f, separators=(",", ":"))
+        open(os.path.join(self.app, "shared/data.from"), "w").close()
+        open(os.path.join(self.app, "compose.yml"), "w").close()
+        self.remove("0")
+        self.assertFalse(os.path.exists(os.path.join(self.app, "shared/data.from")), "приложение писало в папку — главная она")
+        os.remove(self.ps + ".app")
+        # Удаление упало позже, его повторяют: контейнера уже нет, а compose.yml есть.
+        open(os.path.join(self.app, "compose.yml"), "w").close()
+        self.remove("0")
+        with open(os.path.join(self.app, "shared/app.mounts"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), want)
+        open(os.path.join(self.app, "compose.yml"), "w").close()
+        self.assertIn(f"docker volume rm {ANONYMOUS}", self.remove("1"))
 
     def test_foreign_project(self):
         self.containers(("c0ffee", "shop-app-1", self.app), ("dead", "shop-db-1", "/home/u/shop"), ("beef", "shop-bot-1", ""))
@@ -814,7 +920,7 @@ class HeartbeatTest(unittest.TestCase):
     def test_reports_caps(self):
         code = self.code
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state", "restart_part"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state", "restart_part", "run_settings"]', code)
         beat = self.beat()
         self.assertIn("release_links", beat["caps"])
         self.assertNotIn("ai_agent", beat, "без агента поля нет: дашборд не покажет пустой блок")

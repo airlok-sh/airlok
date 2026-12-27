@@ -179,7 +179,12 @@ app_tail() {
 # app_reason [СЛУЖБА] — частые причины неудачного запуска словами; со службой — для приложения из compose. В строгом режиме вывод приложения
 # остаётся на сервере.
 app_reason() {
-	strict_mode || compose logs --no-log-prefix --tail 200 "${1:-app}" 2>/dev/null | python3 "$RECIPES_DIR/container.py" why ${1:+compose} || true
+	local about=(compose) id workdir
+	if [[ -z ${1:-} ]]; then
+		about=()
+		id=$(compose ps -aq app 2>/dev/null) && workdir=$(docker inspect -f '{{.Config.WorkingDir}}' "$id" 2>/dev/null) && about=("${workdir:-/}" "$id") || true
+	fi
+	strict_mode || compose logs --no-log-prefix --tail 200 "${1:-app}" 2>/dev/null | python3 "$RECIPES_DIR/container.py" why "${about[@]}" || true
 }
 
 # missing_env ИМЯ… — какие из этих переменных не заданы ни в дашборде, ни на сервере или заданы пустыми.
@@ -516,16 +521,16 @@ event("health", app, domain, {"status": status, "http_code": int(code) if code.i
 need_root() { [[ $EUID -eq 0 ]] || die "запустите через sudo"; }
 
 # write_if_changed PATH MODE — пишет stdin в файл, только если содержимое отличается.
-# Возвращает 0, если файл изменён: по этому решаем, нужен ли reload сервиса.
+# Возвращает 0, если файл изменён: по этому решаем, нужен ли reload сервиса. 1 — он и был таким, 2 — не записался.
 write_if_changed() {
 	local path=$1 mode=$2 tmp
 	tmp=$(mktemp)
-	cat >"$tmp"
+	cat >"$tmp" || { rm -f "$tmp"; return 2; }
 	if [[ -f $path ]] && cmp -s "$tmp" "$path"; then
 		rm -f "$tmp"
 		return 1
 	fi
-	install -D -m "$mode" "$tmp" "$path"
+	install -D -m "$mode" "$tmp" "$path" || { rm -f "$tmp"; return 2; }
 	rm -f "$tmp"
 	return 0
 }
@@ -778,6 +783,9 @@ load_manifest() {
 	eval "$vars"
 }
 
+# stop_cron ИМЯ — остановить задачи по расписанию, и ту, что уже идёт: она пишет туда же, куда приложение.
+stop_cron() { systemctl stop "airlok-cron@${1}_*.timer" "airlok-cron@${1}_*.service" 2>/dev/null || true; }
+
 # start_cron_timers ИМЯ — снова запустить включённые задачи по расписанию приложения, которые
 # остановил перенос данных. Без задач systemctl отвечает ошибкой — это не сбой.
 start_cron_timers() {
@@ -882,13 +890,24 @@ publish_ready() {
 	[[ ! $(unfinished phase) =~ ^(start|publish)$ ]] || WAS_DOWN=1
 }
 
-# publish_begin ВЕРСИЯ — дальше сайт может лежать. Убьют публикацию — прежнюю версию вернёт служба airlok-recover (settle в app-data.sh). Звать, когда
+# publish_begin ВЕРСИЯ [КОНТЕЙНЕР] — дальше сайт может лежать. Убьют публикацию — прежнюю версию вернёт служба airlok-recover (settle в app-data.sh). Звать, когда
 # прежние настройки запуска уже отложены.
 publish_begin() {
-	local NAME=$APP_NAME
-	unfinished_save phase=publish "prev=$1" || return 1
+	local NAME=$APP_NAME container
+	# Остановленный прошлой публикацией контейнер так и не запустился: пока эта не дошла до переноса, вернуть надо его.
+	container=$(unfinished container) || return 1
+	container=${container:-${2:-}}
+	unfinished_save phase=publish "prev=$1" ${container:+"container=$container"} || return 1
 	PUBLISHING=1
 	recover_later || note "внимание: служба возврата после обрыва не запустилась. Публикацию это не останавливает"
+}
+
+# publish_stopped КОНТЕЙНЕР — его остановили ради переноса файлов. Если ни одна версия ещё не заработала, возвращать будет нечего, а запустить его надо.
+publish_stopped() {
+	local NAME=$APP_NAME prev container
+	prev=$(unfinished prev) && container=$(unfinished container) || return 1
+	# Там мог остаться контейнер от прошлой публикации, и главный — он.
+	unfinished_save phase=publish "prev=$prev" "container=${container:-$1}"
 }
 
 # publish_open — смену версии начали и не закончили мы сами. По журналу об этом не судить: он может быть от публикации, которая идёт рядом.
@@ -914,7 +933,8 @@ publish_undone() { if ((${WAS_DOWN:-0})); then publish_retry; else publish_end; 
 # publish_back ЛОГ — настройки запуска снова от версии, на которую указывает current. Приложение из compose при этом и запускает.
 publish_back() {
 	local NAME=$APP_NAME prev shared=$APP_DIR/shared
-	prev=$(unfinished prev)
+	# Не прочитали — не значит, что новая версия успела заработать.
+	prev=$(unfinished prev) || return 1
 	if [[ -L $APP_DIR/current && $(readlink -f "$APP_DIR/current") != "$prev" ]]; then
 		# Новая версия успела заработать, и настройки — от неё. Служб никто не останавливал, и ждать нечего: разовая, которая закончила бы за это время,
 		# запустилась бы ещё раз.
@@ -929,8 +949,153 @@ publish_back() {
 		parts_back "$prev" "$1" || return 1
 		return 0
 	fi
-	[[ -s $shared/compose.prev.yml ]] && replace_file "$shared/compose.prev.yml" "$APP_DIR/compose.yml" || return 1
+	[[ -s $shared/compose.prev.yml ]] && settings_back
+}
+
+# settings_back — настройки запуска, отложенные перед публикацией (save_compose в app-deploy.sh), снова на месте.
+settings_back() {
+	local shared=$APP_DIR/shared
+	[[ ! -s $shared/compose.prev.yml ]] || replace_file "$shared/compose.prev.yml" "$APP_DIR/compose.yml" || return 1
+	[[ ! -s $shared/app.prev.env ]] || replace_file "$shared/app.prev.env" "$shared/app.env" || return 1
 	[[ ! -s $shared/static.prev.conf ]] || replace_file "$shared/static.prev.conf" "$shared/static.conf"
+}
+
+# app_ids [ФИЛЬТР…] — контейнеры приложения по меткам: compose.yml мог остаться от оборванной публикации. Без фильтра — работающие, и задачи тоже.
+app_ids() {
+	docker ps -q "$@" --filter "label=com.docker.compose.project=${APP_DIR##*/}" --filter "label=com.docker.compose.project.working_dir=$APP_DIR" \
+		--filter label=com.docker.compose.service=app
+}
+
+# first_back ЛОГ [settings] — ни одна версия ещё не признана рабочей, возвращаться не к чему. Но контейнер, который работал до публикации, снова работает со своими
+# настройками, а если его не было — настройки те же, что до публикации: по ним следующая узнаёт, где данные.
+# settings — только настройки и папка: запускать ничего не надо, сейчас начнётся новая публикация.
+first_back() {
+	local NAME=$APP_NAME id other refused="" shared=$APP_DIR/shared
+	id=$(unfinished container) || return 1
+	# Docker молчит — это не «контейнера нет».
+	other=$(app_ids -a --filter label=com.docker.compose.oneoff=False) || return 1
+	if [[ -z $id && -n $other ]]; then
+		data_undo
+		return 0
+	elif [[ -z $id ]]; then
+		# Не было и compose.yml — приложение убирали, оставив данные. Где они, помнит app.mounts, а этот файл уже указывает на постоянную папку.
+		[[ -s $shared/compose.prev.yml || -z $(python3 "$RECIPES_DIR/runset.py" names "$shared/app.mounts") ]] || rm -f "$APP_DIR/compose.yml"
+	elif refused=$(docker inspect -f '{{.State.Error}}' "$id" 2>/dev/null); then
+		other=$(grep -vxF -- "$id" <<<"$other") || true
+	elif [[ -n $(app_ids --filter label=com.docker.compose.oneoff=False) ]]; then
+		# Новый контейнер работает: главное — то, куда пишет он.
+		data_undo
+		return 0
+	else
+		id=""
+	fi
+	settings_back || return 1
+	# Контейнер новой версии создан, но не заработал: останься он рядом с прежним, следующая публикация приняла бы его за приложение.
+	# shellcheck disable=SC2086 # id без пробелов
+	[[ -z $id || -z $other ]] || docker rm -f $other >>"$1" 2>&1 || return 1
+	data_undo
+	[[ -n $(unfinished container) && ${2:-} != settings ]] || return 0
+	if [[ -n $id && -z $refused ]]; then
+		start_again start_stopped "$id" >>"$1" 2>&1 && refused=$(docker inspect -f '{{.State.Error}}' "$id") && [[ -z $refused ]] || return 1
+	else
+		# Прежнего уже нет, или Docker отказал ему (занят порт) и со второй попытки запустил бы без сети. Последний контейнер не удаляем: имена
+		# безымянных томов знает только он, и Compose отдаёт их новому.
+		compose up -d --force-recreate --no-deps app >>"$1" 2>&1 || return 1
+	fi
+}
+
+# data_home — приложение по своему compose.yml пишет в постоянную папку туда, куда переносили файлы.
+data_home() {
+	local data=$APP_DIR/shared/data name path
+	while read -r name path; do
+		if [[ $name == - ]]; then
+			grep -qF "$data:/" "$APP_DIR/compose.yml" 2>/dev/null && return 0
+		else
+			grep -qxF "      - $data:$path" "$APP_DIR/compose.yml" 2>/dev/null && return 0
+		fi
+	done <"$data.from"
+	return 1
+}
+
+# volume_gone ТОМ — такого тома на сервере нет. Код 2 — Docker не ответил, и неизвестно.
+volume_gone() {
+	local names
+	names=$(docker volume ls -q) || return 2
+	[[ $'\n'$names$'\n' != *$'\n'"$1"$'\n'* ]]
+}
+
+# data_orphan — тома, из которого переносили файлы, больше нет: единственные остались в постоянной папке. Код 2 — Docker не ответил, есть ли том.
+data_orphan() {
+	local name path rc
+	while read -r name path; do
+		[[ -n $path && $name != - ]] || continue
+		volume_gone "$name" && rc=0 || rc=$?
+		((rc == 1)) || return "$rc"
+	done <"$APP_DIR/shared/data.from"
+	return 1
+}
+
+# own_mounts — тома Docker, где приложение хранит файлы помимо постоянной папки. Пропавших не называем.
+own_mounts() {
+	local name
+	while IFS= read -r name; do
+		[[ -z $name ]] || ! docker volume inspect "$name" >/dev/null 2>&1 || echo "$name"
+	done < <(python3 "$RECIPES_DIR/runset.py" names "$APP_DIR/shared/app.mounts")
+}
+
+# folder_stale MOUNTS — контейнер остался от версии, которую уже отменили (runset.py stale).
+folder_stale() { [[ $(python3 "$RECIPES_DIR/runset.py" stale "${1:-[]}" "$APP_DIR/compose.yml" "$APP_DIR/shared/data") == stale ]]; }
+
+# data_undo — публикация с постоянной папкой не удалась, и приложение вернётся туда, куда писало раньше: освободить папку. Иначе в следующий раз
+# копия сошла бы за данные. Отметка data.from есть, только пока в папке нет ничего чужого (data_plan в app-deploy.sh). Звать, когда compose.yml уже
+# прежний, а прежняя версия ещё не запущена.
+data_undo() {
+	local data=$APP_DIR/shared/data ids users orphan=0
+	[[ -e $data.from ]] || return 0
+	if ! data_home && { data_orphan || orphan=$?; ((orphan)); }; then
+		# Новая версия или её команда перед запуском могут ещё писать сюда.
+		# shellcheck disable=SC2086 # id без пробелов
+		if ((orphan != 1)) || ! ids=$(app_ids) || ! users=$([[ -z $ids ]] || docker inspect -f '{{.Id}} {{range .Mounts}}{{.Source}} {{end}}' $ids |
+			awk -v dir="$data" '{ for (i = 2; i <= NF; i++) if ($i == dir) { print $1; break } }') ||
+			! { [[ -z $users ]] || docker stop $users >/dev/null; } || ! data_drop; then
+			note "внимание: постоянную папку не удалось освободить, это сделает следующая публикация"
+			return 0
+		fi
+	fi
+	rm -f "$data.from" "$data.used"
+}
+
+# data_unused — стереть копию, с которой ещё никто не работал. До возврата прежней версии: копия могла занять последнее место на диске.
+data_unused() {
+	local data=$APP_DIR/shared/data orphan=0
+	[[ -e $data.from && ! -e $data.used ]] || return 0
+	data_orphan || orphan=$?
+	if ((orphan == 1)) && data_drop; then rm -f "$data.from"; fi
+}
+
+# data_drop — освободить постоянную папку. Нетронутую копию стираем. А если с ней уже работала новая версия (data.used), там могут быть записи
+# посетителей или файлы, которые положил сам человек, — откладываем их, за каждую попытку отдельно.
+data_drop() {
+	local data=$APP_DIR/shared/data old=$APP_DIR/shared/data.undone move='find "$1" -mindepth 1 -maxdepth 1 -exec mv -t "$2" -- {} +' to
+	# Команда перед запуском (миграции) прошла на этой копии, и новой копии нужна заново.
+	rm -f "$APP_DIR/shared/released"
+	[[ -d $data ]] || return 0
+	if [[ ! -d $old/new && (! -e $data.used || -z $(find "$data" -mindepth 1 -cnewer "$data.used" -print -quit)) ]]; then
+		# Код — числом: зовут и из ловушки выхода, а там голый return отдал бы код команды, на которой всё оборвалось.
+		find "$data" -xdev -mindepth 1 -delete || return 1
+		return 0
+	fi
+	# Оборвали на середине — продолжаем в ту же папку.
+	mkdir -p "$old/new" && chown --reference="$data" "$old/new" && chmod --reference="$data" "$old/new" || return 1
+	if mountpoint -q "$data"; then
+		# Папка смонтирована сама на себя (noexec), и mv копировал бы файлы вместо того, чтобы переименовать. Размонтируем её только для этой команды.
+		unshare -m bash -c "while mountpoint -q \"\$1\"; do umount -l \"\$1\" || exit 1; done; $move" bash "$data" "$old/new" || return 1
+	else
+		bash -c "$move" bash "$data" "$old/new" || return 1
+	fi
+	to=$old/$(date +%Y-%m-%d_%H-%M-%S)
+	mv -T "$old/new" "$to" || return 1
+	note "новая версия успела поработать с постоянной папкой, и то, что в ней осталось, отложено в ${to}. Если эти файлы не нужны, удалите их"
 }
 
 unfinished_done() { rm -f "${UNFINISHED_DIR:?}/$NAME" "$UNFINISHED_DIR/$NAME.xid" "$UNFINISHED_DIR/.$NAME.tmp"; }
@@ -945,18 +1110,18 @@ restart_ended() { [[ -n $1 ]] && { [[ -n $2 ]] || ! docker info >/dev/null 2>&1 
 
 # unfinished_then — строки в журнал копии или восстановления: до них приложение ждало запуска или возврата версии, и сделать это надо после них.
 unfinished_then() {
-	local next
-	next=$(unfinished phase)
+	local next container
+	next=$(unfinished phase) container=$(unfinished container)
 	[[ $next =~ ^(start|publish)$ ]] || next=$(unfinished next)
-	[[ -z $next ]] || printf 'next=%s\nprev=%s\n' "$next" "$(unfinished prev)"
+	[[ -z $next ]] || printf 'next=%s\nprev=%s\n%s' "$next" "$(unfinished prev)" "${container:+container=$container}"
 }
 
 # unfinished_resume — копия снята или восстановление не началось: в журнале снова то, что было до них.
 unfinished_resume() {
-	local next prev
-	next=$(unfinished next) prev=$(unfinished prev)
+	local next prev container
+	next=$(unfinished next) prev=$(unfinished prev) container=$(unfinished container)
 	[[ -n $next ]] || { unfinished_done; return 0; }
-	unfinished_save "phase=$next" "prev=$prev" || return 1
+	unfinished_save "phase=$next" "prev=$prev" ${container:+"container=$container"} || return 1
 	recover_later || true
 }
 

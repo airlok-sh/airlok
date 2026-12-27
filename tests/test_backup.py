@@ -34,6 +34,7 @@ echo "$*" >>"$FAKE/calls"
 state() { cat "$FAKE/app"; }
 case "$*" in
 *"config --services"*) printf 'app\ndb\n' ;;
+"ps -q -a"*) echo c0ffee ;;
 *"exec -T db pg_dump"*) [ -e "$FAKE/dump-fails" ] && { echo "нет связи с базой" >&2; exit 1; }
 	printf -- '-- VALUE %s\n%s' "$(cat "$FAKE/db")" "$DUMP_END" ;;
 *pg_database_size*) echo 1000 ;;
@@ -56,7 +57,7 @@ case "$*" in
 *"up -d"*) left=$(cat "$FAKE/busy" 2>/dev/null || echo 0); [ "$left" -gt 0 ] && { echo $((left - 1)) >"$FAKE/busy"; exit 1; }
 	echo running >"$FAKE/app" ;;
 "ps -q"*) [ "$(state)" = running ] && echo c0ffee
-	[ -e "$FAKE/task" ] && echo cafe ;;
+	[ ! -e "$FAKE/task" ] || echo cafe ;;
 "stop cafe") rm "$FAKE/task" ;;
 "pause "*) echo paused >"$FAKE/app" ;;
 "unpause "*) [ "$(state)" = paused ] && echo running >"$FAKE/app" ;;
@@ -355,7 +356,7 @@ used=$(cat "{s.backups}"/*.data.tar.gz "{s.backups}"/before-deploy/*.data.tar.gz
         s = self.server
         os.makedirs(s.unfinished, exist_ok=True)
         journal = os.path.join(s.unfinished, "shop")
-        for was in ("phase=start\nprev=", f"phase=publish\nprev={s.app}/releases/old"):
+        for was in ("phase=start\nprev=", f"phase=publish\nprev={s.app}/releases/old", "phase=publish\nprev=\ncontainer=c0ffee"):
             for work in ('pause_app; [[ $(unfinished phase) == paused ]]; pause_app; unpause_app',
                          'unfinished_save phase=unpacking "$(unfinished_then)"; unfinished_resume'):
                 with self.subTest(was=was, work=work):

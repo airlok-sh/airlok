@@ -38,7 +38,7 @@ import sys
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from composefile import around, clean_path, keeps_data, render, volume_name
+from composefile import around, clean_path, is_database, keeps_data, render, volume_name
 from dockerfile import guess_port
 from envkey import dotenv_line
 from secretmask import Mask
@@ -135,6 +135,18 @@ def site(plan, work):
     name, port = plan["site"]["service"], plan["site"]["port"]
     config = inspected(work, name)
     return port or guess_port(config), name, int(bool(port or config.get("ExposedPorts")))
+
+
+def services(plan, work):
+    """Службы, из которых выбирают сайт, и порты, которые они открывают. Базы в сайты не годятся."""
+    found = []
+    for name, service in plan["services"].items():
+        if is_database(service):
+            continue
+        exposed = [int(port.partition("/")[0]) for port in inspected(work, name).get("ExposedPorts") or {} if port.partition("/")[0].isdigit()]
+        ports = [target for _, target in service["ports"]] + [service["port"]] + sorted(exposed)
+        found.append({"name": name, "ports": [port for port in dict.fromkeys(ports) if port]})
+    return found
 
 
 def own_files(plan, folder):
@@ -626,6 +638,8 @@ def main(argv):
             print("\t".join(row))
     elif command == "site" and len(args) == 1:
         print(*site(load(args[0], "plan.json"), args[0]))
+    elif command == "services" and len(args) == 1:
+        print(json.dumps(services(load(args[0], "plan.json"), args[0])))
     elif command == "render" and len(args) > 2:
         for note in build(args[0], args[1], dict(arg.split("=", 1) for arg in args[2:])):
             print(note)

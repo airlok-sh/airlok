@@ -728,7 +728,7 @@ class Site(Project):
 
     def test_ready_images_without_ports(self):
         notes = self.plan({"services": {"db": {"image": "postgres:18"}, "chat": {"image": "example/chat"}}})["notes"]
-        self.assertIn("Если сайт — одна из служб chat, укажите в airlok.yml app.stack: compose, run.service и run.port", notes[-1])
+        self.assertIn("Если сайт — одна из служб chat, выберите её и порт в настройках запуска", notes[-1])
 
     def test_only_databases(self):
         self.assertIn("будет фоновым, без сайта", self.plan({"services": {"db": {"image": "postgres:18", "ports": ["5432:5432"]}}})["notes"][-1])

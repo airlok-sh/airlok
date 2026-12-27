@@ -21,6 +21,8 @@ from cron import CronError, parse_jobs
 from detect import STACKS, DetectError, build_prefix, detect, runtime_warnings, shell_exec, subprojects
 from dockerfile import DockerfileError, example_value, find_source, read_example
 from envkey import EnvError, read_dotenv
+from runset import DATA_DIR, Bad, inside
+from runset import parse as parse_run_settings
 
 NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -58,6 +60,18 @@ class ComposeRefused(ManifestError):
     def __init__(self, message, optional=False):
         super().__init__(message)
         self.optional = optional
+
+
+class BuiltOtherwise(ManifestError):
+    """Просят compose, а приложение уже работает без него."""
+
+
+def run_settings():
+    """Настройки запуска из дашборда или airlokctl settings (runset.py): заполненное в них главнее airlok.yml."""
+    try:
+        return parse_run_settings(os.environ.get("AIRLOK_RUN_SETTINGS") or "{}")
+    except Bad as e:
+        raise ManifestError(str(e)) from None
 
 
 def section(data, key):
@@ -208,13 +222,30 @@ def parse(data, root, compose=True):
     runtime = section(data, "runtime")
     versions = {k: str(runtime.get(k, "")) for k in ("node", "python", "go")}
     run_command = command(run, "command", "run.command")
-    # airlok.yml только с именем, адресом и переменными не говорит, как запускать приложение: compose по-прежнему в силе.
+    chosen = run_settings()
+    asked = {"FILE_PORT": number(run, "port", 0, 0, 65535), "FILE_SERVICE": command(run, "service", "run.service"),
+             "FILE_DATA": int(flag(section(section(data, "capabilities"), "data"), "enabled"))}
+    service = chosen.get("service") or asked["FILE_SERVICE"]
+    # airlok.yml только с именем, адресом и переменными не говорит, как запускать приложение: compose по-прежнему в силе. Постоянная папка из
+    # настроек запуска тоже: остальные службы без него пропали бы молча.
     given = any(data.get(key) for key in ("build", "run", "runtime", "capabilities"))
-    mode = compose_mode(given, stack, command(run, "service", "run.service")) if compose else ""
-    plan = compose_plan(root, mode, command(run, "service", "run.service"))
+    try:
+        mode = compose_mode(given, stack, service) if compose else ""
+    except BuiltOtherwise as e:
+        if stack or not chosen.get("service"):
+            raise
+        own = os.environ.get("AIRLOK_APP_NAME") or name or "ИМЯ"
+        raise ComposeRefused(f"{e}. Служба-сайт {service} выбрана в настройках запуска. Если compose не нужен, уберите её: в дашборде «Настройки» → «Запуск» или на "
+                             f'сервере sudo airlokctl settings {own} --service ""') from None
+    try:
+        plan = compose_plan(root, mode, service)
+    except ComposeRefused as e:
+        if chosen.get("service"):
+            raise ComposeRefused(f"{e}. Служба-сайт выбрана в настройках запуска: {service}") from None
+        raise
     lost = plan.get("lost")
     if lost is None:
-        return compose_values(data, plan, {"APP_NAME": name, "APP_DOMAIN": domain, "HEALTH_PATH": health, "APP_KIND": kind})
+        return compose_values(data, plan, {"APP_NAME": name, "APP_DOMAIN": domain, "HEALTH_PATH": health, "APP_KIND": kind, **asked}, chosen)
     docker = docker_source(root, stack, dockerfile)
     try:
         if docker:
@@ -233,7 +264,7 @@ def parse(data, root, compose=True):
     caps = section(data, "capabilities")
     db = section(caps, "database")
     db_enabled = flag(db, "enabled") or bool(docker and docker["database"])
-    data_enabled = flag(section(caps, "data"), "enabled")
+    folders = list(dict.fromkeys(([DATA_DIR] if asked["FILE_DATA"] else []) + ([chosen["data"]] if "data" in chosen else [])))
     uploads = section(caps, "uploads")
     exts = uploads.get("allowed", [])
     if not isinstance(exts, list) or not all(isinstance(e, str) and EXT.match(e) for e in exts):
@@ -241,8 +272,14 @@ def parse(data, root, compose=True):
     uploads_enabled = flag(uploads, "enabled")
     if uploads_enabled and not exts:
         raise ManifestError("capabilities.uploads.allowed: перечислите разрешённые расширения")
-    if plan["stack"] == "static" and (uploads_enabled or db_enabled or data_enabled):
-        raise ManifestError("у статического сайта нет своего кода на сервере: база и загрузки ему недоступны")
+    if uploads_enabled and any(inside(folder, f"{DATA_DIR}/uploads") for folder in folders):
+        raise ManifestError(f"постоянная папка: в {DATA_DIR}/uploads уже лежат загрузки из airlok.yml. Выберите другой путь")
+    if plan["stack"] == "static":
+        if uploads_enabled or db_enabled or asked["FILE_DATA"]:
+            raise ManifestError("у статического сайта нет своего кода на сервере: база и загрузки ему недоступны")
+        if folders:
+            folders = []
+            lost.append("постоянная папка из настроек запуска не нужна: это сайт из готовых файлов, своей программы у него нет")
     if plan["kind"] == "worker" and uploads_enabled and flag(uploads, "public", True):
         raise ManifestError("у фонового приложения нет сайта: загрузки только с public: false")
     try:
@@ -293,7 +330,8 @@ def parse(data, root, compose=True):
         "CRON_JOBS": json.dumps(cron, ensure_ascii=False),
         "HEALTH_PATH": health,
         "DB_ENABLED": int(db_enabled),
-        "DATA_ENABLED": int(data_enabled),
+        "DATA_ENABLED": int(bool(folders)),
+        "DATA_PATHS": " ".join(folders),
         "UPLOADS_ENABLED": int(uploads_enabled),
         "UPLOADS_PUBLIC": int(flag(uploads, "public", True)),
         "UPLOAD_MAX_MB": number(uploads, "max_size_mb", 10, 1, 512),
@@ -308,7 +346,10 @@ def parse(data, root, compose=True):
         "DOCKER_CONTEXT": docker["context"] if docker else "",
         "DOCKER_FILE": docker["dockerfile"] if docker else "",
         "DOCKER_TARGET": docker["target"] if docker else "",
-        "DOCKER_PORT": number(run, "port", 0, 0, 65535) or (docker["port"] if docker else 0),
+        "DOCKER_PORT": chosen.get("port") or asked["FILE_PORT"] or (docker["port"] if docker else 0),
+        # Какой порт человек назвал сам, для приложений, собранных по файлам: они получат его и в PORT.
+        "OWN_PORT": chosen.get("port", 0),
+        **asked,
         "DOCKER_ARGS": "\n".join(f"{k}={v}" for k, v in literal_args(docker).items()),
         "DOCKER_DEFAULTS": "\n".join(f"{k}={v}" for k, v in sorted(docker["defaults"].items()) if "\n" not in v) if docker else "",
         "DOCKER_DB_NAMES": " ".join(docker["db_names"]) if docker else "",
@@ -335,7 +376,7 @@ def compose_mode(given, stack, service):
         return "always"
     if stack == "compose" or service and not stack:
         if built:
-            raise ManifestError("приложение уже работает без compose, и данные его лежат иначе. Чтобы запустить compose целиком, создайте новое приложение под другим именем или удалите это вместе с данными")
+            raise BuiltOtherwise("приложение уже работает без compose, и данные его лежат иначе. Чтобы запустить compose целиком, создайте новое приложение под другим именем или удалите это вместе с данными")
         return "always"
     return "" if given or built or stack else "optional"
 
@@ -376,7 +417,7 @@ def compose_plan(root, mode, service):
     return plan
 
 
-def compose_values(data, plan, known):
+def compose_values(data, plan, known, chosen):
     """Настройки приложения, которое запускается из compose целиком."""
     run, caps, build = section(data, "run"), section(data, "capabilities"), section(data, "build")
     extra = [f"build.{key}" for key in build] + [f"run.{key}" for key in ("command", "release") if run.get(key)]
@@ -385,7 +426,9 @@ def compose_values(data, plan, known):
         raise ManifestError(f"приложение запускается из {plan['file']}, поэтому {', '.join(extra)} не подействует: опишите это там")
     if known["APP_KIND"] == "worker":
         plan["site"] = None
-    port = number(run, "port", 0, 0, 65535)
+    port = chosen.get("port") or known["FILE_PORT"]
+    if "data" in chosen:
+        plan["notes"].append("постоянная папка из настроек запуска не нужна: службы compose хранят данные в своих томах, и они сохраняются")
     if plan["site"] and port:
         plan["site"]["port"] = port
     path = os.environ.get("AIRLOK_PLAN_FILE")
@@ -398,8 +441,8 @@ def compose_values(data, plan, known):
     return {
         **dict.fromkeys(("NODE_VERSION", "PYTHON_VERSION", "GO_VERSION", "BUILD_INSTALL", "BUILD_CMD", "BUILD_PREFIX", "BUILD_COMPILE", "BUILD_OUTPUT",
                          "RUN_CMD", "RELEASE_CMD", "UPLOAD_EXTS", "DOCKER_CONTEXT", "DOCKER_FILE", "DOCKER_TARGET", "DOCKER_ARGS", "DOCKER_DEFAULTS",
-                         "DOCKER_DB_NAMES", "DOCKER_DB_ENV", "DOCKER_WARNINGS"), ""),
-        **dict.fromkeys(("APP_BUN", "DB_ENABLED", "DATA_ENABLED", "UPLOADS_ENABLED", "UPLOADS_PUBLIC", "DOCKER_PORT"), 0),
+                         "DOCKER_DB_NAMES", "DOCKER_DB_ENV", "DOCKER_WARNINGS", "DATA_PATHS"), ""),
+        **dict.fromkeys(("APP_BUN", "DB_ENABLED", "DATA_ENABLED", "UPLOADS_ENABLED", "UPLOADS_PUBLIC", "DOCKER_PORT", "OWN_PORT"), 0),
         **known,
         "APP_STACK": "compose",
         "APP_KIND": "web" if plan["site"] else "worker",

@@ -195,6 +195,12 @@ class PartsTest(Data):
         parts.mountpoints({"services": {"web": web}}, self.root)
         self.assertEqual(os.listdir(out), [], "по ссылке наружу не ходим")
 
+    def test_services_to_choose_from(self):
+        plan = self.plan({"services": {"web": {"build": ".", "ports": ["80:3000", "9229:9229"]}, "api": {"build": "."}, "db": {"image": "postgres:16"}}})
+        for name, config in (("web", {"ExposedPorts": {"3000/tcp": {}}}), ("api", {"ExposedPorts": {"8000/tcp": {}, "53/udp": {}}}), ("db", {})):
+            parts.save(json.dumps([{"Config": config}]), self.work, "images", f"{name}.json")
+        self.assertEqual(parts.services(plan, self.work), [{"name": "web", "ports": [3000, 9229]}, {"name": "api", "ports": [53, 8000]}])
+
     def test_port_named_in_dockerfile(self):
         plan = self.plan({"services": {"web": {"build": "."}}})
         for config, want in (({"ExposedPorts": {"8000/tcp": {}}}, (8000, "web", 1)), ({}, (8080, "web", 0))):
@@ -594,6 +600,23 @@ class ModeTest(unittest.TestCase):
                 self.settings(COMPOSE, data, "docker", Dockerfile=self.DOCKERFILE)
         with self.assertRaisesRegex(manifest.ManifestError, "другим способом"):
             self.settings(COMPOSE, {"version": 1, "app": {"stack": "docker"}}, "compose", Dockerfile=self.DOCKERFILE)
+
+    def test_folder_does_not_turn_compose_off(self):
+        """Папку включили в настройках запуска: остальные службы из-за неё не пропадают."""
+        with mock.patch.dict(os.environ, {"AIRLOK_RUN_SETTINGS": '{"data": "/app/data"}'}):
+            values = self.settings(COMPOSE, Dockerfile=self.DOCKERFILE)
+            self.assertEqual((values["APP_STACK"], values["DATA_ENABLED"], values["DATA_PATHS"]), ("compose", 0, ""))
+            self.assertIn("постоянная папка из настроек запуска не нужна: службы compose хранят данные в своих томах", values["RUNTIME_WARNINGS"])
+            values = self.settings(self.DEV, go_mod="module x\n\ngo 1.25\n", main_go="package main\n")
+            self.assertEqual((values["APP_STACK"], values["DATA_PATHS"]), ("go", "/app/data"), "в compose только базы для разработки")
+
+    def test_service_of_an_app_without_compose(self):
+        with mock.patch.dict(os.environ, {"AIRLOK_RUN_SETTINGS": '{"service": "web"}', "AIRLOK_APP_NAME": "shop"}):
+            with self.assertRaisesRegex(manifest.ComposeRefused, r'уже работает без compose.* Служба-сайт web выбрана в настройках запуска.* sudo airlokctl settings shop --service ""'):
+                self.settings(COMPOSE, None, "docker", Dockerfile=self.DOCKERFILE)
+            with self.assertRaises(manifest.ManifestError) as refused:
+                self.settings(COMPOSE, {"version": 1, "app": {"stack": "compose"}}, "docker", Dockerfile=self.DOCKERFILE)
+            self.assertNotIn("настройках запуска", str(refused.exception), "compose просит сам airlok.yml")
 
     def test_databases_for_development(self):
         self.assertEqual(self.stack(self.DEV, main_py="print(1)\n", requirements_txt="flask\n", data={"version": 1, "run": {"command": "python main.py"}}), "python")

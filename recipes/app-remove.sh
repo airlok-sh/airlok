@@ -49,6 +49,7 @@ last_backup() {
 stop_containers() {
 	local down=(down) ids=() foreign tag kept
 	((WITH_DATA)) && down+=(--volumes)
+	remember_mounts
 	foreign=$(foreign_containers "$NAME" "$APP_DIR" | awk -F'\t' '{printf "%s%s", sep, $2; sep = ", "}') || die "Docker не ответил, какие контейнеры есть у приложения — причина выше"
 	if [[ -n $foreign ]]; then
 		note "контейнеры ${foreign} из проекта Docker Compose ${NAME} запущены не Airlok — их не трогаем"
@@ -71,6 +72,7 @@ stop_containers() {
 		docker volume rm "$tag" >/dev/null 2>&1 || true
 	done < <(docker volume ls -q --filter "label=com.docker.compose.project=$NAME" --filter label=airlok.fresh)
 	((!WITH_DATA)) || [[ -n $foreign || (! -f $APP_DIR/shared/parts.json && ! -f $APP_DIR/shared/volumes.new) ]] || drop_volumes
+	((!WITH_DATA)) || drop_moved
 	# Том ИМЯ_pgdata наш, только если Airlok заводил приложению базу (shared/db.env): app-deploy.sh
 	# не публикует приложение с базой поверх чужого тома.
 	if ((WITH_DATA)); then
@@ -84,6 +86,29 @@ stop_containers() {
 	ok "контейнеры остановлены и удалены"
 }
 
+# remember_mounts — где приложение хранило данные: публикация под тем же именем подключит те же тома (data_plan в app-deploy.sh), а удаление с
+# данными уберёт и их (MOVED). Без контейнера имя безымянного тома уже не узнать, поэтому записанное раньше бережём.
+remember_mounts() {
+	local ids mounts=[] file=$APP_DIR/shared/app.mounts
+	MOVED=""
+	[[ -d $APP_DIR/shared && ! -f $APP_DIR/shared/parts.json ]] || return 0
+	ids=$(app_ids -a --filter label=com.docker.compose.oneoff=False) || die "Docker не ответил, где приложение хранит данные"
+	if [[ -n $ids ]]; then
+		mounts=$(docker inspect -f '{{json .Mounts}}' "${ids%%$'\n'*}") || die "Docker не ответил, где приложение хранит данные"
+	fi
+	if [[ -z $ids && ! -s $file ]] || folder_stale "$mounts"; then
+		mounts=$(python3 "$RECIPES_DIR/runset.py" mounts "$APP_DIR/compose.yml" "$file") || die "не прочитать, где приложение хранит данные"
+	fi
+	# Приложение уже пишет в постоянную папку — главная она, даже если публикацию с ней оборвали.
+	[[ $mounts != *"\"Source\":\"$APP_DIR/shared/data\""* ]] || rm -f "$APP_DIR/shared/data.from"
+	MOVED=$(python3 "$RECIPES_DIR/runset.py" names "$file" "$mounts") || die "не прочитать, где приложение хранит данные"
+	if ! { python3 "$RECIPES_DIR/runset.py" remember "$file" "$mounts" >/dev/null && printf '%s\n' "$MOVED" >>"$APP_DIR/shared/app.volumes"; }; then
+		((WITH_DATA)) || die "не записать, в каких томах данные приложения"
+		# Убирают и ради места на диске: список держим в памяти.
+		note "внимание: список томов приложения не записался. Если удаление оборвётся, уберите их сами: docker volume rm ${MOVED//$'\n'/ }"
+	fi
+}
+
 # part_volumes — тома служб приложения из compose, которые есть на сервере. В volumes.new — те, что завела оборванная публикация.
 part_volumes() {
 	local name shared=$APP_DIR/shared
@@ -93,6 +118,34 @@ part_volumes() {
 		[[ ! -f $shared/parts.json ]] || python3 "$RECIPES_DIR/parts.py" get "$shared/parts.json" volumes | sed "s/^/${NAME}_/"
 		[[ ! -f $shared/volumes.new ]] || cat "$shared/volumes.new"
 	} | sort -u)
+}
+
+# drop_moved — тома, куда приложение писало само, и те, что завели вместо постоянной папки (data_keep в app-deploy.sh). Удаляем только свои: безымянные и
+# с меткой приложения. Человек мог подключить к нему и том другой программы.
+drop_moved() {
+	local name label users
+	while IFS= read -r name; do
+		label=$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$name" 2>/dev/null) || continue
+		if [[ $label != "$NAME" && ! $name =~ ^[0-9a-f]{64}$ ]]; then
+			note "том Docker ${name} был подключён к приложению, но завёл его не Airlok: он остаётся на сервере"
+		elif ! docker volume rm "$name" >/dev/null; then
+			users=$(docker ps -a --filter "volume=$name" --format '{{.Names}}' | paste -sd ' ' -) || users=""
+			note "внимание: том Docker ${name} с данными приложения остался на сервере${users:+, его держит контейнер ${users}}. Удалить самому: docker volume rm ${name}"
+		fi
+	done < <({ printf '%s\n' "$MOVED"; cat "$APP_DIR/shared/app.volumes" 2>/dev/null; } | awk 'NF && !seen[$0]++')
+}
+
+# data_left — где на сервере остались данные приложения: тома Docker и папка shared.
+data_left() {
+	local name names=()
+	if [[ -f $APP_DIR/shared/parts.json ]]; then
+		mapfile -t names < <(part_volumes)
+	else
+		mapfile -t names < <(! docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1 || echo "${NAME}_pgdata"; own_mounts)
+	fi
+	name=${names[*]:+тома Docker ${names[*]}}
+	[[ ! -d $APP_DIR/shared ]] || name+="${name:+ и }$APP_DIR/shared"
+	echo "$name"
 }
 
 # drop_volumes — compose down удаляет только тома из последнего compose.yml, а его могло уже не быть, если приложение убирали раньше.
@@ -241,17 +294,7 @@ main() {
 		printf '\n%sГотово:%s приложение %s убрано с сервера вместе с данными\n' "$C_B" "$C_0" "$NAME"
 		return
 	fi
-	if [[ -f $APP_DIR/shared/parts.json ]]; then
-		kept=$(part_volumes | paste -sd ' ' -)
-		kept=${kept:+тома Docker $kept и }
-	elif docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1; then
-		kept="том базы ${NAME}_pgdata и "
-	fi
-	if [[ -d $APP_DIR/shared ]]; then
-		kept+="${APP_DIR}/shared"
-	else
-		kept=${kept% и }
-	fi
+	kept=$(data_left)
 	printf '\n%sГотово:%s приложение %s убрано с сервера%s\n' "$C_B" "$C_0" "$NAME" "${kept:+, данные остались: ${kept}}"
 }
 

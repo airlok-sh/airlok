@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 RECIPES = os.path.join(os.path.dirname(__file__), "..", "recipes")
 LIB = os.path.join(RECIPES, "lib.sh")
@@ -35,6 +36,19 @@ def archive(path, *names):
             item.type = tarfile.SYMTYPE if target else tarfile.DIRTYPE if name.endswith("/") else tarfile.REGTYPE
             item.linkname = target
             tar.addfile(item, io.BytesIO(b"") if item.isreg() else None)
+
+
+class Image:
+    """Что лежит в образе: {путь: empty | full | file}, остального в нём нет."""
+
+    def __init__(self, found, volumes=(), kept=""):
+        self.found, self.mounted = found, (kept, volumes)
+
+    def look(self, path):
+        return self.found.get(path, "absent")
+
+    def mounts(self):
+        return self.mounted
 
 
 class WritableTest(unittest.TestCase):
@@ -85,11 +99,14 @@ class PortsTest(unittest.TestCase):
 class WhyTest(unittest.TestCase):
     def test_reasons(self):
         for line, want in {
-            "django.db.utils.OperationalError: unable to open database file": "держите файл базы в /data",
+            "django.db.utils.OperationalError: unable to open database file": "Держите файл базы в отдельной папке",
             "nginx: [emerg] mkdir() \"/var/cache/nginx/client_temp\" failed (30: Read-only file system)": "приложение пишет в /var/cache/nginx/client_temp",
             "  [Error: EROFS: read-only file system, mkdir '/app/.next/cache']": "приложение пишет в /app/.next/cache",
-            "Trace: Error: EROFS: read-only file system, mkdir './data/'": "приложение пишет в ./data",
-            "OSError: [Errno 30] Read-only file system: 'out.txt'": "приложение пишет в папку контейнера",
+            "Trace: Error: EROFS: read-only file system, mkdir './data/'": "приложение пишет в data",
+            "Trace: Error: ENOENT: no such file or directory, mkdir 'data/upload/'": "приложение пишет в data/upload, а она только для чтения",
+            "OSError: [Errno 30] Read-only file system: 'out.txt'": "приложение пишет в файл out.txt, а он только для чтения. Если это данные, держите этот файл в отдельной папке",
+            "write failed: Read-only file system": "приложение пишет в папку контейнера, а она только для чтения. Если это данные, держите их в отдельной папке",
+            "Error: EACCES: permission denied, mkdir '/app/data/upload/'": "приложению нельзя писать в /app/data/upload: ",
             "/usr/lib/ruby/fileutils.rb:250:in 'Dir.mkdir': Read-only file system @ dir_s_mkdir - /app/tmp (Errno::EROFS)": "приложение пишет в /app/tmp,",
             "redis.exceptions.ConnectionError: Error -3 connecting to redis:6379. Try again.": "приложение не нашло Redis",
             "Error: getaddrinfo ENOTFOUND mongo": "приложение не нашло MongoDB",
@@ -101,6 +118,91 @@ class WhyTest(unittest.TestCase):
             "Error: STRIPE_SECRET_KEY environment variable is not set": "переменной STRIPE_SECRET_KEY: ",
         }.items():
             self.assertIn(want, container.why(f"start\n{line}\nnpm notice\n"), line)
+
+    def test_folder_to_keep(self):
+        """Приложение называет папку от рабочей папки образа, а в настройках запуска нужен полный путь."""
+        error = "Trace: Error: ENOENT: no such file or directory, mkdir '%s'\n  errno: -2,\n  code: 'ENOENT',\n  syscall: 'mkdir'\n}"
+        there = Image({"/app/public": "full", "/app/server": "full", "/app/files": "empty", "/home/node": "full"})
+        for path, keep in (("data/upload/", "/app/data"), ("./data", "/app/data"), ("/app/data/upload", "/app/data"), ("/srv/files/", "/srv/files"), ("../data", "/data"),
+                           # Верхняя папка закрыла бы страницы и код проекта.
+                           ("public/uploads", "/app/public/uploads"), ("server/uploads/a", "/app/server/uploads"), ("files/a", "/app/files"),
+                           ("/home/node/.cache/x", "/home/node/.cache")):
+            self.assertIn(f"а она только для чтения. Если это данные, сделайте папку {keep} постоянной", container.why(error % path, workdir="/app", contents=there), path)
+        self.assertIn("пишет в /app/data/upload, а она", container.why(error % "data/upload/", workdir="/app", contents=there))
+        self.assertEqual(container.why(error % "/tmp/a/b", workdir="/app"), "")
+        self.assertIn("сделайте папку /app/public/uploads постоянной", container.why(error % "public/uploads", workdir="/app"), "что в образе, не узнать — берём саму папку")
+
+    def test_folder_named_without_a_slash(self):
+        for line in ("Error: EROFS: read-only file system, mkdir 'data'\n  errno: -30,\n  code: 'EROFS',\n  syscall: 'mkdir',\n  path: 'data'\n}", "OSError: [Errno 30] Read-only file system: 'data'",
+                     "2026/12/27 mkdir data: read-only file system"):
+            self.assertIn("приложение пишет в /app/data, а она только для чтения. Если это данные, сделайте папку /app/data постоянной", container.why(line, workdir="/app", contents=Image({})), line)
+
+    def test_file_next_to_the_code(self):
+        """Папку с кодом постоянной не сделать, а путь к файлу стал бы папкой: файл надо перенести."""
+        there = Image({"/app": "full", "/app/public": "full", "/app/uploads": "empty"})
+        moved = "держите этот файл в отдельной папке, например /app/data, и сделайте её постоянной"
+        for path, said in (("users.json", moved), ("/app/db.json", moved), ("public/list.json", moved), ("uploads/a.png", "сделайте папку /app/uploads постоянной"), ("store/a.db", "сделайте папку /app/store постоянной")):
+            for line in (f"OSError: [Errno 30] Read-only file system: '{path}'", f"Error: EROFS: read-only file system, open '{path}'", f"open {path}: read-only file system"):
+                self.assertIn(said, container.why(line, workdir="/app", contents=there), line)
+        self.assertIn("например /srv/code/data, и", container.why("OSError: [Errno 30] Read-only file system: 'users.json'", workdir="/srv/code", contents=there))
+        self.assertIn("например /app/data, и", container.why("OSError: [Errno 30] Read-only file system: 'users.json'", workdir="/etc/app", contents=there))
+
+    def test_folder_the_settings_refuse(self):
+        for path in ("/root/.cache/app", "/etc/app"):
+            said = container.why(f"Error: EACCES: permission denied, mkdir '{path}'", workdir="/app", contents=Image({}))
+            self.assertIn(f"приложению нельзя писать в {path}: оно работает не от root. Если там его данные, держите их в отдельной папке, например /app/data, и сделайте её постоянной, и права появятся", said)
+        self.assertIn("сделайте папку /app/logs постоянной, и права появятся", container.why("Error: EACCES: permission denied, mkdir 'logs/a'", workdir="/app", contents=Image({})))
+
+    def test_volume_of_the_image(self):
+        """Том уже говорит, где данные, что бы в нём ни лежало."""
+        there = Image({"/var/lib/shop": "full"}, ["/config", "/var/lib/shop", "/srv"])
+        self.assertIn("сделайте папку /var/lib/shop постоянной", container.why("PermissionError: [Errno 13] Permission denied: '/var/lib/shop/db/a.json'", workdir="/app", contents=there))
+
+    def test_reason_knows_the_container(self):
+        """Рабочая папка и сам контейнер: по ним видно, что лежит в образе."""
+        stubs = '''RECIPES_DIR=/r
+strict_mode() { return 1; }
+compose() { [[ $1 != ps ]] || echo "$ID"; }
+docker() { [[ -n ${@: -1} ]] && echo "$DIR"; }
+python3() { echo "${@:2}"; }
+'''
+        for found, args, want in (({"ID": "c1", "DIR": "/app"}, "", "why /app c1"), ({"ID": "c1", "DIR": ""}, "", "why / c1"), ({"ID": "", "DIR": ""}, "", "why"), ({"ID": "c1", "DIR": "/app"}, "web", "why compose")):
+            done = subprocess.run(["bash", "-euo", "pipefail", "-c", f"{stubs}{func('app_reason', SHARED)}app_reason {args}"], env={**os.environ, **found}, capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, want), done.stderr)
+
+    def test_folder_is_already_on(self):
+        """Вторую постоянной не сделать, а замена отняла бы у приложения первую."""
+        there = Image({}, ["/config"], "/app/data")
+        for line in ("Error: EROFS: read-only file system, mkdir '/config/a'", "Error: EACCES: permission denied, open '/config/a.json'"):
+            said = container.why(line, workdir="/app", contents=there)
+            self.assertIn("Если", said)
+            self.assertIn("храните их в постоянной папке /app/data: она у приложения одна", said)
+            self.assertNotIn("«Запуск»", said)
+
+    def test_contents_of_a_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, items in (("empty", ["uploads/", "uploads/a/", "uploads/.gitkeep"]), ("full", ["public/", "public/css/", "public/css/a.css"]), ("file", ["db.json"]), ("link", ["data -> /data"])):
+                archive(os.path.join(tmp, name), *items)
+            fake = os.path.join(tmp, "docker")
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write(f'''#!/bin/bash
+case $1 in
+inspect) echo '[{{"Type":"volume","Name":"a","Destination":"/config"}},{{"Type":"bind","Source":"/srv/apps/shop/releases/1","Destination":"/app"}},{{"Type":"bind","Source":"/srv/apps/shop/shared/data","Destination":"/app/data"}}]' ;;
+cp)
+	[[ $3 == - ]] || exit 9
+	case ${{2#id:/}} in
+	absent) echo "Error response from daemon: Could not find the file /absent in container id" >&2; exit 1 ;;
+	broken) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
+	*) cat "{tmp}/${{2#id:/}}" ;;
+	esac ;;
+esac
+''')
+            os.chmod(fake, 0o755)
+            contents = container.Contents("id")
+            with mock.patch.dict(os.environ, {"PATH": f"{tmp}:{os.environ['PATH']}"}):
+                self.assertEqual([contents.look("/" + name) for name in ("empty", "full", "file", "link", "absent", "broken")], ["empty", "full", "file", "file", "absent", ""])
+                self.assertEqual(contents.mounts(), ("/app/data", ["/config"]))
+        self.assertEqual((container.Contents().look("/app"), container.Contents().mounts()), ("", ("", [])))
 
     def test_service_of_compose(self):
         for line, want in (("Error connecting to redis: timeout", "не нашла Redis"), ("Connecting to redis…", ""), ("ModuleNotFoundError: No module named 'flask'", "в образе нет пакета flask"),

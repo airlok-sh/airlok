@@ -31,12 +31,12 @@ compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_D
 # psql_in — psql в контейнере базы со входом из конвейера: compose() вход закрывает.
 psql_in() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_DIR" exec -T db psql -U app -d app -q -v ON_ERROR_STOP=1; }
 has_db() { grep -q '^  db:' "$APP_DIR/compose.yml"; }
-has_data() { grep -q '/shared/data:/data' "$APP_DIR/compose.yml"; }
+has_data() { grep -q '/shared/data:/' "$APP_DIR/compose.yml"; }
 
 stop_app() {
 	local services ids
-	# Задачу, которая уже идёт, тоже: её контейнер писал бы в прежнюю папку и держал бы таблицы базы.
-	systemctl stop "airlok-cron@${NAME}_*.timer" "airlok-cron@${NAME}_*.service" 2>/dev/null || true
+	# Контейнер задачи писал бы в прежнюю папку и держал бы таблицы базы.
+	stop_cron "$NAME"
 	services=$(compose config --services | grep -vx db) || true
 	# shellcheck disable=SC2086 # имена служб compose без пробелов
 	[[ -z $services ]] || compose stop $services
@@ -223,7 +223,7 @@ export_data() {
 		{ save_part db.sql.gz dump_db && upload "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || die "$LOST"
 		ok "база: $(du -h "$WORK/db.sql.gz" | cut -f1) в сжатом виде"
 	fi
-	local uploads=$APP_DIR/shared/uploads
+	local uploads=$APP_DIR/shared/uploads loose
 	if [[ -n ${AIRLOK_FILES_URL:-} && -d $uploads ]]; then
 		step "Выгрузка загрузок"
 		{ save_part files.tar.gz pack_dir "$uploads" && upload "$WORK/files.tar.gz" "$AIRLOK_FILES_URL"; } || die "$LOST"
@@ -234,6 +234,8 @@ export_data() {
 		{ save_part data.tar.gz pack_dir "$APP_DIR/shared/data" && upload "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"; } || die "$LOST"
 		ok "постоянная папка: $(du -h "$WORK/data.tar.gz" | cut -f1) в сжатом виде"
 	fi
+	loose=$(own_mounts | paste -sd ' ' -) || loose=""
+	[[ -z $loose ]] || note "внимание: приложение хранит файлы и в томах Docker (${loose}). Они не выгружены и остаются на этом сервере"
 	unfinished_done
 	printf 'Готово: данные выгружены, приложение остановлено — дальше оно работает на новом месте\n'
 }
@@ -376,9 +378,11 @@ settle() {
 		;;
 	publish)
 		install -d -m 700 "$WORK"
+		data_unused
 		began=$(date +%s)
 		publish_back "$APP_DIR/shared/deploy.log" || stuck=$began
 		if [[ ! -L $APP_DIR/current ]]; then
+			has_parts || first_back "$APP_DIR/shared/deploy.log" || return 1
 			clean_work
 			unfinished_done
 			return 0
@@ -441,6 +445,7 @@ settle() {
 	fi
 	if [[ -f $APP_DIR/compose.yml ]]; then
 		mount_dirs
+		has_parts || data_undo
 		start_app || rc=1
 	fi
 	app_rm "$STAGE"
@@ -475,7 +480,7 @@ stage_dump() {
 import_data() {
 	local dirs=() dir journal=() log
 	if [[ -n ${AIRLOK_DATA_URL:-} ]] && ! has_data; then
-		die "у приложения на этом сервере нет постоянной папки: включите её в airlok.yml (capabilities.data) и опубликуйте заново"
+		die "у приложения на этом сервере нет постоянной папки: включите её в настройках запуска или в airlok.yml (capabilities.data) и опубликуйте заново"
 	fi
 	if [[ -n ${AIRLOK_DB_URL:-} ]] && ! has_db; then
 		die "у приложения на этом сервере нет базы: включите её в airlok.yml (database) и опубликуйте заново"

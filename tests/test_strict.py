@@ -18,6 +18,7 @@ RECIPES = os.path.join(os.path.dirname(__file__), "..", "recipes")
 sys.path.insert(0, RECIPES)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import runset  # noqa: E402
 import strict  # noqa: E402
 from test_agent import HANDLE_FUNCS, PARSE_PY, agent_funcs, agent_globals  # noqa: E402
 
@@ -144,6 +145,7 @@ DOMAIN = "shop.example.ru"
 # Команда, значения от агента, ответы «Закрытого» и «С подтверждением», действия, от которых зависит ответ «Своего».
 # Разрешены owner/shop (любая ветка) и owner/site#main. Приложения shop и site — из одноимённых репозиториев, дашборд уже
 # назначил им домен DOMAIN; откуда приложение old, сервер не знает.
+SETTINGS = '{"data":"/app/data","port":3001}'
 TABLE = (
     ("разрешённый репозиторий", "deploy", ("shop", "owner/shop", "dev", DOMAIN), "allow", "allow", ("deploy",)),
     ("разрешённая ветка", "deploy", ("site", "Owner/Site", "main", DOMAIN), "allow", "allow", ("deploy",)),
@@ -161,6 +163,12 @@ TABLE = (
     ("разрешённый репозиторий под именем чужого приложения", "deploy", ("shop", "owner/site", "main", DOMAIN), "deny", "ask", ("deploy", "deploy_new")),
     ("приложение неизвестно из какого репозитория", "deploy", ("old", "owner/shop", "main", ""), "deny", "ask", ("deploy", "deploy_new")),
     ("прежний агент домена не называет", "deploy", ("shop", "owner/shop"), "allow", "ask", ("deploy", "domain")),
+    ("настройки запуска те же", "deploy", ("shop", "owner/shop", "main", DOMAIN, "a" * 40, "", SETTINGS), "allow", "allow", ("deploy",)),
+    ("настроек запуска нет в команде", "deploy", ("shop", "owner/shop", "main", DOMAIN, "a" * 40, "", ""), "allow", "allow", ("deploy",)),
+    ("другие настройки запуска", "deploy", ("shop", "owner/shop", "main", DOMAIN, "a" * 40, "", '{"port":5432}'), "deny", "ask", ("deploy", "app_settings")),
+    ("настройки запуска убрали", "deploy", ("shop", "owner/shop", "main", DOMAIN, "a" * 40, "", "{}"), "deny", "ask", ("deploy", "app_settings")),
+    ("настроек запуска не было и нет", "deploy", ("site", "owner/site", "main", DOMAIN, "a" * 40, "", "{}"), "allow", "allow", ("deploy",)),
+    ("первые настройки запуска", "deploy", ("site", "owner/site", "main", DOMAIN, "a" * 40, "", SETTINGS), "deny", "ask", ("deploy", "app_settings")),
     ("перезапуск", "restart", ("shop", "1"), "allow", "allow", ("restart",)),
     ("перезапуск одной службы", "restart_part", ("shop", "worker"), "allow", "allow", ("restart",)),
     ("убрать, данные оставить", "remove", ("shop", "0"), "allow", "ask", ("remove",)),
@@ -199,7 +207,7 @@ class ProfilesTest(unittest.TestCase):
         patch = mock.patch.object(strict, "APPS_ROOT", tmp.name)
         patch.start()
         self.addCleanup(patch.stop)
-        files = {"shop": {"git.repo": "owner/shop", "panel.domain": DOMAIN}, "site": {"git.repo": "owner/site", "panel.domain": DOMAIN}, "old": {"user.env": ""}}
+        files = {"shop": {"git.repo": "owner/shop", "panel.domain": DOMAIN, "settings.json": SETTINGS}, "site": {"git.repo": "owner/site", "panel.domain": DOMAIN}, "old": {"user.env": ""}}
         for app, shared in files.items():
             os.makedirs(os.path.join(tmp.name, app, "shared"))
             for name, text in shared.items():
@@ -245,6 +253,23 @@ class ProfilesTest(unittest.TestCase):
         with open(self.domain, "wb") as f:
             f.write(b"\xff\xfe")
         self.assertEqual(self.answer("confirm", "deploy", ("shop", "owner/shop", "main", "")), "ask")
+
+    def test_settings_of_the_app_are_not_guessed(self):
+        values = ("shop", "owner/shop", "main", DOMAIN, "a" * 40, "")
+        with open(os.path.join(os.path.dirname(self.domain), "settings.json"), "wb") as f:
+            f.write(b"\xff\xfe")
+        self.assertEqual(self.answer("confirm", "deploy", (*values, SETTINGS)), "ask", "нынешних не прочитать — это изменение")
+        answer, why = strict.decide(strict.Policy(True, self.REPOS), "deploy", *values, '{"port":5432}')
+        self.assertEqual(answer, "deny")
+        self.assertIn("Уберите их из дашборда", why, "пока они там, публикации будут останавливаться")
+        self.assertTrue(why.endswith("на самом сервере: sudo airlokctl settings shop"), why)
+
+    def test_same_words_for_the_same_settings(self):
+        """Настройки сравниваются как текст: записанные runset.py и присланные дашбордом должны совпасть до знака."""
+        settings = runset.clean({"port": 3001, "data": "/app/data/", "service": ""})
+        runset.save("shop", settings)
+        self.assertEqual(strict.current_settings("shop"), runset.dump(settings))
+        self.assertIsNone(strict.current_settings("../shop"))
 
     def test_taking_back_a_domain_given_to_another_app_is_a_change(self):
         with mock.patch.object(strict, "read_domains", lambda: {DOMAIN: "site"}):
@@ -1029,7 +1054,7 @@ class AppTailTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.log))
 
     def test_reason_only_in_normal_mode(self):
-        for mode, want in (("normal", "Данные храните в /data"), ("strict", "")):
+        for mode, want in (("normal", "сделайте папку /app/x постоянной"), ("strict", "")):
             with open(self.policy, "w", encoding="utf-8") as f:
                 f.write(f"AIRLOK_MODE={mode}\n")
             script = ('source "$1"; POLICY_CONF=$2 RECIPES_DIR=$3\ncompose() { echo "OSError: Read-only file system: /app/x"; echo "password=secret"; }\n'

@@ -419,7 +419,16 @@ has_env = save_env(d.get("env"))
 moved, compose = d.get("moved", False), d.get("compose", False)
 if not isinstance(moved, bool) or not isinstance(compose, bool):
     emit("bad", cid, "поля moved и compose должны быть true или false")
-emit("ok", cid, "deploy", app, repo, sha, ref, root, " ".join(title.split())[:200], token, domain, has_env, git_auth, "compose" if compose else "1" if moved else "0")
+# Настройки запуска: какие годятся, решает runset.py. Нет поля — в дашборде их не задавали, и действуют запомненные.
+settings = ""
+if d.get("settings") is not None:
+    sys.path.insert(0, os.environ["RECIPES_DIR"])
+    import runset
+    try:
+        settings = runset.dump(runset.clean(d["settings"]))
+    except runset.Bad as e:
+        emit("bad", cid, "настройки запуска: %s" % e)
+emit("ok", cid, "deploy", app, repo, sha, ref, root, " ".join(title.split())[:200], token, domain, has_env, git_auth, "compose" if compose else "1" if moved else "0", settings)
 '
 
 # Тело запроса к дашборду в JSON: режим progress — хвост лога и этапы идущей выкатки,
@@ -566,6 +575,10 @@ if title:
 parts = copy_parts(extra_path)
 if parts:
     body["parts"] = parts
+# Порт, постоянная папка и служба, с которыми рецепт запускал приложение (run_told в app-deploy.sh). До запуска не дошло — файл пустой.
+run = copy_parts(os.environ.get("RUN_FILE") or os.devnull)
+if run and isinstance(run[0], dict):
+    body["run"] = run[0]
 if os.environ.get("APPROVAL"):
     body.update(code="approval_required", approval=int(os.environ["APPROVAL"]))
 print(json.dumps(body, ensure_ascii=False))
@@ -607,7 +620,7 @@ send_result() {
 result_file() {
 	local tmp=$RESULTS_DIR/.$1.tmp
 	install -d -m 700 "$RESULTS_DIR" && MASK_APP=${MASK_APP:-} RECIPES_DIR=${RECIPES_DIR:-} PANEL_ENV=${PANEL_ENV:-} \
-		APPROVAL=${APPROVAL:-} python3 -I -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
+		APPROVAL=${APPROVAL:-} RUN_FILE=${RUN_FILE:-} python3 -I -c "$PAYLOAD_PY" result "${@:2}" >"$tmp" && mv "$tmp" "$RESULTS_DIR/$1.json" && return 0
 	rm -f "$tmp"
 	return 1
 }
@@ -637,7 +650,7 @@ resume_later() {
 # отправить настоящий итог. Служба кончилась, не оставив итога, — её оборвали.
 resume_jobs() {
 	[[ -s $RESUME ]] || return 0
-	local id kind unit log status outcome stages title limit MASK_APP
+	local id kind unit log status outcome stages title limit MASK_APP RUN_FILE
 	while read -r id kind unit log; do
 		[[ $id =~ ^[0-9a-fA-F-]{36}$ && $unit =~ ^airlok-(publish|restart)-[a-z][a-z0-9-]{1,30}$ ]] || continue
 		MASK_APP=${unit#airlok-*-}
@@ -648,8 +661,8 @@ resume_jobs() {
 		done
 		outcome=$JOBS_DIR/${unit}.outcome
 		status=$(sed -n 1p "$outcome" 2>/dev/null)
-		stages="" title=""
-		[[ $kind == deploy ]] && stages=$STATE_DIR/command.stages title=$STATE_DIR/command.title
+		stages="" title="" RUN_FILE=""
+		[[ $kind == deploy ]] && stages=$STATE_DIR/command.stages title=$STATE_DIR/command.title RUN_FILE=$STATE_DIR/command.run
 		case $status in
 		success) CMD_KIND=$kind send_result "$id" success "" "$log" "$stages" "$title" ;;
 		failed) CMD_KIND=$kind send_result "$id" failed "" "$log" "$stages" "$title" ;;
@@ -787,8 +800,8 @@ open_env() {
 }
 
 run_deploy() {
-	local id=$1 app=$2 repo=$3 sha=$4 ref=$5 root=$6 title=$7 token=$8 domain=$9 has_env=${10} git_auth=${11:-} moved=${12:-0}
-	local MASK_APP=$app log=$CMD_LOG stages=$STATE_DIR/command.stages subject=$STATE_DIR/command.title public=0 rc message="" streamer panel=""
+	local id=$1 app=$2 repo=$3 sha=$4 ref=$5 root=$6 title=$7 token=$8 domain=$9 has_env=${10} git_auth=${11:-} moved=${12:-0} settings=${13:-}
+	local MASK_APP=$app log=$CMD_LOG stages=$STATE_DIR/command.stages subject=$STATE_DIR/command.title run=$STATE_DIR/command.run public=0 rc message="" streamer panel=""
 	[[ -z $token ]] && public=1
 	echo "команда ${id}: публикация ${repo}${root:+/${root}} ${sha:0:12} «${title}» как ${app}${domain:+ на ${domain}}"
 	if [[ $has_env == 1 ]]; then
@@ -803,12 +816,14 @@ run_deploy() {
 	install -m 600 /dev/null "$log"
 	install -m 600 /dev/null "$stages"
 	install -m 600 /dev/null "$subject"
+	install -m 600 /dev/null "$run"
 	stream_progress "$id" "$log" "$stages" &
 	streamer=$!
 	# Токен — только в окружении дочернего процесса: в аргументах его было бы видно в ps.
 	AIRLOK_JOB_ID=$id AIRLOK_GITHUB_TOKEN=$token AIRLOK_GITHUB_PUBLIC=$public AIRLOK_GIT_AUTH=$git_auth AIRLOK_FETCH_REF=$ref \
 		AIRLOK_ROOT_DIR=$root AIRLOK_APP_NAME=$app AIRLOK_STAGE_FILE=$stages AIRLOK_BUILD_OUTPUT=1 \
 		AIRLOK_PANEL_ENV=$panel AIRLOK_APP_DOMAIN=$domain AIRLOK_TITLE_FILE=$subject AIRLOK_MOVED=$moved \
+		AIRLOK_APP_SETTINGS=$settings AIRLOK_RUN_FILE=$run \
 		timeout --kill-after=60 "$DEPLOY_TIMEOUT" "$RECIPES_DIR/github-deploy.sh" deploy "$repo" "$sha" \
 		</dev/null >"$log" 2>&1 &
 	recipe_wait $!
@@ -826,13 +841,13 @@ run_deploy() {
 		return
 	fi
 	if ((rc == 0)); then
-		send_result "$id" success "$message" "$log" "$stages" "$subject"
+		RUN_FILE=$run send_result "$id" success "$message" "$log" "$stages" "$subject"
 	else
 		strict_mode && AIRLOK_JOB_ID=$id python3 "$RECIPES_DIR/approvals.py" release
-		send_result "$id" failed "$message" "$log" "$stages" "$subject"
+		RUN_FILE=$run send_result "$id" failed "$message" "$log" "$stages" "$subject"
 	fi
 	# После итога: публикация могла упасть раньше, чем сохранила новые значения, а прятать в логе надо и их.
-	rm -f "$subject" "$PANEL_ENV"
+	rm -f "$subject" "$run" "$PANEL_ENV"
 }
 
 # run_restart — перезапуск выкаченного приложения без сборки: с переменными из дашборда, если
@@ -1421,7 +1436,7 @@ handle() {
 	# CMD_KIND видит send_result: local, чтобы ключи, принятые посреди другой команды, не подменили её вид.
 	local f=() details app="" flusher="" CMD_KIND=unknown
 	rm -f "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP"
-	mapfile -d '' -t f < <(python3 -I -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP" <"$1")
+	mapfile -d '' -t f < <(RECIPES_DIR=$RECIPES_DIR python3 -I -c "$PARSE_PY" "$ENV_JSON" "$DBQ_JSON" "$KEYS_JSON" "$AI_RULES" "$AI_TOKEN" "$AI_MCP" <"$1")
 	rm -f "$1"
 	[[ ${f[0]:-} == ok ]] && CMD_KIND=${f[2]:-unknown}
 	[[ -n ${f[1]:-} ]] && drop_result "${f[1]}"
@@ -1434,7 +1449,7 @@ handle() {
 	fi
 	case ${f[2]:-} in
 	update) details="sha=${f[3]:-}" ;;
-	deploy) details="app=${f[3]} repo=${f[4]} sha=${f[5]} domain=${f[10]} ref=${f[6]}" ;;
+	deploy) details="app=${f[3]} repo=${f[4]} sha=${f[5]} domain=${f[10]} ref=${f[6]}${f[14]:+ settings=${f[14]}}" ;;
 	restart) details="app=${f[3]}" ;;
 	restart_part) details="app=${f[3]} part=${f[4]}" ;;
 	remove) details="app=${f[3]} with_data=${f[4]}" ;;
@@ -1452,7 +1467,7 @@ handle() {
 	ai_login) policy=(ai_login) ;;
 	db_query) policy=(db_query "$DBQ_JSON") ;;
 	ssh_keys) policy=(ssh_keys "$KEYS_JSON") ;;
-	deploy) policy=(deploy "${f[3]}" "${f[4]}" "${f[6]}" "${f[10]}" "${f[5]}" "${f[7]}") ;;
+	deploy) policy=(deploy "${f[3]}" "${f[4]}" "${f[6]}" "${f[10]}" "${f[5]}" "${f[7]}" "${f[14]}") ;;
 	esac
 	case ${f[2]} in
 	data_move) app=${f[4]} ;;

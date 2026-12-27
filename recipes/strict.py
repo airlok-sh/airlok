@@ -125,7 +125,7 @@ PROFILES = {"closed": "закрытый", "confirm": "с подтвержден�
 HINT = "Настройки строгого режима меняются только на самом сервере: sudo airlokctl policy"
 ALLOW_HINT = "Разрешить можно только на самом сервере: sudo airlokctl repo allow"
 UNCLEAR = (f"режим в {POLICY} записан непонятно: похоже, файл правили вручную. Пока он такой, агент не выполняет команды "
-           "дашборда. Запишите режим заново на самом сервере: sudo /opt/airlok/recipes/strict.py enable или disable")
+           "дашборда. Запишите режим заново на самом сервере: sudo airlokctl policy")
 
 
 class PolicyError(Exception):
@@ -692,7 +692,7 @@ def show(path=POLICY):
     if any(policy.answer(name) == "ask" for name in ACTIONS):
         print("Запросы, которые ждут вашего ответа: sudo airlokctl approvals")
     if all(policy.answer(name) == "deny" for name in ACTIONS):
-        print("Сейчас дашборду закрыто всё. Выбрать профиль: sudo /opt/airlok/recipes/strict.py enable --profile closed или confirm")
+        print("Сейчас дашборду закрыто всё. Выбрать профиль: sudo airlokctl policy enable closed или confirm")
     print("Журнал всех команд дашборда: /var/log/airlok-commands.log")
 
 

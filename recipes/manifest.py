@@ -46,6 +46,7 @@ OUTPUT = re.compile(r"^(\.|(\.vitepress/)?[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-
 DOCKERFILE = re.compile(r"^(\./)?[A-Za-z0-9_][A-Za-z0-9_./-]*$")
 
 
+NO_OUTBOUND = "outbound_network: false пока не поддерживается, приложение получит доступ в интернет"
 COMPOSEFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "composefile.py")
 COMPOSE_SECONDS = 60
 
@@ -292,7 +293,7 @@ def parse(data, root, compose=True):
     # Эта возможность описана в формате, но рецепт её ещё не умеет. Лучше честно
     # остановиться, чем молча развернуть приложение не так, как просили.
     if not flag(caps, "outbound_network", True):
-        raise ManifestError("outbound_network: false пока не поддерживается, приложение получит доступ в интернет")
+        raise ManifestError(NO_OUTBOUND)
 
     declared = declared_env(data)
     clash = RESERVED_ENV.intersection(v["name"] for v in declared)
@@ -424,6 +425,8 @@ def compose_values(data, plan, known, chosen):
     extra += [f"capabilities.{key}" for key in ("database", "data", "uploads", "cron") if caps.get(key)]
     if extra:
         raise ManifestError(f"приложение запускается из {plan['file']}, поэтому {', '.join(extra)} не подействует: опишите это там")
+    if not flag(caps, "outbound_network", True):
+        raise ManifestError(NO_OUTBOUND)
     if known["APP_KIND"] == "worker":
         plan["site"] = None
     port = chosen.get("port") or known["FILE_PORT"]

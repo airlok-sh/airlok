@@ -661,6 +661,10 @@ class ModeTest(unittest.TestCase):
         with self.assertRaisesRegex(manifest.ManifestError, "run.command, capabilities.database не подействует"):
             self.settings(COMPOSE, {"version": 1, "app": {"stack": "compose"}, "run": {"command": "x"}, "capabilities": {"database": {"enabled": True}}}, Dockerfile=self.DOCKERFILE)
 
+    def test_outbound_network_is_refused(self):
+        with self.assertRaisesRegex(manifest.ManifestError, "outbound_network: false пока не поддерживается"):
+            self.settings(COMPOSE, {"version": 1, "app": {"stack": "compose"}, "capabilities": {"outbound_network": False}}, Dockerfile=self.DOCKERFILE)
+
 
 class FrontendTest(unittest.TestCase):
     """Чужая программа сборки прочла бы образы соседних приложений, как бы они ни назывались."""

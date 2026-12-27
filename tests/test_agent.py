@@ -257,6 +257,12 @@ class ParseTest(unittest.TestCase):
         for r in (None, {"app": "../shop"}, {"app": "shop; reboot"}, {"app": "shop", "env": [{"name": "A", "value": "plain"}]}):
             self.assertEqual(parse({"id": CID, "kind": "restart", "restart": r})[0], "bad", r)
 
+    def test_restart_part(self):
+        for part in ("worker", "Worker_2", "a.b-c", "0"):
+            self.assertEqual(parse({"id": CID, "kind": "restart_part", "restart_part": {"app": "shop", "part": part}}), ["ok", CID, "restart_part", "shop", part])
+        for r in (None, {"app": "shop"}, {"app": "../shop", "part": "worker"}, *({"app": "shop", "part": part} for part in ("", "-h", "a b", "web\n", "$(id)", "../x", "a" * 64, 1, ["web"]))):
+            self.assertEqual(parse({"id": CID, "kind": "restart_part", "restart_part": r})[0], "bad", r)
+
     def test_remove(self):
         self.assertEqual(parse({"id": CID, "kind": "remove", "remove": {"app": "shop"}}), ["ok", CID, "remove", "shop", "0"])
         self.assertEqual(parse({"id": CID, "kind": "remove", "remove": {"app": "shop", "with_data": False}})[-1], "0")
@@ -758,7 +764,7 @@ class HeartbeatTest(unittest.TestCase):
             self.source = f.read()
         self.code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", self.source, re.S).group(1)
 
-    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None, copies=None, apps=None):
+    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None, copies=None, apps=None, services=""):
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         with tempfile.TemporaryDirectory() as tmp:
@@ -767,6 +773,8 @@ class HeartbeatTest(unittest.TestCase):
                 paths.append(os.path.join(tmp, name))
                 with open(paths[-1], "w", encoding="utf-8") as f:
                     json.dump(value or {}, f)
+            with open(os.path.join(tmp, "services"), "w", encoding="utf-8") as f:
+                f.write(services)
             folder = os.path.join(tmp, "copies")
             for name, text in (copies or {}).items():
                 os.makedirs(folder, exist_ok=True)
@@ -774,7 +782,7 @@ class HeartbeatTest(unittest.TestCase):
                     f.write(text)
             for path in apps or ():
                 os.makedirs(os.path.join(tmp, "apps", path))
-            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy, folder, os.path.join(tmp, "apps")],
+            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy, os.path.join(tmp, "services"), folder, os.path.join(tmp, "apps")],
                                  capture_output=True, text=True, check=True)
         return json.loads(out.stdout)
 
@@ -806,7 +814,7 @@ class HeartbeatTest(unittest.TestCase):
     def test_reports_caps(self):
         code = self.code
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data", "parts_state", "restart_part"]', code)
         beat = self.beat()
         self.assertIn("release_links", beat["caps"])
         self.assertNotIn("ai_agent", beat, "без агента поля нет: дашборд не покажет пустой блок")
@@ -814,6 +822,56 @@ class HeartbeatTest(unittest.TestCase):
     def test_reports_apps_from_compose(self):
         self.assertEqual(self.beat()["compose_apps"], [], "поле есть всегда: без него дашборд не отличит «таких нет» от прежнего агента")
         self.assertEqual(self.beat(apps=("shop/shared/parts.json", "shop/current", "blog/current", "half/shared/parts.json"))["compose_apps"], ["shop"])
+
+    def test_reports_services_of_compose(self):
+        self.assertNotIn("compose_parts", self.beat(), "нечего сказать — дашборд оставит прежнее")
+        shop = {"app": "shop", "parts": [{"name": "web", "role": "site", "state": "running"}]}
+        for strict in ("0", "1"):
+            self.assertEqual(self.beat(strict=strict, services=json.dumps(shop) + "\n")["compose_parts"], [shop])
+        self.assertNotIn("compose_parts", self.beat(services='{"app"'), "недописанное отметку не роняет")
+
+    def test_services_are_asked_only_when_docker_and_app_are_free(self):
+        funcs = [re.search(r"^%s\(\) \{\n.*?^\}$" % name, self.source, re.S | re.M).group(0) for name in ("parts_report", "parts_unsettled")]
+        with open(LIB, encoding="utf-8") as f:
+            funcs.append(re.search(r"(?m)^conf_value\(\) .*$", f.read()).group(0))
+        with tempfile.TemporaryDirectory() as tmp:
+            apps, unfinished = os.path.join(tmp, "apps"), os.path.join(tmp, "unfinished")
+            os.makedirs(unfinished)
+            for name in ("busy", "empty", "hung", "moved", "paused", "plain", "restoring", "shop", "starting", "torn", "unpacking", "unpublished"):
+                os.makedirs(os.path.join(apps, name, "shared"))
+                if name != "plain":
+                    open(os.path.join(apps, name, "shared/parts.json"), "w").close()
+                if name != "unpublished":
+                    os.symlink("releases/r1", os.path.join(apps, name, "current"))
+                    os.makedirs(os.path.join(apps, name, "releases/r1"))
+            for path in ("torn/shared/switching", "moved/shared/moved-out"):
+                open(os.path.join(apps, path), "w").close()
+            for name, phase in (("paused", "paused"), ("restoring", "replacing"), ("starting", "start"), ("unpacking", "unpacking")):
+                with open(os.path.join(unfinished, name), "w") as f:
+                    f.write(f"phase={phase}\n")
+            script = f"""
+APPS_ROOT={apps} UNFINISHED_DIR={unfinished}
+has_parts() {{ [[ -f $APPS_ROOT/$1/shared/parts.json ]]; }}
+app_busy() {{ [[ $1 == busy ]]; }}
+systemctl() {{ [[ ${{OS:-}} == 1 ]]; }}
+timeout() {{ shift; "$@"; }}
+docker() {{
+	[[ ${{FAIL:-}} != "$1" ]] || return 1
+	if [[ $1 == ps ]]; then [[ $* == *project=empty* ]] || sed 's/.*project=\\([a-z]*\\) .*working_dir=\\(.*\\)/\\1-1 \\1-2/' <<<"$*"
+	elif [[ $2 == hung-1 ]]; then echo "[]"; return 1
+	else echo "[$*]"; fi
+}}
+parts() {{ echo "${{*/$APPS_ROOT/APPS}}: $(cat)"; }}
+{chr(10).join(funcs)}
+parts_report; echo ---
+FAIL=ps parts_report; FAIL=inspect parts_report; echo ---
+OS=1 parts_report; APPS_ROOT={tmp}/none parts_report
+"""
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stderr, "")
+        # hung — Docker завис на одном его контейнере: остальные приложения от этого не замолчали.
+        self.assertEqual(out.stdout.split("\n"), ["report APPS empty: []", "report APPS shop: [inspect shop-1 shop-2]", "report APPS starting: [inspect starting-1 starting-2]", "---",
+                                                  "report APPS empty: []", "---", ""])
 
     def test_reports_copies_left_on_server(self):
         self.assertNotIn("local_backups", self.beat())
@@ -1447,6 +1505,13 @@ run_update() { echo "update" >>$T/events; }
     def restart(self, cid, app):
         return {"id": cid, "kind": "restart", "restart": {"app": app}}
 
+    def test_restart_of_a_service_waits_for_the_build_of_its_app(self):
+        ids = ["0192e000-0000-7000-8000-00000000000%d" % i for i in range(3)]
+        part = lambda cid, app: {"id": cid, "kind": "restart_part", "restart_part": {"app": app, "part": "worker"}}
+        events = [line.split(" log=")[0] for line in self.run_handle(self.deploy(ids[0], "shop"), part(ids[1], "blog"), part(ids[2], "shop")).stdout.splitlines()]
+        self.assertLess(events.index("restart blog"), events.index("deploy shop end"))
+        self.assertLess(events.index("deploy shop end"), events.index("restart shop"))
+
     def test_quick_runs_now_same_app_and_second_deploy_wait(self):
         ids = ["0192e000-0000-7000-8000-00000000000%d" % i for i in range(5)]
         out = self.run_handle(self.deploy(ids[0], "shop"), self.restart(ids[1], "blog"), self.restart(ids[2], "shop"),
@@ -1499,7 +1564,7 @@ run_deploy() {
         events = [e for e in events if e.startswith(("GET", "deploy"))]
         gets = [e for e in events if e.startswith("GET")]
         self.assertEqual(gets, ["GET /agent/v1/commands/next?wait=25",
-                                "GET /agent/v1/commands/next?wait=10&only=db_query,ssh_keys,ssh_password,restart,remove,ai_login&busy_app=shop",
+                                "GET /agent/v1/commands/next?wait=10&only=db_query,ssh_keys,ssh_password,restart,restart_part,remove,ai_login,ai_session&busy_app=shop",
                                 "GET /agent/v1/commands/next?wait=10&only=ssh_keys",
                                 "GET /agent/v1/commands/next?wait=25"], out.stdout + out.stderr)
         last_get = max(i for i, e in enumerate(events) if e.startswith("GET"))

@@ -67,7 +67,7 @@ LONG_ENV_JSON=$RUN_DIR/long-env.json
 LONG_PANEL_ENV=$RUN_DIR/long-panel.env
 LONG_ENV_ERR=$RUN_DIR/long-env.err
 SIDE_LOG=$STATE_DIR/side-command.log
-QUICK_KINDS=db_query,ssh_keys,ssh_password,restart,remove,ai_login,ai_session
+QUICK_KINDS=db_query,ssh_keys,ssh_password,restart,restart_part,remove,ai_login,ai_session
 # Опрос посреди долгой команды короче: её конец агент замечает только между опросами.
 SIDE_WAIT=10
 # Как часто снова пробовать опрос со списком видов, если дашборд его не знал: его могли обновить.
@@ -116,6 +116,7 @@ import json, os, re, sys
 
 UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z")
 USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 # Временная ссылка хранилища: только https и без пробелов и кавычек; в shell она не попадает.
 STORE_URL = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[^\s\"\x27\\]{1,8192}$")
@@ -340,6 +341,17 @@ if kind == "data_move":
     if not all(isinstance(flag, bool) for flag in flags):
         emit("bad", cid, "поля volumes и nightly должны быть true или false")
     emit("ok", cid, "data_move", m["op"], app, *urls, *("1" if flag else "0" for flag in flags))
+# Отдельный вид, а не поле в restart: агент, который его не знает, перезапустил бы всё приложение.
+if kind == "restart_part":
+    r = cmd.get("restart_part")
+    if not isinstance(r, dict):
+        emit("bad", cid, "в команде нет параметров перезапуска")
+    app, part = r.get("app"), r.get("part")
+    if not isinstance(app, str) or not NAME.match(app):
+        emit("bad", cid, "некорректное имя приложения")
+    if not isinstance(part, str) or not PART.match(part):
+        emit("bad", cid, "некорректное имя службы")
+    emit("ok", cid, "restart_part", app, part)
 if kind == "restart":
     r = cmd.get("restart")
     if not isinstance(r, dict):
@@ -826,8 +838,8 @@ run_deploy() {
 # run_restart — перезапуск выкаченного приложения без сборки: с переменными из дашборда, если
 # они пришли.
 run_restart() {
-	local id=$1 app=$2 MASK_APP=$2 has_env=$3 log=$CMD_LOG rc message="" panel=""
-	echo "команда ${id}: перезапуск ${app}"
+	local id=$1 app=$2 MASK_APP=$2 has_env=$3 part=${4:-} log=$CMD_LOG rc message="" panel=""
+	echo "команда ${id}: перезапуск ${app}${part:+, служба ${part}}"
 	if [[ $has_env == 1 ]]; then
 		if ! open_env "$app"; then
 			send_result "$id" failed "переменные окружения из дашборда: $(head -c 1000 "$ENV_ERR")"
@@ -838,7 +850,7 @@ run_restart() {
 	fi
 	rm -f "$ENV_JSON" "$ENV_ERR"
 	install -m 600 /dev/null "$log"
-	AIRLOK_JOB_ID=$id AIRLOK_PANEL_ENV=$panel timeout --kill-after=30 "$RESTART_TIMEOUT" "$RECIPES_DIR/app-restart.sh" "$app" \
+	AIRLOK_JOB_ID=$id AIRLOK_PANEL_ENV=$panel timeout --kill-after=30 "$RESTART_TIMEOUT" "$RECIPES_DIR/app-restart.sh" "$app" ${part:+"$part"} \
 		</dev/null >"$log" 2>&1
 	rc=$?
 	if ((rc == 124 || rc == 137)); then
@@ -1304,7 +1316,7 @@ must_wait_long() {
 	[[ -n $LONG_PID ]] || return 1
 	case $1 in
 	db_query | ssh_keys | ssh_password | ai_login) return 1 ;;
-	restart | remove) [[ $2 == "$LONG_APP" ]] ;;
+	restart | restart_part | remove) [[ $2 == "$LONG_APP" ]] ;;
 	*) return 0 ;;
 	esac
 }
@@ -1394,9 +1406,9 @@ stop_current() {
 	case $CUR_KIND in
 	os_upgrade) ;;
 	db_query | ai_login) refuse "$CUR_ID" "$CUR_KIND" "$STOP_MESSAGE" ;;
-	restart)
+	restart | restart_part)
 		if job_pending "$CUR_ID" "airlok-restart-${CUR_APP}"; then
-			resume_later "$CUR_ID" restart "airlok-restart-${CUR_APP}" "$CUR_LOG"
+			resume_later "$CUR_ID" "$CUR_KIND" "airlok-restart-${CUR_APP}" "$CUR_LOG"
 		else
 			MASK_APP=$CUR_APP LONG_STOP=1 CMD_KIND=$CUR_KIND send_result "$CUR_ID" failed "" "$CUR_LOG"
 		fi
@@ -1424,6 +1436,7 @@ handle() {
 	update) details="sha=${f[3]:-}" ;;
 	deploy) details="app=${f[3]} repo=${f[4]} sha=${f[5]} domain=${f[10]} ref=${f[6]}" ;;
 	restart) details="app=${f[3]}" ;;
+	restart_part) details="app=${f[3]} part=${f[4]}" ;;
 	remove) details="app=${f[3]} with_data=${f[4]}" ;;
 	data_move) details="op=${f[3]} app=${f[4]}" ;;
 	ssh_password) details="login=${f[3]} user=${f[4]}" ;;
@@ -1443,7 +1456,7 @@ handle() {
 	esac
 	case ${f[2]} in
 	data_move) app=${f[4]} ;;
-	deploy | restart | remove) app=${f[3]} ;;
+	deploy | restart | restart_part | remove) app=${f[3]} ;;
 	esac
 	if must_wait_long "${f[2]}" "$app"; then
 		# Отказ не должен ждать чужую публикацию. Но решает проверка после ожидания: за это время режим могли сменить.
@@ -1475,6 +1488,7 @@ handle() {
 	case ${f[2]:-} in
 	update) run_update "${f[1]}" "${f[3]:-}" ;;
 	restart) run_restart "${f[1]}" "${f[3]}" "${f[4]}" ;;
+	restart_part) run_restart "${f[1]}" "${f[3]}" 0 "${f[4]}" ;;
 	remove) run_remove "${f[1]}" "${f[3]}" "${f[4]}" ;;
 	db_query) run_db_query "${f[1]}" ;;
 	ssh_keys) run_ssh_keys "${f[1]}" ;;

@@ -1,6 +1,7 @@
 """Приложение из compose целиком: parts.py (данные) и parts.sh (публикация, откат, перезапуск) с поддельным Docker."""
 import copy
 import gzip
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 RECIPES = os.path.join(os.path.dirname(__file__), "..", "recipes")
 sys.path.insert(0, RECIPES)
@@ -374,6 +376,15 @@ class StateTest(unittest.TestCase):
             self.assertEqual(kinds, [("web", "down")])
             self.assertIn(want, reasons[0])
 
+    def test_torn_publish_leaves_containers_of_finished_services(self):
+        """Новую версию оборвали, прежняя вернулась. Закончившим службам Docker успел создать контейнеры, и запускать их никто не будет."""
+        created = {"Running": False, "Status": "created", "StartedAt": "0001-01-01T00:00:00Z"}
+        self.assertEqual(self.trouble(migrate=created)[0], [("migrate", "waiting")], "ещё не запускалась")
+        with mock.patch.dict(self.SAVED, done=["migrate"]):
+            self.assertEqual(self.trouble(migrate=created)[0], [])
+            self.assertEqual(self.trouble(migrate="нет")[0], [])
+            self.assertEqual(self.trouble(migrate={"ExitCode": 1})[0], [("migrate", "ended")])
+
     def test_nothing_works(self):
         """Бот с restart: "no" упал, и больше служб нет: «готово» тут было бы неправдой."""
         container = {"Config": {"Labels": {"com.docker.compose.service": "bot"}}, "State": {"Status": "exited", "ExitCode": 1}}
@@ -391,6 +402,9 @@ class StateTest(unittest.TestCase):
         self.assertEqual([row[:2] for row in parts.trouble(saved, both, NOW)], [("bot", "down")], "панель базы — тоже не приложение")
         del saved["services"]["adminer"]
         self.assertEqual([row[:2] for row in parts.trouble(saved, [container("bot", Status="exited", ExitCode=0), redis], NOW)], [("bot", "down")])
+        young = container("redis", Status="running", Running=True, StartedAt="2026-12-25T11:59:59Z")
+        for only, want in (("redis", [("redis", "new")]), ("bot", [("bot", "down")])):
+            self.assertEqual([row[:2] for row in parts.trouble(saved, [container("bot", Status="exited", ExitCode=0), young], NOW, only)], want, "спросили об одной службе")
         self.assertEqual(parts.trouble(saved, [container("bot", Status="running", Running=True), redis], NOW), [])
         early = container("bot", Status="running", Running=True)
         early["State"]["StartedAt"] = "2026-12-25T11:59:40Z"
@@ -443,6 +457,95 @@ class StateTest(unittest.TestCase):
         looped = {"Config": {"Labels": {"com.docker.compose.service": "web"}}, "State": {"Status": "restarting", "Restarting": True, "ExitCode": 0}}
         self.assertIn('поставьте ей в compose restart: "no"', parts.trouble(saved, [looped], NOW)[0][2])
         self.assertEqual(self.trouble(web={"Running": False, "OOMKilled": True, "ExitCode": 137})[1], ["не хватило памяти, остановлена системой"])
+
+
+class ReportTest(unittest.TestCase):
+    """Что о службах узнает дашборд."""
+
+    def container(self, name, policy="unless-stopped", count=0, **state):
+        return {"Id": f"id-{name}", "Config": {"Labels": {"com.docker.compose.service": name}},
+                "HostConfig": {"RestartPolicy": {"Name": policy}}, "RestartCount": count,
+                "State": {"Status": "running", "Running": True, "ExitCode": 0, "StartedAt": "2026-12-25T10:00:00.5Z", "FinishedAt": "0001-01-01T00:00:00Z", **state}}
+
+    def report(self, *containers, done=(), **roles):
+        saved = {"site": {"service": "web"}, "done": list(done), "services": {
+            name: {"once": role == "once", "store": role == "store", "built": role != "store", "source": "postgres:16" if role == "store" else ""} for name, role in {"web": "", **roles}.items()}}
+        rows = parts.report(saved, [self.container("web"), *containers], NOW)
+        self.assertEqual({key: rows[0][key] for key in ("name", "role", "state")}, {"name": "web", "role": "site", "state": "running"})
+        return rows[1] if len(rows) > 1 else rows[0]
+
+    def test_works(self):
+        with mock.patch.object(parts, "memory_mb", {41: 84}.get):
+            self.assertEqual(self.report(self.container("db", Pid=41), db="store"), {"name": "db", "role": "store", "state": "running", "since": 1798192800, "mem_mb": 84, "image": "postgres:16"})
+            self.assertNotIn("mem_mb", self.report(self.container("db", Pid=42), db="store"), "память узнать не удалось")
+
+    def test_states(self):
+        ended = {"Running": False, "Status": "exited", "FinishedAt": "2026-12-25T11:13:00Z"}
+        for role, state, more, want, since in (
+                ("", {**ended, "ExitCode": 1}, {}, "stopped", True), ("", {**ended, "Status": "restarting", "Restarting": True, "ExitCode": 1}, {}, "flapping", False),
+                ("", {"StartedAt": "2026-12-25T11:59:30Z"}, {"count": 3}, "flapping", False), ("", {"StartedAt": "2026-12-25T11:59:55Z"}, {}, "starting", True),
+                ("", {"Health": {"Status": "unhealthy"}}, {}, "unhealthy", True), ("", {"Running": False, "Status": "created", "StartedAt": "0001-01-01T00:00:00Z"}, {}, "waiting", False),
+                ("once", {**ended, "ExitCode": 2}, {"policy": "no"}, "failed", True), ("once", ended, {"policy": "no"}, "finished", True), ("once", {}, {"policy": "no"}, "running", True)):
+            with self.subTest(want, state=state):
+                got = self.report(self.container("worker", **more, **state), worker=role)
+                self.assertEqual((got["state"], "since" in got), (want, since))
+                self.assertEqual("why" in got, want not in ("running", "finished"))
+
+    def test_worker_that_left_without_an_error(self):
+        """Docker её больше не запустит. Час работы — значит, служба была нужна постоянно, минута — похоже на разовую."""
+        ended = {"policy": "on-failure", "Running": False, "Status": "exited"}
+        for minute, want in (("11:13", "stopped"), ("10:01", "finished")):
+            # Ночная копия и перезапуск записывают такую службу в done, но работать она от этого не начала.
+            for done in ((), ("worker",)):
+                got = self.report(self.container("worker", **ended, FinishedAt=f"2026-12-25T{minute}:00Z"), done=done, worker="")
+                self.assertEqual(got["state"], want)
+                self.assertIn("restart: always", got["why"])
+        gone = self.report(done=("worker",), worker="")
+        self.assertEqual((gone["state"], "restart: always" in gone["why"]), ("finished", True), "контейнера уже нет")
+        torn = self.report(self.container("worker", Running=False, Status="created", StartedAt="0001-01-01T00:00:00Z"), done=("worker",), worker="")
+        self.assertEqual(torn, gone, "публикацию оборвали: контейнер создан, но не запущен")
+        self.assertNotIn("why", self.report(done=("migrate",), migrate="once"))
+        self.assertEqual(self.report(worker="")["state"], "stopped")
+
+    def test_falls_every_few_minutes(self):
+        """Минуту после запуска такая служба с виду здорова, и о ней не узнали бы никогда."""
+        def state(created, started, count, docker_at=0, **more):
+            worker = {**self.container("worker", count=count, StartedAt=f"2026-12-25T{started}:00Z", **more), "Created": f"2026-12-25T{created}:00Z"}
+            return parts.report({"site": None, "done": [], "services": {"worker": {"once": False, "store": False, "built": True, "source": ""}}}, [worker], NOW, docker_at)[0]
+        self.assertEqual(state("10:00", "11:57", 40)["state"], "flapping", "раз в три минуты")
+        self.assertIn("уже 40-й раз", state("10:00", "11:57", 40)["why"])
+        self.assertEqual(state("10:00", "11:57", 40, Health={"Status": "unhealthy"})["state"], "flapping")
+        self.assertEqual(state("10:00", "11:50", 40)["state"], "running", "держится втрое дольше обычного")
+        self.assertEqual(state("10:00", "11:57", 2)["state"], "running", "два падения — ещё не круг")
+        self.assertEqual(state("01:00", "11:57", 10)["state"], "running", "раз в час")
+        self.assertEqual(state("01:00", "11:57", 10, docker_at=parts.moment("2026-12-25T11:27:00"))["state"], "flapping", "после перезагрузки сервера счёт идёт заново")
+        self.assertEqual(state("11:00", "11:30", 0)["state"], "running")
+
+    def test_secret_on_the_edge_of_the_cut(self):
+        secret = "sk-0123456789abcdefghijklmnopqrstuvwxyz"
+        for before in range(150, 200, 7):
+            for more in ({"Status": "created"}, {"Status": "restarting", "Restarting": True}):
+                with tempfile.TemporaryDirectory() as root:
+                    os.makedirs(os.path.join(root, "shop/shared"))
+                    with open(os.path.join(root, "shop/shared/parts.json"), "w", encoding="utf-8") as f:
+                        json.dump({"site": None, "done": [], "services": {"bot": {"once": False, "store": False, "built": False, "source": f"registry/{secret}:1"}}}, f)
+                    bot = self.container("bot", Running=False, ExitCode=127, Error="ы" * before + secret + " хвост", **more)
+                    bot["Config"]["Env"] = [f"OPENAI_KEY={secret}"]
+                    row = parts.app_report(root, "shop", [bot], NOW)[0]
+                self.assertNotIn("sk-0", row["why"] + row["image"])
+                self.assertLessEqual(len(row["why"]), 300)
+                self.assertIn("Docker не запустил её", row["why"])
+
+    def test_memory_without_file_cache(self):
+        files = {"/proc/7/cgroup": "0::/airlok.slice/docker-1.scope\n", "/sys/fs/cgroup/airlok.slice/docker-1.scope/memory.current": "104857600\n",
+                 "/sys/fs/cgroup/airlok.slice/docker-1.scope/memory.stat": "anon 1\ninactive_file 20971520\n"}
+
+        def fake(path, **_):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.StringIO(files[path])
+        with mock.patch("builtins.open", fake):
+            self.assertEqual((parts.memory_mb(7), parts.memory_mb(8)), (80, None))
 
 
 class ModeTest(unittest.TestCase):
@@ -596,6 +699,9 @@ elif args[:2] == ["volume", "rm"]:
     for name in args[2:]: shutil.rmtree(path("volumes", name), ignore_errors=True)
 elif args[:2] == ["volume", "ls"]: sys.stdout.write("".join(n + "\n" for n in os.listdir(path("volumes")) if os.path.exists(path("fresh", n)) or "--filter" not in args))
 elif args[0] == "create": sys.exit(0 if "-v" in args else 1)
+elif args[0] == "exec":
+    if args[1] != read("nginx"): sys.exit('exec: "nginx": executable file not found')
+    if read("nginx.error"): sys.exit("nginx: " + read("nginx.error"))
 elif args[0] == "inspect" and "FailingStreak" in " ".join(args): print("db " + read("rested"))
 elif args[0] == "inspect" and "{{.Id}} {{.State.Running}}" in " ".join(args):
     # Docker доводит остановку, начатую до обрыва.
@@ -664,6 +770,8 @@ RESTART = 'source "$T/deploy.sh"\neval "$STUBS"; APPS_ROOT=$T/apps NAME=shop APP
 
 # Запустить не вышло, а обработчика, если его вид после остановки записан, уже остановили.
 REFUSED = 'parts_up() { mkdir -p "$WORK"; : >"$WORK/up.log"; [[ ! -e $T/stopped ]] || cp "$T/stopped" "$FAKE/svc/worker"; return 1; }'
+
+ONE = RESTART.replace("parts_restart shop", 'eval "$STUBS"; parts_restart_one shop "$SERVICE"')
 
 
 def server():
@@ -1622,6 +1730,176 @@ cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\
         self.publish("r2", -signal.SIGKILL, STUBS="parts_up() { kill -KILL $$; }")
         self.run_sh(RESTART)
         self.works_on("r1")
+
+    def one(self, service, code=0, **env):
+        return self.run_sh(ONE, code, SERVICE=service, **env)
+
+    def test_restart_of_one_service_is_killed(self):
+        """Служба по просьбе Docker вышла с кодом 0 и ждёт замены, а заменить её уже некому: это делает служба возврата."""
+        self.compose({**COMPOSE, "services": {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py"}}})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.one("worker", -signal.SIGKILL, STUBS="parts_up() { kill -KILL $$; }")
+        self.assertEqual(self.journal(), "phase=start")
+        state = json.loads(self.read("fake/svc/worker"))
+        state["State"].update(Status="exited", Running=False)
+        self.write("fake/svc/worker", json.dumps(state))
+        self.run_sh(RECOVER)
+        self.assertTrue(json.loads(self.read("fake/svc/worker"))["State"]["Running"])
+        self.assertEqual((self.journal(), os.path.exists(os.path.join(self.app, "shared/held"))), ("", False))
+
+    def test_restart_of_one_service_is_refused(self):
+        """Службу остановили, а новый контейнер не создался. Закончившей работу она от этого не стала, и другая служба отметку об этом не снимает."""
+        self.compose({**COMPOSE, "services": {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py"}}})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        state = json.loads(self.read("fake/svc/worker"))
+        state["State"].update(Status="exited", Running=False)
+        self.write("stopped", json.dumps(state))
+        self.one("worker", 1, STUBS='parts_up() { : >"$WORK/up.log"; cp "$T/stopped" "$FAKE/svc/worker"; return 1; }')
+        self.one("web")
+        self.run_sh(RESTART)
+        self.assertTrue(json.loads(self.read("fake/svc/worker"))["State"]["Running"])
+
+    def test_seed_ended_before_a_refused_restart(self):
+        """Начальные данные вставились уже после публикации. Перезапуск одной службы не удался, а следующий перезапуск вставил бы их ещё раз."""
+        self.compose({**COMPOSE, "services": {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py"}, "job": {"build": ".", "command": "python job.py", "restart": "no"}}})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        job = json.loads(self.read("fake/svc/job"))
+        job["State"].update(Status="exited", Running=False)
+        self.write("fake/svc/job", json.dumps(job))
+        self.one("worker", 1, STUBS='parts_up() { : >"$WORK/up.log"; return 1; }')
+        self.run_sh(RESTART)
+        self.assertEqual(json.loads(self.read("apps/shop/shared/parts.json"))["done"], ["job"])
+        self.assertFalse(json.loads(self.read("fake/svc/job"))["State"]["Running"])
+
+    def test_restart_of_one_service(self):
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("apps/shop/shared/panel.env", "TOKEN=novoe-znachenie\n")
+        self.write("fake/calls", "")
+        before = self.read("apps/shop/compose.yml")
+        self.one("worker")
+        ups = [line for line in self.read("fake/calls").splitlines() if " up " in line]
+        self.assertEqual(len(ups), 1)
+        self.assertRegex(ups[0], r" up -d --pull never --force-recreate --no-deps worker --remove-orphans$")
+        self.assertRegex(self.read("fake/calls"), r"(?m)^ps -aq .*service=worker$", "незапустившиеся контейнеры других служб не убираем")
+        self.assertEqual(self.read("apps/shop/compose.yml"), before, "переменные и настройки прежние")
+        self.works_on("r1")
+
+    def change(self, service, **state):
+        file = f"fake/svc/{service}"
+        found = json.loads(self.read(file))
+        found["State"].update(state)
+        self.write(file, json.dumps(found))
+
+    def test_restart_of_a_service_that_finished_itself(self):
+        """Обычный перезапуск её не поднимает, а здесь попросили именно о ней: дальше она снова обязана работать."""
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.change("worker", Status="exited", Running=False, ExitCode=0)
+        self.run_sh(RESTART)
+        done = lambda: json.loads(self.read("apps/shop/shared/parts.json"))["done"]
+        self.assertIn("worker", done())
+        self.one("worker")
+        self.assertNotIn("worker", done())
+        self.assertTrue(json.loads(self.read("fake/svc/worker"))["State"]["Running"])
+
+    def test_restart_of_one_service_keeps_others_expected(self):
+        """Приложение остановили руками и подняли один сайт: о worker это ничего не говорит."""
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        for name in ("web", "worker"):
+            self.change(name, Status="exited", Running=False, ExitCode=0)
+        self.one("web")
+        self.assertEqual(json.loads(self.read("apps/shop/shared/parts.json"))["done"], [])
+
+    def test_nginx_learns_the_new_address(self):
+        """Главная страница отвечает и со старым адресом, поэтому ждать, пока сайт замолчит, нельзя."""
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("fake/nginx", "shop_web")
+        moved = 'parts_running() { printf "db\\nweb\\nworker\\n"; }; part_address() { if [[ -e $T/moved ]]; then echo 172.18.0.3; else : >"$T/moved"; echo 172.18.0.2; fi; }'
+        self.write("fake/calls", "")
+        out = self.one("db", STUBS=moved)
+        self.assertIn("адрес службы db сменился: nginx в службе web перечитал настройки", out)
+        self.assertNotIn("в службе worker", out)
+        self.assertNotIn("exec shop_db", self.read("fake/calls"))
+        self.write("fake/calls", "")
+        self.one("db", STUBS=moved)
+        self.assertNotIn("exec ", self.read("fake/calls"), "адрес прежний")
+        os.remove(os.path.join(self.t, "moved"))
+        self.write("fake/nginx.error", '[emerg] host not found in upstream "mail"')
+        self.assertIn('nginx в службе web не перечитал настройки: [emerg] host not found in upstream "mail"', self.one("db", STUBS=moved))
+        os.remove(os.path.join(self.t, "moved"))
+        self.one("db", STUBS=moved + "; parts_running() { return 1; }")
+
+    def test_restart_of_one_service_is_refused(self):
+        services = {**COMPOSE["services"], "seed": {"build": ".", "command": "python seed.py", "restart": "no"}}
+        self.compose({**COMPOSE, "services": services})
+        self.write("fake/finish", "seed")
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        runs = self.read("fake/runs")
+        self.assertIn("служба seed разовая", self.one("seed", 1))
+        for name in ("nothing", "we", "."):
+            self.assertIn("нет службы", self.one(name, 1))
+        for file in ("switching", "moved-out"):
+            self.write(f"apps/shop/shared/{file}", "")
+            self.assertIn("ещё не вернулось в работу", self.one("web", 1))
+            os.remove(os.path.join(self.app, "shared", file))
+        journal = "/var/lib/airlok/unfinished/shop"
+        for text in ("phase=start", "phase=publish\nprev=r1", "phase=paused\ncontainers=x\nnext=publish\nprev=r1", "kind=volumes\nphase=unpacking"):
+            os.makedirs(os.path.dirname(journal), exist_ok=True)
+            with open(journal, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+            self.assertIn("ещё не вернулось в работу", self.one("web", 1), text)
+            os.unlink(journal)
+        self.publish("r2", -signal.SIGKILL, STUBS=self.stub("parts_wait", "kill -KILL $$"))
+        self.write("fake/calls", "")
+        self.assertIn("Перезапустите его целиком", self.one("web", 1))
+        self.assertNotIn(" up ", self.read("fake/calls"))
+        self.assertEqual(self.read("fake/runs"), runs + "seed\n", "разовую запускала только публикация")
+
+    def test_restart_of_one_service_did_not_help(self):
+        services = {**COMPOSE["services"], "worker": {"build": ".", "command": "python worker.py", "restart": "on-failure"},
+                    "mail": {"build": ".", "command": "python mail.py", "restart": "always"}}
+        self.compose({**COMPOSE, "services": services})
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.write("fake/bad", "worker :r1.\n")
+        self.assertIn("Ошибка: служба worker: остановилась с кодом 1 и перезапускается по кругу\n", self.one("worker", 1))
+        self.one("mail")
+        self.assertIn("Docker не создал контейнер службы mail заново: No such image", self.one("mail", 1, STUBS='parts_compose_up() { echo "No such image" >"$WORK/up.log"; return 1; }'))
+        self.change("mail", Status="exited", Running=False, ExitCode=3)
+        self.assertIn("заново: No such image", self.one("mail", 1, STUBS='parts_compose_up() { echo "No such image" >"$WORK/up.log"; return 1; }'), "прежний контейнер лежал и до того")
+        self.assertIn("что стало со службой mail, узнать не удалось", self.one("mail", 1, STUBS="part_trouble() { return 1; }"))
+        self.assertIn("не успела запуститься", self.one("mail", 1, STUBS='part_trouble() { printf "mail\\tnew\\tтолько что запустилась\\n"; }'))
+
+    def test_site_after_the_restart_of_another_service(self):
+        """Прокси запомнил прежний адрес службы и отвечает 502: перезапускаем и его. Если сайт не отвечал и до того, служба ни при чём."""
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        lost = 'curl() { [[ -e $T/lost ]] && echo 502 || echo 200; }; parts_compose_up() { [[ ${*: -2:1} == "$KEEPS" ]] && rm -f "$T/lost" || : >"$T/lost"; }'
+        out = self.one("db", STUBS=lost, KEEPS="web")
+        self.assertIn("сайт после этого не отвечает (код 502): перезапускаем и службу web", out)
+        self.assertNotIn("перезапускаем и", self.one("db", STUBS=lost, KEEPS="db"))
+        self.assertIn("перезапуск службы web не помог. Перезапустите приложение целиком", self.one("db", 1, STUBS=lost, KEEPS=""))
+        self.assertNotIn("перезапускаем и", self.one("db", STUBS=lost, KEEPS=""))
+        self.assertIn("служба web запустилась, но сайт не отвечает (код 502)", self.one("web", 1, STUBS=lost, KEEPS=""))
+
+    def test_site_that_answered_at_the_very_end(self):
+        """Сайт открылся на последней проверке: перезапуск удался."""
+        self.publish("r1")
+        self.write("apps/shop/shared/port", "3100")
+        self.one("web", STUBS='sleep() { SECONDS=$((SECONDS + 2)); }; site_answers() { LAST_HEALTH_CODE=000; echo x >>"$T/asked"; (($(wc -l <"$T/asked") > 2)); }')
 
     def test_app_built_another_way_stays(self):
         os.makedirs(os.path.join(self.app, "shared/data"))

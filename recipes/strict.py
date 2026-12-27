@@ -98,6 +98,7 @@ ACTIONS = {
 KINDS = {
     "deploy": ("deploy", "deploy_new", "domain"),
     "restart": ("restart",),
+    "restart_part": ("restart",),
     "remove": ("remove", "remove_data"),
     "update": ("update",),
     "db_query": ("db_query",),

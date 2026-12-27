@@ -28,7 +28,7 @@
                             как в airlok.yml
   logs ИМЯ [--lines N] [--follow]
                             вывод приложения
-  logs ИМЯ --share|--hide   показать вывод дашборду на час
+  logs ИМЯ --share|--hide   отправлять логи в Airlok час
                             или закрыть
   restart ИМЯ               перезапустить
   remove ИМЯ [--with-data]  убрать приложение с сервера
@@ -1165,11 +1165,16 @@ def share_logs(args, as_json):
         raise CtlError("с --json работают только команды, которые показывают")
     if flag == "--hide":
         approvals.close_logs(app)
-        say(f"Готово: вывод {app} в дашборд не уходит.")
+        say(f"Передача новых строк {app} остановлена. Собранные строки хранятся до 7 дней.")
+        return 0
+    say("В Airlok могут уйти до 200 последних строк каждого контейнера и новый вывод за час. "
+        "Срок хранения до 7 дней, до 20 000 строк на приложение. Маскирование скрывает не все секреты. "
+        "Короткие значения и личные данные могут остаться видны.")
+    if interactive() and not yes("Разрешить передачу логов?"):
         return 0
     until = approvals.open_logs(app)
-    say(f"Готово: последние строки и новый вывод {app} видны в дашборде до {moment(until)}, дальше сервер закроет его сам, даже если его перезагрузят. "
-        "Значения переменных приложения в выводе скрыты, но другие данные из него дашборд увидит. Закрыть раньше:")
+    say(f"На сервере разрешена передача логов {app} до {moment(until)}. "
+        "Приём не подтверждён. Проверьте в настройках приложения «Собирать логи в Airlok». Остановить раньше:")
     hint(f"logs {app} --hide")
     return 0
 
@@ -1609,7 +1614,7 @@ def apps_screen():
     window = approvals.logs_window()
     shared = window is not None and app in window
     if window is not None:
-        title.append("Закрыть логи от дашборда" if shared else "Показать логи дашборду на час")
+        title.append("Закрыть логи от дашборда" if shared else "Передавать логи в Airlok в течение часа")
     print(f"\n{app}")
     choice = choose(title)
     if choice == 4:

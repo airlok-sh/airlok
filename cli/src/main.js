@@ -13,6 +13,8 @@ import { DomainError, domainCommand } from './domain.js'
 import { EnvError, envCommand } from './env.js'
 import { checkFiles, homeProblem, listFiles, pack, PackError } from './pack.js'
 import { telemetryOn } from './progress.js'
+import { APPROVAL_COMMANDS, approvalsCommand } from './approvals.js'
+import { inspectCommand } from './inspect.js'
 import { plural, serverCommand, ServerError, system } from './server.js'
 import { agents, detect, filesWithToken, homePath, onPath, setupAgents, SKILLS } from './setup.js'
 
@@ -32,7 +34,11 @@ const help = `Airlok — публикация проекта на хостинг
   npx @airlok/cli env rm ИМЯ --app <имя>        удалить
   npx @airlok/cli domain add ДОМЕН --app <имя>  свой домен приложения на своём сервере: подключить или заменить
   npx @airlok/cli domain show|check|rm --app <имя>   что с доменом, проверить DNS сейчас, отключить
+  npx @airlok/cli server check root@IP          осмотреть сервер: что на нём опасно и что сломается. Без входа, только чтение
   npx @airlok/cli server connect root@IP        подключить свой сервер: поставить на него Airlok по SSH
+  npx @airlok/cli server menu root@IP           меню сервера: приложения, копии, что можно дашборду
+  npx @airlok/cli server approvals root@IP      что дашборд просит разрешить на сервере в строгом режиме
+  npx @airlok/cli server approve|deny root@IP <номер>   посмотреть запрос и разрешить или отклонить
   npx @airlok/cli server upgrade <имя>          поставить обновления системы на подключённом сервере
   npx @airlok/cli server reboot <имя>           перезагрузить его: сайты недоступны 1–2 минуты
   npx @airlok/cli device add [--server <сервер>]   добавить SSH-ключ этого компьютера в «Устройства» и открыть ему серверы
@@ -66,6 +72,12 @@ const help = `Airlok — публикация проекта на хостинг
   --json            итог одной строкой JSON
   У регистратора заводится A-запись домена на IP сервера; домен включится следующей публикацией.
 
+Для server check:
+  --port <порт>     порт SSH, если не 22
+  --json            отчёт в JSON — для ИИ-агентов и скриптов
+  На сервере ничего не меняется, скрипт на диск не ложится, ключ не добавляется. Отчёт виден только вам: в Airlok он не уходит.
+  Пароль от сервера, если нужен, спросит ssh. Без root отчёт неполный: нужен root@ или sudo без пароля.
+
 Для server connect:
   --name <имя>      имя сервера в дашборде (по умолчанию — его адрес)
   --port <порт>     порт SSH, если не 22
@@ -81,6 +93,13 @@ const help = `Airlok — публикация проекта на хостинг
   Дашборд показывает, на каком шаге подключение и почему оно остановилось: CLI отправляет ему шаг и код причины,
   установщик — ещё систему, память и место на диске. Текста ошибок, адреса и имён в этих сообщениях нет.
   Не отправлять: переменная окружения AIRLOK_TELEMETRY=off.
+
+Для server menu, approvals, approve и deny:
+  --port <порт>     порт SSH, если не 22
+  --json            для approvals и deny: итог одной строкой JSON
+  --all             для deny: отклонить все запросы
+  Команда заходит на сервер вашим SSH, вход в Airlok не нужен. Запрос показывает и согласие спрашивает сам сервер, а не дашборд.
+  Разрешает только человек: без терминала approve откажется.
 
 Для device add:
   --name <имя>      название устройства (по умолчанию — имя компьютера)
@@ -158,6 +177,9 @@ function makeIO(stdin = process.stdin, stdout = process.stdout, stderr = process
   return {
     interactive: Boolean(stdin.isTTY && stderr.isTTY),
     stdinIsTTY: Boolean(stdin.isTTY),
+    // Для разговора с сервером: человек и отвечает, и видит, на что отвечает.
+    terminal: Boolean(stdin.isTTY && stdout.isTTY && stderr.isTTY),
+    write: (s) => stdout.write(s),
     out: (s) => stdout.write(s + '\n'),
     err: (s) => stderr.write(s + '\n'),
     async readStdin() {
@@ -215,7 +237,7 @@ export async function main(argv, io = makeIO(), env = process.env, sys = system)
         letsencrypt: { type: 'boolean' }, 'ssh-keys-only': { type: 'boolean' }, key: { type: 'string' }, server: { type: 'string' },
         ai: { type: 'string' }, 'ai-sudo': { type: 'boolean' }, 'ai-bypass': { type: 'boolean' },
         'no-wait': { type: 'boolean' }, 'include-data': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
-        'keep-token': { type: 'boolean' }, force: { type: 'boolean' }, temporary: { type: 'boolean' },
+        'keep-token': { type: 'boolean' }, force: { type: 'boolean' }, temporary: { type: 'boolean' }, all: { type: 'boolean' },
       },
     })
   } catch (err) {
@@ -264,6 +286,9 @@ export async function main(argv, io = makeIO(), env = process.env, sys = system)
         return await domainCommand(new Api(s.url, s.token), positionals[1], positionals.slice(2), opts, io)
       }
       case 'server': {
+        const home = env.HOME || env.USERPROFILE || homedir()
+        if (positionals[1] === 'check') return await inspectCommand(positionals.slice(2), opts, io, home, sys)
+        if (APPROVAL_COMMANDS.includes(positionals[1])) return await approvalsCommand(positionals[1], positionals.slice(2), opts, io, home, sys)
         let s = await session(env)
         if (!s.token) {
           if (!io.interactive) throw new UserError('Вы не вошли: npx @airlok/cli login (или задайте AIRLOK_TOKEN)')
@@ -271,7 +296,6 @@ export async function main(argv, io = makeIO(), env = process.env, sys = system)
           s = await session(env)
         }
         if (positionals[1] === 'connect') s = await cliLoginSession(s, io, env)
-        const home = env.HOME || env.USERPROFILE || homedir()
         return await serverCommand(new Api(s.url, s.token), s.url, positionals[1], positionals.slice(2), { ...opts, telemetry: telemetryOn(env) }, io, home, sys)
       }
       case 'device': {

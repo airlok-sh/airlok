@@ -48,9 +48,9 @@ stop_app() {
 start_app() {
 	if has_parts; then
 		volumes_alive
-		volumes_run alive || return 1
+		volumes_start || return 1
 	else
-		compose up -d || return 1
+		drop_unstarted "$NAME" && start_again compose up -d || return 1
 	fi
 	start_cron_timers "$NAME"
 	ok "приложение запущено"
@@ -342,11 +342,14 @@ mount_dirs() {
 
 clean_work() { rm -rf --one-file-system "/var/lib/airlok/move/${NAME:?}"; }
 
+# settle_rest — под копией или восстановлением в журнале был незаконченный запуск или возврат версии.
+settle_rest() { [[ ! -e $UNFINISHED_DIR/$NAME ]] || settle; }
+
 # settle — по журналу довести приложение до целого состояния и запустить. Дамп загружен — новые данные остаются
 # целиком, иначе целиком возвращаются прежние. Повторный вызов после обрыва продолжает с того же места.
 # Код возврата — всегда числом: в ловушке голый return отдал бы код команды, на которой всё оборвалось.
 settle() {
-	local dir old now phase new=0 rc=0
+	local dir old now phase said new=0 rc=0 stuck=0 began
 	clean_work
 	phase=$(unfinished phase)
 	if [[ $(unfinished kind) == volumes ]]; then
@@ -354,17 +357,62 @@ settle() {
 		volumes_settle || return 1
 		clean_work
 		start_cron_timers "$NAME"
+		settle_rest || return 1
 		return 0
 	fi
+	# shellcheck disable=SC2034 # читают lib.sh, parts.sh и volumes.sh
+	local APP_NAME=$NAME SHARED=$APP_DIR/shared BASES=$APP_DIR/shared/bases.json
 	case $phase in
 	paused)
 		unpause_app || return 1
+		settle_rest || return 1
 		return 0
 		;;
 	unpacking)
 		app_rm "$STAGE"
-		unfinished_done
+		unfinished_resume || return 1
+		settle_rest || return 1
 		return 0
+		;;
+	publish)
+		install -d -m 700 "$WORK"
+		began=$(date +%s)
+		publish_back "$APP_DIR/shared/deploy.log" || stuck=$began
+		if [[ ! -L $APP_DIR/current ]]; then
+			clean_work
+			unfinished_done
+			return 0
+		fi
+		if has_parts; then
+			dir=$(parts_kept)
+			if [[ -n $dir ]]; then
+				# Новый образ базы мог перевести её файлы, и прежний их не откроет. Из-за этого мог отказать и сам запуск.
+				parts_proven "$stuck" || rc=$?
+				if ((rc == 1)); then
+					# У восстановления в журнале своя запись. Не вышло — раз за разом не повторяем: что делать, скажет healthcheck.sh.
+					unfinished_done
+					if ! parts_data_back "$dir"; then
+						said="прежняя версия ${NAME} не открывает файлы базы, которые перевела новая, а вернуть данные не удалось. Данные до публикации — в копии: sudo airlokctl backup restore ${NAME} ${dir}"
+						echo "$said"
+						notify "❌ ${said}"
+						# Но запускать продолжаем: помешать могло и место на диске.
+						((!stuck)) || { unfinished_save phase=start && recover_later; } || true
+						return 1
+					fi
+					said="публикация ${NAME} оборвалась, когда новая версия уже перевела файлы базы. Вернули прежнюю версию и данные из копии $(parts_copied_at "$dir"). Записи, сделанные позже, не сохранились$(parts_undo_hint)"
+					echo "$said"
+					notify "⚠️ ${said}"
+					rm -f "$APP_DIR/shared/keep-copy"
+					start_cron_timers "$NAME"
+					return 0
+				fi
+				# После отказа отвечать мог и контейнер, которого скоро не станет.
+				((rc || stuck)) || rm -f "$APP_DIR/shared/keep-copy"
+				rc=0
+			fi
+		fi
+		((!stuck)) || return 1
+		unfinished_save phase=start || return 1
 		;;
 	replaced) new=1 ;;
 	replacing)
@@ -396,6 +444,7 @@ settle() {
 		start_app || rc=1
 	fi
 	app_rm "$STAGE"
+	clean_work
 	((rc == 0)) || return 1
 	unfinished_done
 }
@@ -438,7 +487,7 @@ import_data() {
 
 	# Сначала всё скачать, проверить и распаковать рядом: приложение пока работает на прежних данных.
 	app_rm "$STAGE"
-	unfinished_save phase=unpacking
+	unfinished_save phase=unpacking "$(unfinished_then)"
 	recover_later
 	install -d -m 700 "$STAGE"
 	if ((${#dirs[@]})); then
@@ -495,7 +544,10 @@ import_data() {
 }
 
 resume_app() {
+	RESUMING=1
+	unfinished_save phase=start && recover_later || true
 	start_app || die "приложение не запустилось: docker compose -f ${APP_DIR}/compose.yml logs"
+	unfinished_done
 	printf 'Готово: приложение снова запущено\n'
 }
 
@@ -569,7 +621,13 @@ on_exit() {
 	part_cut
 	if [[ -e $UNFINISHED_DIR/$NAME ]]; then
 		[[ $(unfinished phase) =~ ^(unpacking|replaced)$ ]] || echo "не получилось — возвращаем приложение в работу"
-		settle || echo "приложение не вернулось в работу: служба airlok-recover@${NAME} попробует ещё раз"
+		if ! settle; then
+			echo "приложение не вернулось в работу: служба airlok-recover@${NAME} попробует ещё раз"
+		elif [[ -n $RESUMING ]]; then
+			# Просили только запустить, и со второго раза это вышло. Иначе дашборд попросил бы человека сделать это самому.
+			printf 'Готово: приложение снова запущено\n'
+			rc=0
+		fi
 	else
 		clean_work
 		app_rm "$STAGE"
@@ -591,6 +649,8 @@ recover() {
 		return 0
 	fi
 	step "Возвращаем ${NAME} в работу после обрыва"
+	# shellcheck disable=SC2034 # читает lib.sh
+	CUT=1
 	settle || die "приложение ${NAME} не вернулось в работу: docker compose -f ${APP_DIR}/compose.yml logs app"
 	ok "готово"
 }
@@ -607,7 +667,7 @@ recover_all() {
 main() {
 	need_root
 	local op=${1:-}
-	NAME=${2:-} REPLACED="" SAYS="" SAID=""
+	NAME=${2:-} REPLACED="" SAYS="" SAID="" RESUMING=""
 	if [[ $op == recover && $NAME == _all ]]; then
 		recover_all
 		return
@@ -627,7 +687,7 @@ main() {
 	[[ $op != backup ]] || who=copy
 	app_lock "$NAME" "$who" 60 1800 || die "$(app_lock_reason "$NAME"): перенос данных — после этого"
 	trap on_exit EXIT
-	trap 'exit 143' TERM INT HUP
+	trap 'CUT=1; exit 143' TERM INT HUP
 	install -d -m 700 "$WORK"
 	# Прежние версии складывали части прямо сюда, и после kill -9 они оставались.
 	find /var/lib/airlok/move -maxdepth 1 -type f -name '*.gz' -mmin +1440 -delete

@@ -274,7 +274,7 @@ main() {
 	fi
 	# Только под замком: до него в журнале может быть пауза, которую поставила чужая копия.
 	trap on_exit EXIT
-	trap 'exit 143' TERM INT HUP
+	trap 'CUT=1; exit 143' TERM INT HUP
 	report_start
 	if ! has_parts; then
 		part_uploads

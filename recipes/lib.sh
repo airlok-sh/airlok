@@ -542,33 +542,34 @@ private_lock() {
 app_lock_file() { echo "/run/airlok-deploy-$1.lock"; }
 
 # app_lock ИМЯ КТО СЕКУНД [СЕКУНД_КОПИЮ] — взять замок на дескриптор 8 и доделать то, что оборвалось под ним
-# раньше. Второй срок — если замок держит копия или задача, которая запускается: они не повод отказывать в публикации.
+# раньше. Второй срок — если замок держит копия, задача, которая запускается, или возврат после обрыва: они не повод отказывать в публикации.
 # Не дождались — 1, а кто занял, скажет app_lock_reason.
 app_lock() {
-	local name=$1 who=$2 wait=$3 wait_copy=${4:-$3} lock started=$SECONDS limit told=0
+	local name=$1 who=$2 wait=$3 wait_copy=${4:-$3} lock started=$SECONDS limit told=0 phase
 	lock=$(app_lock_file "$name")
-	# Замок держит рецепт, который нас запустил: дескриптор у нас от него, и ждать его значило бы ждать себя.
-	if ! { [[ /proc/self/fd/8 -ef $lock ]] && flock -n 8; }; then
-		while :; do
-			private_lock "$lock"
-			exec 8>>"$lock"
-			while ! flock -w 2 8; do
-				limit=$wait
-				[[ $(app_lock_owner "$name") =~ ^(copy|cron)$ ]] && limit=$wait_copy
-				((SECONDS - started < limit)) || return 1
-				((told)) || note "ждём: $(app_lock_reason "$name")"
-				told=1
-			done
-			# app-remove.sh удаляет файл замка: дождавшись удалённого, мы держали бы замок, которого не видно другим.
-			[[ /proc/self/fd/8 -ef $lock ]] && break
+	# Замок держит рецепт, который нас запустил: дескриптор у нас от него, и ждать его значило бы ждать себя. Незаконченное он уже доделал или
+	# делает сейчас сам.
+	if [[ /proc/self/fd/8 -ef $lock ]] && flock -n 8; then return 0; fi
+	while :; do
+		private_lock "$lock"
+		exec 8>>"$lock"
+		while ! flock -w 2 8; do
+			limit=$wait
+			[[ $(app_lock_owner "$name") =~ ^(copy|cron|recover)$ ]] && limit=$wait_copy
+			((SECONDS - started < limit)) || return 1
+			((told)) || note "ждём: $(app_lock_reason "$name")"
+			told=1
 		done
-		(umask 077 && printf '%s\n' "$who" >"${lock%.lock}.owner")
-	fi
+		# app-remove.sh удаляет файл замка: дождавшись удалённого, мы держали бы замок, которого не видно другим.
+		[[ /proc/self/fd/8 -ef $lock ]] && break
+	done
+	(umask 077 && printf '%s\n' "$who" >"${lock%.lock}.owner")
 	[[ $who != recover && -e $UNFINISHED_DIR/$name ]] || return 0
 	"$RECIPES_DIR/app-data.sh" recover "$name" && return 0
-	# phase=start — данные уже целы, не запустилось само приложение: публикация и перезапуск это и исправляют.
-	# Мешает ли незаконченное удалению, решает app-remove.sh.
-	[[ $who == remove || $(conf_value "$UNFINISHED_DIR/$name" phase) == start ]] || die "не удалось закончить прерванную работу с данными ${name} — причина выше, данные на месте"
+	# Данные уже целы: start — не запустилось само приложение, publish — не вернулась прежняя версия. Публикация и перезапуск это и исправляют.
+	# А перенос и восстановление затёрли бы запись о прежней версии. Мешает ли незаконченное удалению, решает app-remove.sh.
+	phase=$(conf_value "$UNFINISHED_DIR/$name" phase)
+	[[ $who == remove || $phase == start || $who != data && $phase == publish ]] || die "не удалось закончить прерванную работу с данными ${name} — причина выше, данные на месте"
 }
 
 app_lock_owner() { cat "/run/airlok-deploy-$1.owner" 2>/dev/null || true; }
@@ -704,7 +705,8 @@ detach() {
 	# Чья это служба: итог прошлой публикации или публикации из очереди webhook агент своим не засчитает.
 	printf '%s\n' "${AIRLOK_JOB_ID:-}" >"$JOBS_DIR/${unit}.owner"
 	# RuntimeMaxSec — страховка: ожидающего рецепт агент обрывает по таймауту, а служба сама не кончилась бы.
-	systemd-run --pipe --wait --collect --quiet --unit="$unit" --property=RuntimeMaxSec=7200 "${env[@]}" -- "$@" &
+	# After — при выключении сервера Docker остановится после нас, и смену версии можно успеть закончить.
+	systemd-run --pipe --wait --collect --quiet --unit="$unit" --property=RuntimeMaxSec=7200 --property=After=docker.service "${env[@]}" -- "$@" &
 	client=$!
 	# shellcheck disable=SC2064 # имена известны сейчас
 	trap "\"$keep\" '$unit' || systemctl stop --no-block '$unit' 2>/dev/null; exit 143" TERM INT HUP
@@ -849,7 +851,113 @@ unfinished_save() {
 }
 
 unfinished() { conf_value "$UNFINISHED_DIR/$NAME" "$1"; }
+
+# replace_file ОТКУДА КУДА — файл целиком или никак: без sync после отключения питания на его месте остался бы пустой. Права как у исходного.
+replace_file() {
+	cp -p "$1" "$2.new" && sync "$2.new" && mv -f "$2.new" "$2" && return 0
+	rm -f "$2.new"
+	return 1
+}
+
+# drop_unstarted ИМЯ — убрать контейнеры, которые не запустились: был занят порт, не поднялась сеть. Со второй попытки Docker запустил бы такой контейнер
+# без сети: он «работает», а сайт не отвечает. У обычного приложения контейнер заменяет Compose: он отдаёт новому и безымянный том, который объявил образ, а
+# про такой том помнит только сам контейнер. Не заменил — запускать нельзя.
+drop_unstarted() {
+	local id service ids=() services=()
+	while read -r id service; do
+		if [[ -z $service ]] || has_parts "$1"; then ids+=("$id"); elif [[ " ${services[*]} " != *" $service "* ]]; then services+=("$service"); fi
+	done < <(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.project.working_dir=$APPS_ROOT/$1" 2>/dev/null |
+		xargs -r docker inspect -f '{{if and (not .State.Running) .State.Error}}{{.Id}} {{if ne (index .Config.Labels "com.docker.compose.oneoff") "True"}}{{index .Config.Labels "com.docker.compose.service"}}{{end}}{{end}}' 2>/dev/null | awk NF)
+	((${#ids[@]} == 0)) || docker rm -f "${ids[@]}" >/dev/null 2>&1 || true
+	((${#services[@]} == 0)) || compose up --no-start --force-recreate --no-deps "${services[@]}"
+}
+
+# publish_ready — журнал приложения можно занять. Копия не смогла снять паузу — без её списка контейнеров снять будет некому.
+publish_ready() {
+	local NAME=$APP_NAME
+	unpause_app || die "приложение осталось на паузе после копии, и снять её не вышло: проверьте на сервере Docker. Новая версия не запущена"
+	# Приложение не поднималось и до публикации. Не выйдет и у неё — служба airlok-recover продолжит пробовать.
+	WAS_DOWN=0
+	[[ ! $(unfinished phase) =~ ^(start|publish)$ ]] || WAS_DOWN=1
+}
+
+# publish_begin ВЕРСИЯ — дальше сайт может лежать. Убьют публикацию — прежнюю версию вернёт служба airlok-recover (settle в app-data.sh). Звать, когда
+# прежние настройки запуска уже отложены.
+publish_begin() {
+	local NAME=$APP_NAME
+	unfinished_save phase=publish "prev=$1" || return 1
+	PUBLISHING=1
+	recover_later || note "внимание: служба возврата после обрыва не запустилась. Публикацию это не останавливает"
+}
+
+# publish_open — смену версии начали и не закончили мы сами. По журналу об этом не судить: он может быть от публикации, которая идёт рядом.
+publish_open() { ((${PUBLISHING:-0})); }
+
+publish_end() {
+	local NAME=$APP_NAME
+	unfinished_done
+	PUBLISHING=0
+}
+
+# publish_retry — настройки прежней версии на месте, а запустить её не вышло: служба airlok-recover пробует раз в минуту.
+publish_retry() {
+	local NAME=$APP_NAME
+	PUBLISHING=0
+	unfinished_save phase=start || true
+	recover_later || true
+}
+
+# publish_undone — прежняя версия снова запущена.
+publish_undone() { if ((${WAS_DOWN:-0})); then publish_retry; else publish_end; fi; }
+
+# publish_back ЛОГ — настройки запуска снова от версии, на которую указывает current. Приложение из compose при этом и запускает.
+publish_back() {
+	local NAME=$APP_NAME prev shared=$APP_DIR/shared
+	prev=$(unfinished prev)
+	if [[ -L $APP_DIR/current && $(readlink -f "$APP_DIR/current") != "$prev" ]]; then
+		# Новая версия успела заработать, и настройки — от неё. Служб никто не останавливал, и ждать нечего: разовая, которая закончила бы за это время,
+		# запустилась бы ещё раз.
+		CUT=0
+		! has_parts || parts_works
+		return 0
+	fi
+	# Первая публикация: возвращаться не к чему. Службы из compose не трогаем: они могли накопить данные, и следующая публикация их подхватит.
+	# А если current пропал, приложение уже убрали.
+	[[ -n $prev && -L $APP_DIR/current ]] || return 0
+	if has_parts; then
+		parts_back "$prev" "$1" || return 1
+		return 0
+	fi
+	[[ -s $shared/compose.prev.yml ]] && replace_file "$shared/compose.prev.yml" "$APP_DIR/compose.yml" || return 1
+	[[ ! -s $shared/static.prev.conf ]] || replace_file "$shared/static.prev.conf" "$shared/static.conf"
+}
+
 unfinished_done() { rm -f "${UNFINISHED_DIR:?}/$NAME" "$UNFINISHED_DIR/$NAME.xid" "$UNFINISHED_DIR/.$NAME.tmp"; }
+
+# docker_age — когда запущен Docker. Одного docker info мало: пока Docker перезапускается, systemd держит вопрос до ответа нового. Поэтому и сравнивать
+# время надо после вопроса.
+docker_age() { stat -c %Y /run/docker.pid 2>/dev/null || true; }
+
+# restart_ended ОТКАЗ БЫЛО DOCKER — перезапуск закончен. Отказал — человек это видит, и пробовать раз в минуту незачем. Но если служба возврата пробовала
+# и до него (БЫЛО) или Docker уже не тот (DOCKER — docker_age до перезапуска), запись остаётся.
+restart_ended() { [[ -n $1 ]] && { [[ -n $2 ]] || ! docker info >/dev/null 2>&1 || [[ $(docker_age) != "$3" ]]; } || unfinished_done; }
+
+# unfinished_then — строки в журнал копии или восстановления: до них приложение ждало запуска или возврата версии, и сделать это надо после них.
+unfinished_then() {
+	local next
+	next=$(unfinished phase)
+	[[ $next =~ ^(start|publish)$ ]] || next=$(unfinished next)
+	[[ -z $next ]] || printf 'next=%s\nprev=%s\n' "$next" "$(unfinished prev)"
+}
+
+# unfinished_resume — копия снята или восстановление не началось: в журнале снова то, что было до них.
+unfinished_resume() {
+	local next prev
+	next=$(unfinished next) prev=$(unfinished prev)
+	[[ -n $next ]] || { unfinished_done; return 0; }
+	unfinished_save "phase=$next" "prev=$prev" || return 1
+	recover_later || true
+}
 
 # recover_unit — служба, которая ждёт замок приложения и доделывает прерванное: замок упавшего процесса отпускает
 # ядро, поэтому следить за процессом и угадывать сроки не нужно. Экземпляр _all — то же при загрузке сервера.
@@ -857,7 +965,7 @@ recover_unit() {
 	[[ -d /run/systemd/system ]] || return 0
 	if write_if_changed /etc/systemd/system/airlok-recover@.service 0644 <<EOF; then
 [Unit]
-Description=Вернуть приложение в работу после прерванной копии или восстановления (%i)
+Description=Вернуть приложение в работу после прерванной публикации, копии или восстановления (%i)
 After=docker.service
 # Docker или база могут лежать дольше любого предела попыток, а приложение ждёт только эту службу.
 StartLimitIntervalSec=0
@@ -885,6 +993,57 @@ recover_later() {
 	systemctl start --no-block "airlok-recover@${NAME}.service"
 }
 
+# running_among КОНТЕЙНЕРЫ… — какие из них есть: строками «id true|false», работает ли.
+running_among() { docker inspect -f '{{.Id}} {{.State.Running}}' "$@" 2>/dev/null || true; }
+
+# start_stopped КОНТЕЙНЕРЫ… — поднять остановленные нами. Кому Docker уже отказал, того не трогаем: со второй попытки он запустил бы его без сети.
+start_stopped() {
+	local ids=()
+	mapfile -t ids < <(docker inspect -f '{{if not .State.Error}}{{.Id}}{{end}}' "$@" 2>/dev/null | awk NF)
+	((${#ids[@]} == 0)) || docker start "${ids[@]}"
+}
+
+# start_clean КОМАНДА… — запустить приложение без остатков прошлой попытки. start_stopped поднимает готовые контейнеры, и убирать их нельзя.
+start_clean() {
+	[[ $1 == start_stopped ]] || drop_unstarted "${APP_DIR##*/}" || return 1
+	"$@"
+}
+
+# start_again КОМАНДА… — запустить приложение, если работу с ним оборвали (CUT=1). Docker доводит начатую остановку до конца и без того, кто о ней
+# попросил: ждёт, пока приложение выйдет само, потом гасит его. До тех пор контейнер числится работающим, и просьбу запустить его Docker пропускает.
+# Поэтому ждём, пока этот срок выйдет, и что остановилось, запускаем снова.
+start_again() {
+	local old=() said until rc=0
+	if ((!${CUT:-0})); then
+		# Код — числом: зовут и из ловушки выхода, а там голый return отдал бы код команды, на которой всё оборвалось.
+		"$@" || return 1
+		return 0
+	fi
+	said=$(own_containers "${APP_DIR##*/}" "$APP_DIR") || return 1
+	# shellcheck disable=SC2086 # id контейнеров без пробелов
+	mapfile -t old < <(running_among $said | awk '$2 == "true" {print $1}')
+	until=$((SECONDS + $(docker inspect -f '{{.Config.StopTimeout}}' "${old[@]}" 2>/dev/null | awk '{t = /^[0-9]+$/ ? $1 : 10; if (t > m) m = t} END {print m + 3}')))
+	# Отказ ещё не итог: сайт ждёт базу, а она в этот миг гаснет.
+	start_clean "$@" || rc=1
+	while ((${#old[@]})); do
+		# Те, что пересоздал сам запуск, из ответа пропадают. Но так же молчит и Docker, который сейчас перезапускают.
+		said=$(running_among "${old[@]}")
+		[[ -n $said ]] || { docker info >/dev/null 2>&1 && said=$(running_among "${old[@]}"); } || return 1
+		if [[ $said == *false* ]]; then
+			note "приложение ещё останавливалось после обрыва: запускаем снова"
+			rc=0
+			start_clean "$@" || rc=1
+		fi
+		mapfile -t old < <(awk '$2 == "true" {print $1}' <<<"$said")
+		((SECONDS < until)) || break
+		sleep 1
+	done
+	# Оборванный docker compose оставляет два контейнера, прежний и новый, и запуск бывает занят только ими. А когда отказ пришёл не сразу, дело не в них:
+	# служба не поднимается, и второе такое же ожидание только держало бы замок.
+	((rc == 0)) || { ((SECONDS < until + 60)) && start_clean "$@"; } || return 1
+	CUT=0
+}
+
 # running_app — работающие контейнеры приложения: само и разовые, в которых идут задачи. Нужны NAME и APP_DIR.
 running_app() {
 	docker ps -q --no-trunc --filter status=running --filter "label=com.docker.compose.project=$NAME" \
@@ -896,7 +1055,7 @@ pause_app() {
 	local ids
 	mapfile -t ids < <(running_app)
 	((${#ids[@]})) || return 0
-	unfinished_save phase=paused "containers=${ids[*]}"
+	unfinished_save phase=paused "containers=${ids[*]}" "$(unfinished_then)"
 	recover_later
 	docker pause "${ids[@]}" >/dev/null 2>&1 || true
 }
@@ -910,10 +1069,10 @@ unpause_app() {
 	read -ra stopped <<<"$(unfinished stopped)"
 	for try in 1 2 3; do
 		((${#ids[@]} == 0)) || docker unpause "${ids[@]}" >/dev/null 2>&1 || true
-		((${#stopped[@]} == 0)) || docker start "${stopped[@]}" >/dev/null 2>&1 || true
+		((${#stopped[@]} == 0)) || start_again start_stopped "${stopped[@]}" >/dev/null 2>&1 || true
 		state=$( ((${#ids[@]} == 0)) || docker inspect -f '{{.State.Paused}}' "${ids[@]}" 2>/dev/null) || true
 		if [[ $state != *true* ]] && docker info >/dev/null 2>&1; then
-			unfinished_done
+			unfinished_resume || return 1
 			return 0
 		fi
 		sleep "$try"

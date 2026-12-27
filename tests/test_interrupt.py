@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -29,6 +30,7 @@ DEPLOY = read("app-deploy.sh")
 LIB_SRC = read("lib.sh")
 AGENT = read("agent.sh")
 REMOVE = read("app-remove.sh")
+DATA = read("app-data.sh")
 PAYLOAD_PY = re.search(r"PAYLOAD_PY='\n(.*?)\n'\n", AGENT, re.S).group(1)
 CID = "0192e000-0000-7000-8000-000000000001"
 CID2 = "0192e000-0000-7000-8000-000000000002"
@@ -155,7 +157,7 @@ job_phase "$PUBLISH_UNIT" {phase}
 trap on_term TERM
 : >"$T/ready"
 /bin/sleep 1.5
-echo "контейнер сменён"
+echo "контейнер сменён, CUT=$CUT"
 """
             proc = subprocess.Popen(["bash", "-c", script, "bash", LIB], env={**os.environ, "T": t},
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -168,12 +170,412 @@ echo "контейнер сменён"
         rc, out = self.run_phase("finish")
         self.assertEqual(rc, 0)
         self.assertIn("доводим её до конца", out)
-        self.assertIn("контейнер сменён", out)
+        self.assertIn("контейнер сменён, CUT=1", out, "сигнал получил и docker compose: остановка контейнера могла оборваться")
 
     def test_build_phase_stops(self):
         rc, out = self.run_phase("build")
         self.assertEqual(rc, 143)
         self.assertNotIn("контейнер сменён", out)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.getuid() == 0, "нужны bash 4+, GNU coreutils и root, как на сервере")
+class SwitchBackTest(unittest.TestCase):
+    """Новая версия обычного приложения не запустилась: прежняя возвращается, а человеку говорят правду. Контейнер — файл app: версия и как он работает."""
+
+    SCRIPT = r"""
+source "$T/deploy.sh"
+APPS_ROOT=$T/apps APP_DIR=$T/apps/shop APP_NAME=shop APP_DOMAIN="" APP_STACK=node APP_KIND=web APP_PORT=3100 DB_ENABLED=0 DATA_ENABLED=0 RELEASE_CMD="" REUSED=0
+PUBLISH_UNIT=u STARTED=0 INTERRUPTED=0 HEALTH_WAIT=4 BACK_WAIT=4 UNFINISHED_DIR=$T/unfinished
+RELEASE=$APP_DIR/releases/${NEW:-new} RELEASE_ID=${NEW:-new}
+private_log() { :; }; listen_port() { :; }; recover_later() { echo recover >>"$T/calls"; }; clean_releases() { :; }; unknown_host() { :; }; app_tail() { echo "в логе"; }; app_reason() { :; }
+notify() { echo "телеграм: $*"; }; report_deploy() { echo "итог: $5 | $7"; }; job_outcome() { :; }; sleep() { :; }; job_phase() { :; }; hub_hint() { :; }; drop_build() { :; }; own_back() { :; }
+write_compose() { printf 'image: new\n    ports:\n%s:/app\n' "$RELEASE" >"$APP_DIR/compose.yml"; }
+crashing() { [[ $(cat "$T/app") == *crash ]]; }
+curl() { case $(cat "$T/app") in *ok) printf 200 ;; *) printf 000 ;; esac; }
+# Как поведёт себя версия, — в файле с её именем; busy N — порт занят ещё N раз.
+compose() {
+	echo "$*" >>"$T/calls"
+	local image left; image=$(awk '/image/ {print $2}' "$APP_DIR/compose.yml")
+	case "$*" in
+	"ps -q --status running app") [[ ! $(cat "$T/app") =~ (ok|crash|slow)$ ]] || echo id ;;
+	*"--wait db"*) [[ ! -e $T/nodb ]] ;;
+	*" db") grep -q '^  db:' "$APP_DIR/compose.yml" ;;
+	*" app") left=$(cat "$T/busy"); if ((left)); then echo $((left - 1)) >"$T/busy"; echo "$image down" >"$T/app"; return 1; fi; echo "$image $(cat "$T/$image")" >"$T/app" ;;
+	esac
+}
+eval "$STUBS"
+trap 'deploy_finished $?' EXIT
+deploy
+"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.t = tmp.name
+        for folder in ("apps/shop/shared", "apps/shop/releases/old", "apps/shop/releases/new", "unfinished"):
+            os.makedirs(os.path.join(self.t, folder))
+        self.write("deploy.sh", DEPLOY.replace('$(dirname "$0")', os.path.abspath(RECIPES)).removesuffix('main "$@"\n'))
+        self.write("apps/shop/compose.yml", "image: old\n    ports:\n")
+        self.write("apps/shop/shared/port", "3100\n")
+        for name, text in (("app", "old ok"), ("old", "ok"), ("new", "crash"), ("busy", "0"), ("calls", "")):
+            self.write(name, text)
+        os.symlink(os.path.join(self.t, "apps/shop/releases/old"), os.path.join(self.t, "apps/shop/current"))
+
+    def write(self, name, text):
+        with open(os.path.join(self.t, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def read(self, name):
+        with open(os.path.join(self.t, name), encoding="utf-8") as f:
+            return f.read().strip()
+
+    def deploy(self, code=1, journal=False, **env):
+        out = subprocess.run(["bash", "-c", self.SCRIPT], env={**os.environ, "T": self.t, "STUBS": "", **env}, capture_output=True, text=True, timeout=60)
+        text = out.stdout + out.stderr
+        self.assertEqual(out.returncode, code, text)
+        self.assertEqual(os.path.exists(os.path.join(self.t, "unfinished/shop")), journal, text)
+        return text
+
+    def test_success(self):
+        self.write("new", "ok")
+        self.assertIn("итог: success", self.deploy(0))
+        self.assertEqual((self.read("app"), self.read("calls").count("recover")), ("new ok", 1))
+
+    def test_back_and_answers(self):
+        for busy in ("0", "1"):
+            with self.subTest(busy=busy):
+                self.write("busy", busy)
+                out = self.deploy()
+                self.assertIn("вернули предыдущую (old)", out)
+                self.assertIn("итог: rolled_back", out)
+                self.assertEqual((self.read("app"), self.read("apps/shop/compose.yml").split()[1]), ("old ok", "old"))
+
+    def test_old_version_does_not_start(self):
+        """Порт занят и для прежней: журнал остаётся, и служба пробует раз в минуту."""
+        self.write("busy", "2")
+        out = self.deploy(journal=True)
+        self.assertIn("а предыдущая (old) тоже не запустилась. Сервер будет пробовать", out)
+        self.assertIn("итог: failed", out)
+        self.assertNotIn("Сайт", out)
+        self.assertEqual(self.read("unfinished/shop"), "phase=start")
+
+    def test_signal_during_the_change(self):
+        """Сигнал получил и docker compose: его остатки мешают первому запуску прежней версии, но не второму."""
+        self.write("busy", "2")
+        self.assertIn("итог: rolled_back", self.deploy(STUBS="CUT=1"))
+        self.assertEqual(self.read("app"), "old ok")
+
+    def test_static_conf_the_old_agent_did_not_keep(self):
+        """Обрыв при прежнем агенте: static.conf остался от оборванной версии, а копии прежнего нет."""
+        self.write("apps/shop/shared/compose.prev.yml", "image: old\n    ports:\n/apps/shop/releases/old:/app\n")
+        self.write("apps/shop/compose.yml", "image: cut\n    ports:\n/apps/shop/releases/older:/app\n")
+        self.write("apps/shop/shared/static.conf", "от оборванной")
+        own = 'APP_STACK=static BUILD_OUTPUT=site; load_manifest() { BUILD_OUTPUT=public; }; static_conf() { echo "$(basename "$RELEASE") $BUILD_OUTPUT" >"${1:-$APP_DIR/shared/static.conf}"; }'
+        self.deploy(STUBS=own)
+        self.assertEqual(self.read("apps/shop/shared/static.conf"), "old public", "папка сайта — из настроек прежней версии")
+
+    def test_site_that_failed_to_become_a_worker(self):
+        """Порт прежней версии берём у неё: у новой, фоновой, его нет."""
+        out = self.deploy(STUBS="APP_KIND=worker; unset APP_PORT")
+        self.assertNotIn("unbound", out)
+        self.assertIn("итог: rolled_back", out)
+
+    def test_dashboard_hears_that_the_old_version_is_down(self):
+        """Итог команды агент берёт из последней строки с «Ошибка:»."""
+        self.write("nodb", "")
+        self.write("busy", "1")
+        self.write("app", "old down")
+        self.write("app-backup.sh", "#!/bin/sh\n")
+        os.chmod(os.path.join(self.t, "app-backup.sh"), 0o755)
+        out = self.deploy(journal=True, STUBS="DB_ENABLED=1 RECIPES_DIR=$T")
+        said = [line for line in out.splitlines() if "Ошибка:" in line][-1]
+        self.assertIn("база не запустилась", said)
+        self.assertIn("сервер будет пробовать запустить её раз в минуту", said)
+
+    def test_docker_hub_is_named(self):
+        self.write("busy", "1")
+        self.assertIn("Виноват Docker Hub", self.deploy(STUBS='hub_hint() { cat "$1" >/dev/null; echo ". Виноват Docker Hub"; }'))
+
+    def test_old_version_does_not_answer(self):
+        self.write("old", "crash")
+        out = self.deploy()
+        self.assertIn("а предыдущая (old) после возврата не отвечает", out)
+        self.assertIn("итог: failed", out)
+
+    def test_same_version_again(self):
+        for busy, said, journal in (("1", "приложение не запустилось, вернули прежние настройки запуска.", False), ("2", "и прежние настройки не помогли: версия old тоже не запустилась", True)):
+            with self.subTest(busy):
+                self.write("busy", busy)
+                out = self.deploy(NEW="old", journal=journal)
+                self.assertIn(said, out)
+                self.assertIn("итог: failed", out)
+
+    def test_database_does_not_start(self):
+        """До приложения дело не дошло: прежний контейнер работает, и пересоздавать его с новыми переменными незачем."""
+        self.write("nodb", "")
+        self.write("app-backup.sh", "#!/bin/sh\n")
+        os.chmod(os.path.join(self.t, "app-backup.sh"), 0o755)
+        for old, starts in (("image: old\n    ports:\n  db:\n", 1), ("image: old\n    ports:\n", 0)):
+            with self.subTest("база была и раньше" if starts else "базу включили впервые"):
+                self.write("calls", "")
+                self.write("apps/shop/compose.yml", old)
+                out = self.deploy(STUBS="DB_ENABLED=1 RECIPES_DIR=$T")
+                self.assertIn("база не запустилась", out)
+                self.assertNotIn("Прежняя версия не запустилась", out)
+                self.assertEqual(self.read("calls").count("--no-deps db"), starts)
+                self.assertNotIn("--no-deps app", self.read("calls"))
+                self.assertEqual((self.read("app"), self.read("apps/shop/compose.yml")), ("old ok", old.strip()))
+
+    def test_down_before_the_publication(self):
+        """Приложение не поднималось и раньше: неудачная публикация не отнимает у службы её работу."""
+        self.write("unfinished/shop", "phase=start\n")
+        self.deploy(journal=True)
+        self.write("new", "ok")
+        self.deploy(0)
+
+    def test_settings_of_a_cut_publication_are_not_saved(self):
+        """Прошлую публикацию оборвали при прежнем агенте, без журнала: compose.yml ещё от неё, а отложены нужные."""
+        self.write("apps/shop/shared/compose.prev.yml", "image: old\n    ports:\n/apps/shop/releases/old:/app\n")
+        self.write("apps/shop/compose.yml", "image: cut\n    ports:\n/apps/shop/releases/older:/app\n")
+        self.deploy()
+        self.assertEqual((self.read("app"), self.read("apps/shop/compose.yml").split()[1]), ("old ok", "old"))
+
+    def test_database_was_being_stopped(self):
+        """Публикацию остановили, пока Docker пересоздавал базу: одного запуска мало, и без неё возврат не закончен."""
+        self.write("nodb", "")
+        self.write("app-backup.sh", "#!/bin/sh\n")
+        os.chmod(os.path.join(self.t, "app-backup.sh"), 0o755)
+        self.write("apps/shop/compose.yml", "image: old\n    ports:\n  db:\n")
+        stubs = 'DB_ENABLED=1 RECIPES_DIR=$T CUT=1; start_again() { echo "снова: $*" >>"$T/calls"; CUT=0; %s; }; app_back() { echo "CUT=$CUT" >>"$T/calls"; }; SWAPPED=1'
+        self.deploy(STUBS=stubs % "true")
+        self.assertIn("снова: compose up -d --no-deps db\nCUT=1", self.read("calls"))
+        self.assertNotIn("recover", self.read("calls").split("снова")[1])
+        self.assertIn("сервер будет пробовать", self.deploy(journal=True, STUBS=stubs % "return 1"))
+        self.assertEqual(self.read("unfinished/shop"), "phase=start")
+
+    def test_pause_that_could_not_be_lifted(self):
+        self.write("unfinished/shop", "phase=paused\ncontainers=abc\n")
+        out = self.deploy(journal=True, STUBS="docker() { echo true; }")
+        self.assertIn("осталось на паузе после копии", out)
+        self.assertEqual((self.read("app"), self.read("unfinished/shop").split()[0]), ("old ok", "phase=paused"))
+
+
+class DiagnoseTest(unittest.TestCase):
+    def test_copy_is_named_when_the_base_does_not_start(self):
+        """Прежняя база не открыла файлы, а вернуть данные служба не смогла: дальше решает человек, и ему нужна команда."""
+        with open(os.path.join(RECIPES, "healthcheck.sh"), encoding="utf-8") as f:
+            func = re.search(r"^diagnose\(\) \{\n.*?^\}$", f.read(), re.S | re.M).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            for journal, named in (("", True), ("phase=start\n", False)):
+                with self.subTest(journal=journal):
+                    os.makedirs(os.path.join(tmp, "unfinished"), exist_ok=True)
+                    if journal:
+                        with open(os.path.join(tmp, "unfinished/shop"), "w", encoding="utf-8") as f:
+                            f.write(journal)
+                    out = subprocess.run(["bash", "-c", func + """
+APPS_ROOT=$T/apps UNFINISHED_DIR=$T/unfinished; has_parts() { :; }; parts_down() { echo "служба db: падает"; }; parts_kept() { echo before-deploy/1; }
+diagnose shop"""], env={**os.environ, "T": tmp}, capture_output=True, text=True, timeout=20)
+                    self.assertIn("служба db: падает", out.stdout, out.stderr)
+                    self.assertEqual("sudo airlokctl backup restore shop before-deploy/1" in out.stdout, named)
+
+
+@unittest.skipUnless(server_shell(), "нужен bash 4+, как на сервере")
+class StartAgainTest(unittest.TestCase):
+    """Обрыв застал Docker посреди остановки контейнера: до её конца он числится работающим, и запуск его пропускает."""
+
+    # dying — на каком вопросе о контейнере он остановится; gone — его пересоздали; silent — Docker не отвечает; refused — новый контейнер не занял порт.
+    DOCKER = """
+echo "$*" >>"$T/docker"
+case $* in
+"ps -aq "*) [ ! -e "$T/refused" ] || echo new ;;
+*State.Error*) echo new ;;
+"rm -f new") rm "$T/refused" ;;
+"ps "*) printf 'old\\tshop-app-1\\t%s\\n' "$T/apps/shop" ;;
+*StopTimeout*) echo "${STOP:-<nil>}" ;;
+info) [ ! -e "$T/silent" ] ;;
+"inspect "*)
+	[ -e "$T/gone" ] && exit 1
+	n=$(cat "$T/dying"); echo $((n - 1)) >"$T/dying"
+	[ "$n" = 1 ] && echo false >"$T/works"
+	echo "old $(cat "$T/works")"
+	;;
+esac
+"""
+
+    def start(self, dying=0, cut=1, up="", ends="работает: true, код 0, CUT=0", stop=""):
+        with tempfile.TemporaryDirectory() as t:
+            fakes = Fakes(t, {"docker": self.DOCKER})
+            for name, text in (("dying", str(dying)), ("works", "true")):
+                with open(os.path.join(t, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            script = """
+source "$1"
+APP_DIR=$T/apps/shop CUT=$2 SECONDS=0
+sleep() { SECONDS=$((SECONDS + 1)); }
+tries=0
+up() { echo "запуск"; tries=$((tries + 1)); eval "$1"; echo true >"$T/works"; }
+start_again up "$3" && code=0 || code=$?
+echo "работает: $(cat "$T/works"), код $code, CUT=$CUT"
+echo "$SECONDS"
+"""
+            out = subprocess.run(["bash", "-c", script, "bash", LIB, str(cut), up], env={**fakes.env(t), "STOP": stop}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            *said, waited = out.stdout.splitlines()
+            self.assertEqual(said[-1], ends)
+            return said.count("запуск"), int(waited), lines(os.path.join(t, "docker"))
+
+    def test_stops_after_the_start(self):
+        for dying in (2, 3, 9):
+            with self.subTest(dying=dying):
+                self.assertEqual(self.start(dying)[0], 2)
+
+    def test_keeps_working(self):
+        starts, waited, _ = self.start()
+        self.assertEqual(starts, 1)
+        self.assertGreaterEqual(waited, 13, "срок остановки у Docker — 10 секунд")
+        self.assertGreaterEqual(self.start(stop="30")[1], 33, "а если автор задал свой, ждём его")
+
+    def test_was_stopped_or_recreated(self):
+        for case in ({"dying": 1}, {"up": ': >"$T/gone"'}):
+            with self.subTest(case):
+                starts, waited, _ = self.start(**case)
+                self.assertEqual(starts, 1)
+                self.assertLess(waited, 3, "ждать некого")
+
+    def test_nothing_was_cut(self):
+        self.assertEqual(self.start(dying=1, cut=0), (1, 0, []))
+
+    def test_first_start_is_refused(self):
+        """Сайт ждал базу, а она в этот миг погасла: сдаться здесь — значит счесть целую базу сломанной и вернуть данные из копии."""
+        self.assertEqual(self.start(dying=3, up="((tries > 1)) || return 1")[0], 2)
+
+    def test_leftovers_are_in_the_way(self):
+        """Прежний контейнер уже не тот, а запуску помешали остатки оборванного docker compose."""
+        self.assertEqual(self.start(up=': >"$T/gone"; ((tries > 1)) || return 1')[0], 2)
+
+    def test_port_was_taken(self):
+        """Контейнер, который не смог занять порт, Docker со второй попытки запустил бы без сети: он «работает», а сайт не отвечает."""
+        up = '[[ ! -e $T/refused ]] || { echo "без сети"; return 1; }; ((tries > 1)) || { : >"$T/refused"; return 1; }'
+        for case in ({"dying": 3}, {"up": ': >"$T/gone"; '}):
+            with self.subTest(case):
+                self.assertEqual(self.start(dying=case.get("dying", 0), up=case.get("up", "") + up)[0], 2)
+
+    def test_ready_container_is_not_removed(self):
+        """После копии поднимаем эти самые контейнеры: удалённый пропал бы насовсем, а отказавший Docker во второй раз запустил бы без сети."""
+        script = """source "$1"; APP_DIR=/srv/apps/shop; drop_unstarted() { echo "убрали $1"; }
+docker() { if [[ $1 == inspect ]]; then printf 'old\\n\\n'; else echo "$*"; fi; }; start_clean start_stopped old refused; start_clean echo up"""
+        out = subprocess.run(["bash", "-c", script, "bash", LIB], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout, "start old\nубрали shop\nup\n", out.stderr)
+
+    def test_volume_declared_by_the_image(self):
+        """Имя такого тома знает только контейнер. Удалить отказавший до того, как есть новый, — открыть сайт без данных."""
+        docker = """echo "$*" >>"$T/calls"
+case $* in "ps "*) printf 'c1\nc2\nc3\nc4\n' ;; "inspect "*) printf 'c1 app\nc2 app\nc3 \nc4 db\n' ;; esac
+"""
+        script = """source "$1"; APP_DIR=$T/apps/shop
+has_parts() { [[ $1 == shop && $KIND == parts ]]; }
+compose() { echo "compose $*" >>"$T/calls"; [[ $KIND != broken ]]; }
+start_clean echo "запуск"
+"""
+        replace = "compose up --no-start --force-recreate --no-deps app db"
+        for kind, want in (("plain", (0, "запуск", ["rm -f c3", replace])), ("broken", (1, "", ["rm -f c3", replace])), ("parts", (0, "запуск", ["rm -f c1 c2 c3 c4"]))):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as t:
+                out = subprocess.run(["bash", "-c", script, "bash", LIB], env={**Fakes(t, {"docker": docker}).env(t), "KIND": kind}, capture_output=True, text=True, timeout=30)
+                calls = [line for line in lines(os.path.join(t, "calls")) if not line.startswith(("ps ", "inspect "))]
+                self.assertEqual((out.returncode, out.stdout.strip(), calls), want, out.stderr)
+
+    def test_does_not_start_at_all(self):
+        starts, waited, _ = self.start(up="return 1", ends="работает: true, код 1, CUT=1")
+        self.assertEqual(starts, 2)
+        self.assertGreaterEqual(waited, 13)
+
+    def test_long_refusal_is_not_repeated(self):
+        """docker compose четверть часа ждал базу, которая не поднимается: ждать ещё столько же незачем."""
+        self.assertEqual(self.start(up="SECONDS=$((SECONDS + 900)); return 1", ends="работает: true, код 1, CUT=1")[0], 1)
+
+    def test_docker_is_restarted_meanwhile(self):
+        """Молчание Docker — не «контейнеры пересозданы»: сказав «готово», служба возврата бросила бы приложение лежать."""
+        self.start(up=': >"$T/gone"; : >"$T/silent"', ends="работает: true, код 1, CUT=1")
+
+    def test_success_in_the_exit_trap(self):
+        """Голый return в ловушке выхода отдаёт код, с которым рецепт завершался, и удачный возврат выглядел бы неудачным."""
+        for phase, back in (("paused", "unpause_app"), ("paused", "settle"), ("unpacking", "settle")):
+            with self.subTest(phase=phase, back=back), tempfile.TemporaryDirectory() as t:
+                script = f"""
+source "$1"
+{func(DATA, "settle_rest")}{func(DATA, "settle")}
+NAME=shop APP_DIR=$T/app STAGE=$T/stage UNFINISHED_DIR=$T; echo phase={phase} >"$T/shop"
+docker() {{ :; }}; clean_work() {{ :; }}; app_rm() {{ :; }}; sync() {{ :; }}
+trap '{back} && echo вернули' EXIT
+exit 3
+"""
+                out = subprocess.run(["bash", "-c", script, "bash", LIB], env={**os.environ, "T": t}, capture_output=True, text=True, timeout=30)
+                self.assertEqual((out.returncode, out.stdout.strip(), os.path.exists(os.path.join(t, "shop"))), (3, "вернули", False), out.stderr)
+
+    def test_who_was_cut(self):
+        """Служба возврата знает, что работу оборвали, и обычное приложение запускает с этой проверкой."""
+        script = f"""
+source "$1"
+{func(DATA, "recover")}{func(DATA, "start_app")}
+NAME=shop APP_DIR=$T UNFINISHED_DIR=$T; : >"$T/shop"
+app_lock() {{ :; }}; has_parts() {{ return 1; }}; drop_unstarted() {{ [[ $READY == 1 ]]; }}; start_cron_timers() {{ :; }}
+settle() {{ start_app; }}; start_again() {{ echo "CUT=$CUT: $*"; }}
+recover
+"""
+        for ready, want in (("1", (0, "CUT=1: compose up -d")), ("0", (1, ""))):
+            with self.subTest(ready=ready), tempfile.TemporaryDirectory() as t:
+                out = subprocess.run(["bash", "-c", script, "bash", LIB], env={**os.environ, "T": t, "READY": ready}, capture_output=True, text=True, timeout=30)
+                self.assertEqual((out.returncode, next((line for line in out.stdout.splitlines() if line.startswith("CUT=")), "")), want, out.stderr)
+
+
+@unittest.skipUnless(server_shell(), "нужен bash 4+, как на сервере")
+class RestartCutTest(unittest.TestCase):
+    """Перезапуск обычного приложения: пока Docker его останавливает, в журнале есть запись для службы возврата."""
+
+    SCRIPT = """
+source <(sed 's/^main "$@"$//; s#$(dirname "$0")#'"$R"'#' "$R/app-restart.sh")
+APPS_ROOT=$T/apps UNFINISHED_DIR=$T/unfinished
+need_root() { :; }; detach() { :; }; app_lock() { :; }; job_outcome() { :; }; has_parts() { return 1; }; start_cron_timers() { :; }; recover_later() { echo "служба ждёт"; }
+docker() { [[ -z $AGE ]] || echo "$AGE" >"$T/age"; [[ ! -e $T/no-docker ]]; }; docker_age() { cat "$T/age"; }; release_health() { :; }; wait_started() { [[ ! -e $T/silent ]]; }; app_tail() { echo "в логе"; }; sync() { :; }
+compose() { echo "$*: $(unfinished phase)"; [[ $* != "$FAILS" ]] || return "$FAILS_WITH"; }
+main shop
+"""
+
+    def restart(self, code=0, was="", fails="", silent=False, docker=True, fails_with=1, age=""):
+        with tempfile.TemporaryDirectory() as t:
+            for folder in ("apps/shop/shared", "apps/shop/releases/r1", "unfinished"):
+                os.makedirs(os.path.join(t, folder))
+            for name, text in (("apps/shop/compose.yml", "    ports:\n"), ("apps/shop/shared/port", "3100\n"), ("unfinished/shop", was), ("silent", "" if silent else None),
+                               ("no-docker", None if docker else ""), ("age", "1\n")):
+                if text is not None and (text or name != "unfinished/shop"):
+                    with open(os.path.join(t, name), "w", encoding="utf-8") as f:
+                        f.write(text)
+            os.symlink(os.path.join(t, "apps/shop/releases/r1"), os.path.join(t, "apps/shop/current"))
+            env = {**os.environ, "T": t, "R": os.path.abspath(RECIPES), "FAILS": fails, "FAILS_WITH": str(fails_with), "AGE": age, "AIRLOK_PANEL_ENV": ""}
+            out = subprocess.run(["bash", "-c", self.SCRIPT], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+            return out.stdout, os.path.exists(os.path.join(t, "unfinished/shop"))
+
+    def test_journal_covers_the_start(self):
+        out, left = self.restart()
+        self.assertIn("служба ждёт\nup -d --force-recreate --no-deps app: start\nup -d: start\n", out)
+        self.assertFalse(left)
+
+    def test_refused_start_is_not_repeated(self):
+        """Человек уже знает, что не запустилось, и исправит: раз в минуту запускать то же самое незачем. Если служба не пробовала и раньше."""
+        for fails in ("up -d --force-recreate --no-deps app", "up -d"):
+            with self.subTest(fails):
+                self.assertFalse(self.restart(1, fails=fails)[1])
+                self.assertTrue(self.restart(1, was="phase=start\n", fails=fails)[1])
+
+    def test_docker_went_away(self):
+        """Docker перезапустили или убили саму команду: контейнер остановлен по просьбе, и без записи его никто бы не поднял."""
+        self.assertTrue(self.restart(1, fails="up -d", docker=False)[1])
+        self.assertTrue(self.restart(1, fails="up -d --force-recreate --no-deps app", fails_with=137)[1])
+        self.assertTrue(self.restart(1, fails="up -d", age="2")[1], "пока Docker перезапускается, вопрос ему ждёт ответа и не отказывает")
+
+    def test_started_but_silent(self):
+        self.assertFalse(self.restart(1, was="phase=start\n", silent=True)[1])
 
 
 class DetachTest(unittest.TestCase):
@@ -213,6 +615,7 @@ detach airlok-publish-shop {keep} /opt/airlok/recipes/app-deploy.sh /tmp/src || 
         args = lines(os.path.join(self.t, "run-args"))
         self.assertIn("--unit=airlok-publish-shop", args)
         self.assertIn("--pipe", args)
+        self.assertIn("--property=After=docker.service", args, "при выключении сервера смену версии надо успеть закончить")
         self.assertIn("--setenv=AIRLOK_DETACHED=1", args)
         self.assertIn("--setenv=AIRLOK_APP_NAME=shop", args)
         self.assertIn("--setenv=AIRLOK_RELEASE_TITLE=Новая главная", args)

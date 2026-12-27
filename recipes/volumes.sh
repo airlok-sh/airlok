@@ -86,7 +86,7 @@ freeze() {
 	FROZEN=("${bases[@]}" "${apps[@]}" "${stops[@]}")
 	FROZEN_SINCE=$SECONDS
 	((${#FROZEN[@]})) || return 0
-	unfinished_save phase=paused "containers=${bases[*]} ${apps[*]}" "stopped=${stops[*]}" || return 1
+	unfinished_save phase=paused "containers=${bases[*]} ${apps[*]}" "stopped=${stops[*]}" "$(unfinished_then)" || return 1
 	recover_later
 	# Служба, которая падает по кругу, паузу не примет, а проснуться может в любой миг.
 	((${#stops[@]} == 0)) || docker stop "${stops[@]}" >/dev/null 2>&1 || true
@@ -269,7 +269,7 @@ volume_mounted() { awk -v dir="$VOLUMES/$1/_data" '$5 == dir || index($5, dir "/
 # volumes_whole — приложение в состоянии, из которого его можно остановить и запустить снова.
 volumes_whole() {
 	parts_consistent && [[ ! -e $SHARED/switching ]] && ! compgen -G "$SHARED/owners/*=moving" >/dev/null ||
-		die "публикация новой версии оборвалась на середине. Опубликуйте приложение снова или перезапустите его, потом повторите. Данные остались прежними"
+		die "публикация или перезапуск оборвались на середине. Опубликуйте приложение снова или перезапустите его, потом повторите. Данные остались прежними"
 	volumes_who "$WORK/who" || die "Docker не ответил, какие контейнеры работают. Данные остались прежними"
 	volumes_held "$(awk -F'\t' '$1 == "foreign" || $1 == "reader" {printf "%s%s", sep, $3; sep = ", "}' "$WORK/who")"
 }
@@ -306,7 +306,16 @@ volumes_run() {
 	local log=$SHARED/deploy.log
 	private_log "$log"
 	install -d -m 700 "$WORK"
-	if [[ $1 == all ]]; then parts_up "$log"; else parts_up "$log" --no-deps "${ALIVE[@]}"; fi
+	: >"$SHARED/held" || true
+	if [[ $1 == all ]]; then parts_up "$log" || return 1; else parts_up "$log" --no-deps "${ALIVE[@]}" || return 1; fi
+	# После обрыва службы ещё могут останавливаться: решит start_again.
+	((${CUT:-0})) || rm -f "$SHARED/held"
+}
+
+# volumes_start — запустить всё, что работает постоянно, и убедиться, что оно не гаснет после обрыва.
+volumes_start() {
+	start_again volumes_run alive || return 1
+	rm -f "$SHARED/held"
 }
 
 # volumes_site СЕКУНДЫ — сайт отвечает и службы не падают. Нет — причина в WHY.
@@ -409,7 +418,7 @@ volumes_settle() {
 	case $phase in
 	unpacking)
 		volumes_drop airlok-restore
-		unfinished_done
+		unfinished_resume || return 1
 		return 0
 		;;
 	replacing)
@@ -423,16 +432,18 @@ volumes_settle() {
 		# Сначала место: распакованное могло занять весь диск, и ни записать шаг, ни запустить службы было бы не на чем. Повторить этот шаг не страшно:
 		# прежние папки уже на месте.
 		[[ $STAGE_DIR == airlok-previous ]] || volumes_drop airlok-restore
+		# Разовые службы могли запуститься на данных из копии и упасть. На прежних данных они своё уже сделали.
+		parts_drop_done "$SHARED/parts.json"
 		RUN=alive
 		volumes_journal start || echo "шаг работы на диск не записался: проверьте, есть ли место"
 		;;
 	replaced)
-		volumes_run "$RUN" || true
+		! volumes_run "$RUN" || rm -f "$SHARED/held"
 		volumes_finish || return 1
 		return 0
 		;;
 	esac
-	volumes_run alive || return 1
+	volumes_start || return 1
 	[[ $STAGE_DIR == airlok-previous ]] || volumes_drop airlok-restore
 	unfinished_done
 }
@@ -445,7 +456,7 @@ volumes_put() {
 	volumes_whole
 	volumes_forget
 	volumes_drop airlok-restore || die "не удалось убрать остатки прошлого восстановления. Данные остались прежними"
-	unfinished_save kind=volumes phase=unpacking "op=$OP" stage=airlok-restore || die "не удалось записать шаг работы на диск. Данные остались прежними"
+	unfinished_save kind=volumes phase=unpacking "op=$OP" stage=airlok-restore "$(unfinished_then)" || die "не удалось записать шаг работы на диск. Данные остались прежними"
 	recover_later
 	out=$(vols plan "$SHARED" "$NAME" "$VOLUMES" "$(id -u "app-$NAME"):$(id -g "app-$NAME")" "$OP" "$plan" "$@" 2>&1 >"$WORK/rows") || die "${out}. Данные остались прежними"
 	while IFS=$'\t' read -r name fresh; do

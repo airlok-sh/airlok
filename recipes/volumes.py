@@ -24,7 +24,7 @@
     volumes.py uncovered ПАПКА НОВАЯ_ВЕРСИЯ КОПИЯ СЛУЖБА… — тома этих баз, которых нет в КОПИИ (путь без .db.tar.gz); НОВАЯ_ВЕРСИЯ — её parts.json
     volumes.py surplus ПАПКА КОПИЯ ПРЕДЕЛ СВОБОДНО — лишние копии: имя и 1, если удалить её велит место; КОПИЯ — только что снятая
     volumes.py resting ПАПКА ПАМЯТЬ              — запомнить разовые службы на образе базы, которые уже не работают
-    volumes.py proven ПАПКА ПАМЯТЬ               — открыли ли базы свои файлы: ok, wait или строка с причиной
+    volumes.py proven ПАПКА ПАМЯТЬ ВРЕМЯ         — открыли ли базы свои файлы: ok, wait или строка с причиной
 
 ПАПКА — shared приложения, ТОМА — /var/lib/docker/volumes. Архив — tar.gz: первой лежит опись, дальше папки ИМЯ_ТОМ/_data с числовыми владельцами.
 """
@@ -474,7 +474,8 @@ def owner_change(was, now, user):
 
 def fits(was, mine):
     """Почему база не откроет эти файлы; пусто — откроет."""
-    if not was["pg"] or not mine["pg"]:
+    # Тем же образом эти файлы уже открывали. А что лежит в томе сейчас, неважно: новая версия могла перевести их в свой формат, ради этого копию и возвращают.
+    if not was["pg"] or not mine["pg"] or was["image"] == mine["image"]:
         return ""
     if not set(was["pg"]) & set(mine["pg"]):
         return (f"в копии файлы PostgreSQL {was['pg'][-1]}, а у приложения сейчас PostgreSQL {mine['pg'][-1]}: другая версия их не откроет, и вернуть эту копию "
@@ -606,19 +607,31 @@ def resting(parts, containers):
     return sorted(name for name, s in parts["services"].items() if s["store"] and s["once"] and name in states and not states[name]["State"].get("Running"))
 
 
-def proven(parts, containers, now, memory):
-    """(ответ, память для следующего вызова). Память: rest — что вернул resting, falls — сколько раз служба упала, пока другая база ещё запускалась."""
+def fell_itself(state, since):
+    """Контейнер запущен не раньше since и вышел с ошибкой сам. Остановили мы, не хватило памяти, отказал Docker — это не о файлах базы."""
+    return (moment(state.get("StartedAt", "")) >= since and not state.get("Error") and not state.get("OOMKilled")
+            and state.get("ExitCode", 0) not in (0, 137, 143))
+
+
+def proven(parts, containers, now, memory, since=0):
+    """(ответ, память для следующего вызова). Память: rest — что вернул resting, falls — сколько раз служба упала, пока другая база ещё запускалась.
+    since — когда начали запуск, в котором docker compose отказал: контейнеры другой версии не в счёт, а упавшей базу признаём только наверняка."""
     states, falls, fell, slow = by_service(containers), {}, "", False
     for name in [name for name, s in parts["services"].items() if s["store"] and name not in [*parts["done"], *memory.get("rest", [])]]:
         found = states.get(name, {})
+        if since and found.get("Config", {}).get("Image") != parts["services"][name]["image"]:
+            found = {}
         state, count = found.get("State", {}), found.get("RestartCount") or 0
         said = f"служба {name} остановилась с кодом {state.get('ExitCode', 0)}"
-        if state.get("Status") in ("exited", "dead"):
-            return said, memory
         # Проверку здоровья писал автор, и она могла не проходить никогда: тогда верим тому, что база работает и не падает.
         enough = {"healthy": PROVEN_SECONDS if count > 2 else 0, "starting": STARTING_SECONDS}.get((state.get("Health") or {}).get("Status"), PROVEN_SECONDS)
         if state.get("Status") == "running" and not state.get("Restarting") and now.timestamp() - moment(state.get("StartedAt", "")) >= enough:
             continue
+        if since and not fell_itself(state, since):
+            falls[name], slow = 0, True
+            continue
+        if state.get("Status") in ("exited", "dead"):
+            return said, memory
         falls[name] = count
         slow = slow or count <= 2
         if count - memory.get("falls", {}).get(name, 0) > 2:
@@ -805,8 +818,8 @@ def main(argv):
                 print(name, tight, sep="\t")
         elif op == "resting" and len(args) == 2:
             save({"rest": resting(load(args[0], "parts.json"), json.load(sys.stdin))}, args[1])
-        elif op == "proven" and len(args) == 2:
-            answer, memory = proven(load(args[0], "parts.json"), json.load(sys.stdin), datetime.now(timezone.utc), load(args[1]) if os.path.exists(args[1]) else {})
+        elif op == "proven" and len(args) == 3:
+            answer, memory = proven(load(args[0], "parts.json"), json.load(sys.stdin), datetime.now(timezone.utc), load(args[1]) if os.path.exists(args[1]) else {}, int(args[2]))
             save(memory, args[1])
             print(answer)
         else:

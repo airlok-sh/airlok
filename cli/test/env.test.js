@@ -132,6 +132,11 @@ test('env set encrypts for the server and never sends the value in clear', { tim
   const asked = captureIO({ tty: true, answers: ['v1', 'v2'] })
   assert.equal(await main(['env', 'set', 'A', 'B', '--app', 'blog'], asked, dash.env), 0)
   assert.deepEqual(Object.keys(dash.state.put.vars), ['A', 'B'])
+  assert.doesNotMatch(asked.errLines.join('\n'), /при сборке/)
+
+  const built = captureIO({ tty: true, answers: ['v1', 'v2', 'v3'] })
+  assert.equal(await main(['env', 'set', 'A', 'VITE_API', 'NEXT_PUBLIC_URL', '--app', 'blog'], built, dash.env), 0)
+  assert.match(built.errLines.join('\n'), /NEXT_PUBLIC_URL, VITE_API: значение встраивается в код при сборке/)
 
   const hosted = captureIO({ stdin: 'plain' })
   assert.equal(await main(['env', 'set', 'X', '--app', 'hosting/shop'], hosted, dash.env), 0)

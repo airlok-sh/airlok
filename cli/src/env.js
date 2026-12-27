@@ -84,6 +84,9 @@ const emptyValue = (name, why) =>
 
 const PLACEHOLDER = /^(?:your[_-].*|.*[_-]here|change[_-]?me|x{3,}|todo|placeholder|<[^>]+>)$/i
 
+// Такие имена сборщик встраивает в код страницы: перезапуска им мало.
+const BUILD_NAME = /^(?:NEXT_PUBLIC|VITE)_/
+
 // placeholders — значения, похожие на заглушки из примеров: задать их можно, но лучше переспросить.
 export const placeholders = (vars) => Object.keys(vars).filter((n) => PLACEHOLDER.test(vars[n].trim()))
 
@@ -103,6 +106,8 @@ export async function envCommand(api, sub, names, opts, io) {
       const set = app.hosted ? await setHosted(api, app, vars) : await setServer(api, app, vars, io)
       json({ set })
       io.err(`✓ Заданы: ${set.join(', ')}. ${app.hosted ? 'Применятся со следующего запроса к сайту.' : 'Попадут на сервер при следующей публикации или перезапуске.'}`)
+      const built = set.filter((n) => BUILD_NAME.test(n))
+      if (built.length) io.err(`${built.join(', ')}: значение встраивается в код при сборке, на сайте оно изменится только после новой публикации.`)
       return 0
     }
     case 'rm':

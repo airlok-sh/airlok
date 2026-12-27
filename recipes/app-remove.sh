@@ -27,6 +27,10 @@ stop_jobs() {
 
 # last_backup — свежий дамп перед остановкой: забрать данные из файла проще, чем из тома.
 last_backup() {
+	if newer_parts "$NAME"; then
+		note "копии данных перед удалением нет: снимать её у приложения из compose.yml умеет только более новая версия агента"
+		return
+	fi
 	[[ -f $APP_DIR/compose.yml && -n $(compose ps -q --status running db 2>/dev/null) ]] || return 0
 	if /usr/local/sbin/airlok-backup "$NAME"; then
 		ok "свежий дамп базы в ${APP_DIR}/shared/backups"
@@ -35,12 +39,41 @@ last_backup() {
 	fi
 }
 
+# newer_volumes — тома с данными, о которых помнит только более новая версия агента: служб из compose.yml проекта и подключённые самому
+# приложению. Последние записаны в compose.yml внешними, и compose down --volumes их не удаляет.
+newer_volumes() {
+	local shared=$APP_DIR/shared name
+	while read -r name; do
+		! docker volume inspect "$name" >/dev/null 2>&1 || echo "$name"
+	done < <({
+		[[ ! -f $shared/parts.json ]] || python3 -I -c 'import json, sys
+for name in json.load(open(sys.argv[1], encoding="utf-8"))["volumes"]: print(f"{sys.argv[2]}_{name}")' "$shared/parts.json" "$NAME" || true
+		cat "$shared/volumes.new" "$shared/app.volumes" 2>/dev/null || true
+		grep -oP '"Name": ?"\K[^"]+' "$shared/app.mounts" 2>/dev/null || true
+		sed -n '/^    external: true$/{n;s/^    name: //p}' "$APP_DIR/compose.yml" 2>/dev/null || true
+	} | awk 'NF && !seen[$0]++')
+}
+
+# drop_newer_volumes — свой том узнаём по метке проекта или по безымянности: к приложению мог быть подключён и том другой программы.
+drop_newer_volumes() {
+	local name label
+	for name in "${NEWER_VOLUMES[@]}"; do
+		label=$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$name" 2>/dev/null) || continue
+		if [[ $label != "$NAME" && ! $name =~ ^[0-9a-f]{64}$ ]]; then
+			note "том Docker ${name} был подключён к приложению, но завёл его не Airlok: он остаётся на сервере"
+		elif ! docker volume rm "$name" >/dev/null; then
+			note "внимание: том Docker ${name} с данными приложения остался на сервере. Удалить самому: sudo docker volume rm ${name}"
+		fi
+	done
+}
+
 # stop_containers — только свои контейнеры и том базы: в проекте compose с тем же именем могут быть
 # контейнеры, которые человек поднял сам (foreign_containers в lib.sh). Тогда compose down не зовём — он
 # остановил бы и их, а сеть и том проекта общие с ними.
 stop_containers() {
 	local down=(down) ids=() foreign
 	((WITH_DATA)) && down+=(--volumes)
+	mapfile -t NEWER_VOLUMES < <(newer_volumes)
 	foreign=$(foreign_containers "$NAME" "$APP_DIR" | awk -F'\t' '{printf "%s%s", sep, $2; sep = ", "}') || die "Docker не ответил, какие контейнеры есть у приложения — причина выше"
 	if [[ -n $foreign ]]; then
 		note "контейнеры ${foreign} из проекта Docker Compose ${NAME} запущены не Airlok — их не трогаем"
@@ -58,9 +91,12 @@ stop_containers() {
 	# не публикует приложение с базой поверх чужого тома.
 	if ((WITH_DATA)); then
 		if [[ -n $foreign ]]; then
-			note "том ${NAME}_pgdata оставлен: проект ${NAME} использует и другой Docker Compose"
-		elif [[ -s $APP_DIR/shared/db.env ]] && docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1; then
-			docker volume rm "${NAME}_pgdata" >/dev/null || die "не удалось удалить том базы"
+			note "данные в Docker (${NEWER_VOLUMES[*]:-том ${NAME}_pgdata}) оставлены: проект ${NAME} использует и другой Docker Compose"
+		else
+			if [[ -s $APP_DIR/shared/db.env ]] && docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1; then
+				docker volume rm "${NAME}_pgdata" >/dev/null || die "не удалось удалить том базы"
+			fi
+			drop_newer_volumes
 		fi
 	fi
 	ok "контейнеры остановлены и удалены"
@@ -156,7 +192,11 @@ main() {
 	exec 8>"/run/airlok-deploy-${NAME}.lock"
 	flock -w 60 8 || die "у ${NAME} идёт публикация: уберите приложение после неё"
 
-	local kept=""
+	# Журнал остаётся только у приложений из compose.yml (after_newer в server-base.sh).
+	local kept="" journal=/var/lib/airlok/unfinished/$NAME
+	if ! ((WITH_DATA)) && [[ $(conf_value "$journal" phase) == replacing ]]; then
+		die "восстановление данных ${NAME} прервалось посреди замены, и закончить его может только более новая версия агента: уберите приложение после следующего обновления или вместе с данными"
+	fi
 	step "Убираем ${NAME} с сервера"
 	stop_jobs
 	((WITH_DATA)) || last_backup
@@ -164,7 +204,7 @@ main() {
 	remove_site
 	remove_git_cache
 	remove_files
-	rm -f "/var/lib/airlok/health/${NAME}" "$JOBS_DIR/airlok-publish-${NAME}".* "$JOBS_DIR/airlok-restart-${NAME}".*
+	rm -f "$journal" "/var/lib/airlok/health/${NAME}" "$JOBS_DIR/airlok-publish-${NAME}".* "$JOBS_DIR/airlok-restart-${NAME}".*
 	# Кэш сборки — не данные: без приложения он только занимает диск.
 	rm -rf --one-file-system "/var/lib/airlok/cache/${NAME}" "/var/lib/airlok/cache/${NAME}.used" "/var/lib/airlok/cache/${NAME}.deps" \
 		"/var/lib/airlok/cache/${NAME}.modules" "/var/lib/airlok/cache/${NAME}.modules.key" "/var/lib/airlok/cache/${NAME}.modules.tmp" \
@@ -178,6 +218,7 @@ main() {
 		return
 	fi
 	docker volume inspect "${NAME}_pgdata" >/dev/null 2>&1 && kept="том базы ${NAME}_pgdata и "
+	((${#NEWER_VOLUMES[@]} == 0)) || kept+="тома Docker ${NEWER_VOLUMES[*]} и "
 	if [[ -d $APP_DIR/shared ]]; then
 		kept+="${APP_DIR}/shared"
 	else

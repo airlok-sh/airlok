@@ -113,14 +113,15 @@ preflight() {
 	step "Предварительная проверка"
 	local os mem disk
 	os=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")
-	[[ $os == ubuntu-22.04 || $os == ubuntu-24.04 || $os == ubuntu-26.04 ]] || die "рецепт проверен только на Ubuntu 22.04, 24.04 и 26.04, здесь ${os}"
-	OS_VERSION=${os#ubuntu-}
+	# На Debian 13 ставит только более новая версия, а вернувшийся с неё сервер должен обновляться дальше.
+	[[ $os == ubuntu-22.04 || $os == ubuntu-24.04 || $os == ubuntu-26.04 || $os == debian-13 && $FIRST_RUN == no ]] || die "рецепт проверен только на Ubuntu 22.04, 24.04 и 26.04, здесь ${os}"
+	SERVER_OS=${os%-*} OS_VERSION=${os##*-}
 	disk=$(df -Pm / | awk 'NR==2{print $4}')
 	# Обновление агента не должно падать оттого, что сервер с тех пор обжили: место кончается,
 	# а на 443 встал VPN.
 	if [[ $FIRST_RUN == no ]]; then
 		((disk >= 5000)) || note "на диске свободно ${disk} МБ: сборкам и копиям базы может не хватить места"
-		ok "Ubuntu ${OS_VERSION}, ${disk} МБ на диске"
+		ok "${SERVER_OS^} ${OS_VERSION}, ${disk} МБ на диске"
 		return
 	fi
 	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
@@ -203,6 +204,7 @@ docker_packages() {
 			note "Рядом с Docker из apt стоит Docker из snap: Airlok работает с первым, snap-версию лучше убрать (sudo snap remove docker)"
 		fi
 		DOCKER_PKGS=(docker.io docker-compose-v2 docker-buildx)
+		[[ $SERVER_OS != debian ]] || DOCKER_PKGS=(docker.io docker-cli docker-compose docker-buildx)
 		return
 	fi
 	docker compose version >/dev/null 2>&1 || die "Docker на сервере поставлен не из пакетов docker.io или docker-ce и без docker compose. Второй Docker рядом ставить не будем: добавьте к нему docker compose или возьмите чистый сервер"
@@ -833,7 +835,19 @@ after_newer() {
 		ok "служба airlok-recover убрана: в этой версии её нет"
 	fi
 	[[ ! -e $NEWER_LOGS_UNIT.timer ]] || close_newer_logs
+	newer_apps
 	lost_rules
+}
+
+# newer_apps — приложения из compose.yml целиком: они работают дальше, но о том, что копий больше нет, иначе никто бы не узнал.
+newer_apps() {
+	local dir names=""
+	for dir in "$APPS_ROOT"/*/; do
+		dir=${dir%/}
+		[[ ! -f $dir/compose.yml ]] || ! newer_parts "${dir##*/}" || names+=", ${dir##*/}"
+	done
+	[[ -n $names ]] || return 0
+	note "внимание: приложения из compose.yml (${names#, }) работают дальше, но эта версия агента так не умеет. До следующего обновления их не опубликовать и не перезапустить из дашборда, о сбое отдельной службы он не узнает, а новых копий их данных не будет"
 }
 
 # close_newer_logs — человек мог открыть дашборду логи на час, а закрывает их программа, которой в этой версии нет. Здесь служба
@@ -859,29 +873,80 @@ dead_link() { [[ $(readlink "$1") == "$RECIPES_DIR/"* && ! -e $1 ]]; }
 # unfinished_data ФАЙЛ — копия или восстановление приложения оборвались, а закончить их умеет только более новая
 # версия. Её запись откладываем: вернувшись, та версия поменяла бы местами папки, в которые приложение уже пишет.
 unfinished_data() {
-	local app=${1##*/} phase
+	local app=${1##*/} phase next prev
 	exec 8>"/run/airlok-deploy-${app}.lock"
 	if ! flock -w 300 8; then
 		note "${app}: с данными приложения кто-то работает уже 5 минут. Когда закончит, запустите ещё раз: sudo ${RECIPES_DIR}/server-base.sh --skip-ssh"
 		return
 	fi
 	phase=$(conf_value "$1" phase)
-	if [[ -e $1 ]]; then
+	if [[ -e $1 ]] && newer_parts "$app"; then
+		unfinished_parts "$1" "$app" "$phase"
+	elif [[ -e $1 ]]; then
+		# До копии и восстановления приложение само могло ждать конца публикации.
+		next=$(conf_value "$1" next) prev=$(conf_value "$1" prev)
 		mv "$1" "$1.left"
+		[[ $phase != publish && $next != publish ]] || publish_undone "$app" "$prev"
 		case $phase in
+		publish) ;;
 		unpacking) note "${app}: восстановление прервалось до замены данных, они прежние. Запустите его ещё раз" ;;
 		paused) note "${app}: копия прервалась, приложение могло остаться на паузе. Снять её: sudo docker compose -f ${APPS_ROOT}/${app}/compose.yml unpause" ;;
 		replacing) note "${app}: восстановление прервалось посреди замены, база и папки могли остаться от разных копий, а приложение — остановленным. Восстановите копию ещё раз; прежние папки могли остаться в ${APPS_ROOT}/${app}/shared/.restore" ;;
+		replaced) note "${app}: данные уже восстановлены из копии, но приложение могло остаться остановленным. Запустить: sudo ${RECIPES_DIR}/app-restart.sh ${app}" ;;
 		*) note "${app}: данные целы, но приложение могло остаться остановленным. Запустить: sudo ${RECIPES_DIR}/app-restart.sh ${app}" ;;
 		esac
+		[[ $next != start || $phase == replac* ]] || note "${app}: приложение могло остаться остановленным и до этого. Запустить: sudo ${RECIPES_DIR}/app-restart.sh ${app}"
 	fi
 	exec 8>&-
+}
+
+# publish_undone ИМЯ ПРЕЖНИЙ_РЕЛИЗ — публикация оборвалась на смене версии. compose.yml и app.env уже от новой, current — ещё от прежней:
+# перезапуск поднял бы непроверенную версию, а следующая публикация приняла бы её настройки за рабочие.
+publish_undone() {
+	local dir=$APPS_ROOT/$1 start="Запустить: sudo ${RECIPES_DIR}/app-restart.sh $1" from to
+	if [[ -z $2 ]]; then
+		note "$1: первая публикация прервалась. Опубликуйте приложение ещё раз"
+		return
+	fi
+	if [[ $(readlink -f "$dir/current") != "$2" || ! -s $dir/shared/compose.prev.yml ]]; then
+		note "$1: публикация прервалась, приложение могло остаться остановленным. ${start}"
+		return
+	fi
+	for from in compose.prev.yml app.prev.env static.prev.conf; do
+		to=$dir/shared/${from/.prev/}
+		[[ $from != compose.prev.yml ]] || to=$dir/compose.yml
+		if [[ -s $dir/shared/$from ]] && ! { cp -p "$dir/shared/$from" "$to.new" && mv -f "$to.new" "$to"; }; then
+			note "$1: публикация прервалась, а настройки прежней версии не вернулись на место. Проверьте, есть ли место на диске, и скопируйте их сами: sudo cp ${dir}/shared/${from} ${to}"
+			return
+		fi
+	done
+	note "$1: публикация прервалась, настройки прежней версии вернули на место, но приложение могло остаться остановленным. ${start}"
+}
+
+# unfinished_parts ФАЙЛ ИМЯ ФАЗА — эта версия приложение из compose.yml не трогает, поэтому запись остаётся: вернувшись, более новая
+# закончит сама.
+unfinished_parts() {
+	local compose="sudo docker compose -f ${APPS_ROOT}/$2/compose.yml" ids
+	case $3 in
+	unpacking) note "$2: восстановление прервалось до замены данных, они прежние" ;;
+	paused)
+		ids=$(conf_value "$1" stopped)
+		note "$2: копия прервалась, службы могли остаться на паузе. Снять её: ${compose} unpause${ids:+, запустить остановленные: sudo docker start ${ids}}"
+		;;
+	replacing) note "$2: восстановление прервалось посреди замены, у служб могут быть данные от разных копий. Не запускайте их: замену закончит или отменит следующее обновление агента" ;;
+	*) note "$2: прервалась публикация, перезапуск или восстановление, часть служб могла не запуститься. Посмотреть: ${compose} ps -a, запустить одну: ${compose} start СЛУЖБА" ;;
+	esac
 }
 
 # lost_rules — более новая версия хранит в политике ещё и ответы по действиям, эта читает только режим и репозитории.
 # Называем то, что из-за этого снова можно; остальное из запрещённого строгий режим и здесь не выполняет.
 lost_rules() {
-	strict_mode || return 0
+	if ! strict_mode; then
+		# Новая версия при непонятной записи запрещает дашборду всё, а эта считает режим обычным.
+		[[ ! -e $POLICY_CONF || $(grep -v '^[[:space:]]*#' "$POLICY_CONF" | grep AIRLOK_MODE) == AIRLOK_MODE=normal ]] ||
+			note "внимание: режим в ${POLICY_CONF} записан непонятно, и эта версия считает его обычным: дашборду можно всё. Включить строгий: sudo ${RECIPES_DIR}/strict.py enable"
+		return 0
+	fi
 	local profile rule answer lost="" bound
 	profile=$(conf_value "$POLICY_CONF" PROFILE)
 	for rule in "deploy публиковать разрешённые репозитории" "domain менять домены приложений" \

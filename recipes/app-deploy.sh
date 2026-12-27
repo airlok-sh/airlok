@@ -1456,6 +1456,40 @@ ensure_project_free() {
 	fi
 }
 
+# ensure_launch_known — работающую версию могла запустить более новая версия агента с тем, о чём эта не знает: здешний compose.yml оставил
+# бы приложение без его файлов, без адреса базы или открыл бы посетителям другой порт. До secrets: он уже меняет app.env, а его прочитает
+# и простой перезапуск.
+ensure_launch_known() {
+	local shared=$APP_DIR/shared file=$APP_DIR/compose.yml port=0 data="" dir image volumes hint="" lost=""
+	if [[ -f $shared/settings.json ]]; then
+		read -r port data < <(python3 -I -c 'import json, sys
+s = json.load(open(sys.argv[1], encoding="utf-8"))
+print(s.get("port") or 0, s.get("data") or "")' "$shared/settings.json") || die "настройки запуска не прочитать: ${shared}/settings.json"
+	fi
+	[[ $port == 0 || $port == "$DOCKER_PORT" || $APP_STACK == static ]] || lost+=", порт ${port}"
+	[[ $data != /data ]] || ((DATA_ENABLED)) || lost+=", постоянная папка /data"
+	while read -r dir; do
+		[[ -z $dir || $dir == /data ]] || lost+=", постоянная папка ${dir}"
+	done < <({ echo "$data"; sed -n 's|^ *- .*/shared/data:\(/[^:]*\)$|\1|p' "$file" 2>/dev/null; } | sort -u)
+	# Том по пути, который объявил сам образ, Docker Compose передаст новому контейнеру от прежнего; остальные — нет.
+	image=$(sed -n '/^    image: airlok-/{s/^    image: //p;q}' "$file" 2>/dev/null) || image=""
+	volumes=$(docker image inspect -f '{{json .Config.Volumes}}' "${image:-нет}" 2>/dev/null) && [[ -n $(compose ps -aq app 2>/dev/null) ]] || volumes=""
+	while read -r dir; do
+		[[ $volumes == *"\"$dir\""* ]] || lost+=", том Docker с файлами из ${dir}"
+	done < <(if [[ -f $file ]]; then
+		sed -n 's|^      - [A-Za-z0-9][A-Za-z0-9_.-]*:\(/[^:]*\).*$|\1|p' "$file"
+	else
+		grep -oP '"Destination": ?"\K[^"]+' "$shared/app.mounts" 2>/dev/null
+	fi)
+	if grep -qs '^    networks: {default: {aliases: ' "$file" ||
+		grep -qsvE '^(NODE_ENV|NEXT_TELEMETRY_DISABLED|HOME|PORT|HOST|HOSTNAME|UPLOAD_DIR|UPLOAD_MAX_BYTES|DATA_DIR)=|^DATABASE_URL=postgres://app:[^@]*@db:5432/app$' "$shared/app.env"; then
+		lost+=", адрес базы под именами из compose.yml проекта"
+	fi
+	[[ -n $lost ]] || return 0
+	[[ ! -f $file ]] || hint=". Перезапустить его можно и сейчас"
+	die "приложение ${APP_NAME} настраивали на более новой версии агента, а эта не умеет того, что ему нужно: ${lost#, }. Поэтому ничего не меняли: опубликуйте его после следующего обновления агента${hint}"
+}
+
 deploy_finished() {
 	# RELEASE_ID, а не RELEASE: при откате RELEASE указывает уже на предыдущую версию.
 	local code=$1 version=${RELEASE_ID:-} took=$((SECONDS - STARTED))
@@ -1569,6 +1603,7 @@ main() {
 	fi
 	APP_DIR=$APPS_ROOT/$APP_NAME
 	PUBLISH_UNIT=airlok-publish-$APP_NAME
+	refuse_newer_parts "$APP_NAME"
 	# Публикация идёт своей службой systemd: остановка агента её не обрывает посреди смены версии.
 	detach "$PUBLISH_UNIT" job_finishing "$RECIPES_DIR/app-deploy.sh" "$src" || true
 	local name=$APP_NAME
@@ -1577,6 +1612,7 @@ main() {
 	fi
 	load_manifest "$src"
 	APP_NAME=$name
+	ensure_launch_known
 	panel_domain
 	if [[ $APP_KIND == web && -z $APP_DOMAIN ]]; then
 		APP_DOMAIN=$(default_domain)

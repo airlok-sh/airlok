@@ -209,8 +209,8 @@ class PreflightTest(AptCase):
         with open(os.path.join(self.root, name), "w", encoding="utf-8") as f:
             f.write(text)
 
-    def os_release(self, version):
-        self.put("os-release", 'ID=ubuntu\nVERSION_ID="%s"\n' % version)
+    def os_release(self, version, system="ubuntu"):
+        self.put("os-release", 'ID=%s\nVERSION_ID="%s"\n' % (system, version))
 
     def run_funcs(self, names, command, **env):
         funcs = func(*names).replace("/etc/os-release", self.root + "/os-release").replace("/proc/meminfo", self.root + "/meminfo") \
@@ -226,6 +226,17 @@ class PreflightTest(AptCase):
         out = self.preflight()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("Ubuntu 24.04, 2000 МБ памяти, 20000 МБ на диске", out.stdout)
+
+    def test_debian_is_updated_but_not_installed(self):
+        self.os_release("13", "debian")
+        out = self.preflight("no")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Debian 13, 20000 МБ на диске", out.stdout)
+        out = self.preflight()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("здесь debian-13", out.stderr)
+        self.os_release("12", "debian")
+        self.assertEqual(self.preflight("no").returncode, 1)
 
     def test_busy_port(self):
         line = 'LISTEN 0 4096 0.0.0.0:%d 0.0.0.0:* users:(("%s",pid=812,fd=4))'
@@ -1039,19 +1050,22 @@ class DockerPackagesTest(AptCase):
     def docker(self, works="compose buildx"):
         self.fake("docker", 'for c in %s; do [[ $1 == "$c" ]] && exit 0; done; exit 1' % works)
 
-    def packages(self, snap=False, **env):
+    def packages(self, snap=False, system="ubuntu", **env):
         # Только заглушки: настоящий docker на машине с тестами не должен попасть в выбор.
         os.symlink(shutil.which("dirname"), os.path.join(self.bin, "dirname"))
         snap_docker = os.path.join(os.path.dirname(self.bin), "snap-docker")
         if snap:
             open(snap_docker, "w").close()
         funcs = func("pkg_installed", "apt_candidate", "docker_packages").replace("/snap/bin/docker", snap_docker)
-        script = 'source "$1"; eval "$2"; docker_packages; echo "${DOCKER_PKGS[*]:-}|${DOCKER_NOTE}"'
-        return subprocess.run([shutil.which("bash"), "-c", script, "bash", LIB, funcs],
+        script = 'source "$1"; eval "$2"; SERVER_OS=$3; docker_packages; echo "${DOCKER_PKGS[*]:-}|${DOCKER_NOTE}"'
+        return subprocess.run([shutil.which("bash"), "-c", script, "bash", LIB, funcs, system],
                               capture_output=True, text=True, env={**os.environ, "PATH": self.bin, **env})
 
     def test_clean_server_gets_ubuntu_docker(self):
         self.assertEqual(self.packages().stdout, "docker.io docker-compose-v2 docker-buildx|docker\n")
+
+    def test_debian_calls_docker_packages_differently(self):
+        self.assertEqual(self.packages(system="debian").stdout, "docker.io docker-cli docker-compose docker-buildx|docker\n")
 
     def test_docker_io_keeps_getting_compose_and_buildx(self):
         self.docker()
@@ -1083,7 +1097,7 @@ class DockerPackagesTest(AptCase):
             f.write(state)
         funcs = func("pkg_installed", "apt_candidate", "docker_packages", "iptables_package", "needs_ufw", "packages").replace("/snap/bin/docker", "/nonexistent")
         script = ('source "$1"; eval "$2"; write_if_changed() { cat >/dev/null; return 1; }; '
-                  'apt_install() { echo "apt_install $*"; }; OS_VERSION=24.04 SERVER_CONF=$3; packages')
+                  'apt_install() { echo "apt_install $*"; }; SERVER_OS=ubuntu OS_VERSION=24.04 SERVER_CONF=$3; packages')
         return subprocess.run(["bash", "-c", script, "bash", LIB, funcs, conf], capture_output=True, text=True,
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "INSTALLED": installed, **env})
 
@@ -1519,7 +1533,7 @@ class AfterNewerTest(AptCase):
         with open(LIB, encoding="utf-8") as f:
             lib = f.read()
         funcs = re.search(r"^backup_command\(\) \{\n.*?\n\}\n", lib, re.M | re.S).group(0) + \
-            func("after_newer", "close_newer_logs", "dead_link", "unfinished_data", "lost_rules")
+            func("after_newer", "newer_apps", "close_newer_logs", "dead_link", "unfinished_data", "publish_undone", "unfinished_parts", "lost_rules")
         funcs = funcs.replace("/etc/systemd/system", self.units).replace("/run/airlok-deploy-", os.path.join(self.root, "run-"))
         script = ('source "$1"; eval "$2"; %s; RECIPES_DIR=$3 BACKUP_COMMAND=$4 NEWER_CTL=$5 NEWER_RECOVER_UNIT=$6 '
                   'NEWER_UNFINISHED_DIR=$7 POLICY_CONF=$8 NEWER_LOGS_UNIT=$9 NEWER_LOGS_WINDOW=${10} APPS_ROOT=${11}; '
@@ -1621,18 +1635,85 @@ class AfterNewerTest(AptCase):
         self.assertTrue(os.path.islink(self.ctl))
 
     def test_unfinished_data_is_reported_and_put_aside(self):
-        for app, phase in (("a-shop", "unpacking"), ("b-shop", "paused"), ("c-shop", "replacing"), ("d-shop", "start")):
+        for app, phase in (("a-shop", "unpacking"), ("b-shop", "paused"), ("c-shop", "replacing"), ("d-shop", "start"), ("e-shop", "replaced")):
             self.write(os.path.join(self.unfinished, app), f"phase={phase}\n")
         self.write(os.path.join(self.unfinished, "c-shop.xid"), "745\n")
         lines = self.after_newer().splitlines()
-        self.assertEqual(len(lines), 4)
-        for line, app, advice in zip(lines, ("a-shop", "b-shop", "c-shop", "d-shop"),
-                                     ("они прежние", "b-shop/compose.yml unpause", "c-shop/shared/.restore", "app-restart.sh d-shop")):
+        self.assertEqual(len(lines), 5)
+        for line, app, advice in zip(lines, ("a-shop", "b-shop", "c-shop", "d-shop", "e-shop"),
+                                     ("они прежние", "b-shop/compose.yml unpause", "c-shop/shared/.restore", "app-restart.sh d-shop", "уже восстановлены из копии")):
             self.assertIn(f"{app}: ", line)
             self.assertIn(advice, line)
         self.assertEqual(sorted(os.listdir(self.unfinished)),
-                         ["a-shop.left", "b-shop.left", "c-shop.left", "c-shop.xid", "d-shop.left"])
+                         ["a-shop.left", "b-shop.left", "c-shop.left", "c-shop.xid", "d-shop.left", "e-shop.left"])
         self.assertEqual(self.after_newer(), "")
+
+    def publishing(self, journal, app="shop"):
+        """Публикация оборвалась на смене версии: compose.yml и app.env уже новые, current — ещё прежний."""
+        folder = os.path.join(self.apps, app)
+        shutil.rmtree(folder, ignore_errors=True)
+        for name, text in (("compose.yml", "новый"), ("shared/compose.prev.yml", "прежний"), ("shared/app.env", "новый"), ("shared/app.prev.env", "прежний"),
+                           ("shared/static.conf", "новый"), ("releases/old/index.js", ""), ("releases/new/index.js", "")):
+            self.write(os.path.join(folder, name), text)
+        os.symlink(os.path.join(folder, "releases/old"), os.path.join(folder, "current"))
+        self.write(os.path.join(self.unfinished, app), journal.replace("RELEASES", os.path.realpath(os.path.join(folder, "releases"))))
+        out = self.after_newer().splitlines()
+        self.assertEqual(os.listdir(self.unfinished), [f"{app}.left"])
+        return out, [self.text(os.path.join(folder, name)) for name in ("compose.yml", "shared/app.env", "shared/static.conf")]
+
+    def test_settings_return_after_cut_publication(self):
+        for journal, said, settings in (
+                ("phase=publish\nprev=RELEASES/old\n", ("настройки прежней версии вернули", ), ["прежний", "прежний", "новый"]),
+                ("phase=paused\ncontainers=c0ffee\nnext=publish\nprev=RELEASES/old\n", ("настройки прежней версии вернули", "compose.yml unpause"), ["прежний", "прежний", "новый"]),
+                ("phase=publish\nprev=RELEASES/new\n", ("публикация прервалась, приложение могло", ), ["новый"] * 3),
+                ("phase=publish\nprev=\n", ("первая публикация прервалась", ), ["новый"] * 3),
+                ("phase=unpacking\nnext=start\nprev=\n", ("они прежние", "остановленным и до этого"), ["новый"] * 3)):
+            with self.subTest(journal):
+                out, now = self.publishing(journal)
+                self.assertEqual(now, settings)
+                self.assertEqual(len(out), len(said), out)
+                for line, words in zip(out, said):
+                    self.assertIn(words, line)
+
+    def test_settings_that_did_not_return_are_named(self):
+        self.fake("cp", "exit 1")
+        out, now = self.publishing("phase=publish\nprev=RELEASES/old\n")
+        self.assertEqual(now, ["новый"] * 3)
+        self.assertIn("не вернулись на место", out[0])
+
+    def compose_app(self, app):
+        self.write(os.path.join(self.apps, app, "compose.yml"), "{}")
+        self.write(os.path.join(self.apps, app, "shared", "parts.json"), "{}")
+
+    def test_apps_from_compose_are_named(self):
+        self.compose_app("notes")
+        self.compose_app("wiki")
+        self.write(os.path.join(self.apps, "plain", "compose.yml"), "services:\n")
+        self.write(os.path.join(self.apps, "gone", "shared", "parts.json"), "{}")
+        out = self.after_newer()
+        self.assertIn("приложения из compose.yml (notes, wiki) работают дальше", out)
+        self.assertIn("копий их данных не будет", out)
+        self.assertEqual(self.after_newer(), out, "пока версия прежняя, об этом стоит напоминать")
+
+    def test_unfinished_work_of_compose_apps_waits_for_newer_version(self):
+        for phase, words in (
+                ("unpacking", ("они прежние",)),
+                ("paused\ncontainers=c0ffee\nstopped=cafe beef", ("compose.yml unpause", "docker start cafe beef")),
+                ("paused\ncontainers=c0ffee", ("compose.yml unpause",)),
+                ("replacing", ("Не запускайте их",)),
+                ("replaced", ("часть служб могла не запуститься", "start СЛУЖБА")),
+                ("publish\nprev=", ("часть служб могла не запуститься",)),
+                ("start", ("часть служб могла не запуститься",))):
+            with self.subTest(phase):
+                self.compose_app("notes")
+                journal = os.path.join(self.unfinished, "notes")
+                self.write(journal, f"kind=volumes\nphase={phase}\n")
+                line = self.after_newer().splitlines()[0]
+                for part in ("notes: ", *words):
+                    self.assertIn(part, line)
+                self.assertEqual("docker start" in line, "stopped" in phase)
+                self.assertNotIn("app-restart.sh", line, "здешний перезапуск таких приложений не умеет")
+                self.assertEqual(os.listdir(self.unfinished), ["notes"])
 
     def test_running_copy_is_not_disturbed(self):
         self.write(os.path.join(self.unfinished, "shop"), "phase=paused\n")
@@ -1654,6 +1735,15 @@ class AfterNewerTest(AptCase):
                 out = self.after_newer()
                 self.assertEqual([t for t in (publish, domain, restart, remove) if t in out], list(lost))
                 self.assertEqual(bool(out), bool(lost))
+                self.assertEqual(self.text(self.policy), text)
+
+
+    def test_unclear_mode_is_no_longer_strict(self):
+        for text, unclear in (("AIRLOK_MODE=Strict\n", True), ("AIRLOK_MODE=strict\nAIRLOK_MODE=normal\n", True), ("PROFILE=closed\n", True),
+                              ("# AIRLOK_MODE=strict\nAIRLOK_MODE=normal\n", False), ("AIRLOK_MODE=strict\n", False)):
+            with self.subTest(text):
+                self.write(self.policy, text)
+                self.assertEqual("дашборду можно всё" in self.after_newer(), unclear)
                 self.assertEqual(self.text(self.policy), text)
 
 

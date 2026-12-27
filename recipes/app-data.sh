@@ -27,7 +27,7 @@ compose() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_D
 # psql_in — psql в контейнере базы со входом из конвейера: compose() вход закрывает.
 psql_in() { docker compose -f "$APP_DIR/compose.yml" --project-directory "$APP_DIR" exec -T db psql -U app -d app -q -v ON_ERROR_STOP=1; }
 has_db() { grep -q '^  db:' "$APP_DIR/compose.yml"; }
-has_data() { grep -q '/shared/data:/data' "$APP_DIR/compose.yml"; }
+has_data() { grep -q '/shared/data:/' "$APP_DIR/compose.yml"; }
 
 # pack_dir КАТАЛОГ АРХИВ — только файлы и каталоги: ссылку, которую оставило приложение, при
 # распаковке на новом месте можно было бы направить за пределы папки.
@@ -218,6 +218,7 @@ main() {
 	NAME=${2:-}
 	[[ $NAME =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "некорректное имя приложения: ${NAME}"
 	APP_DIR=$APPS_ROOT/$NAME
+	refuse_newer_parts "$NAME"
 	[[ -f $APP_DIR/compose.yml ]] || die "приложение ${NAME} на этом сервере ещё не публиковали"
 	exec 8>"/run/airlok-deploy-${NAME}.lock"
 	flock -w 60 8 || die "у ${NAME} идёт публикация: перенос данных — после неё"

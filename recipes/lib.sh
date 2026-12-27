@@ -318,25 +318,41 @@ write_if_changed() {
 
 BACKUP_COMMAND=/usr/local/sbin/airlok-backup
 
+# newer_parts ИМЯ — приложение запущено из compose.yml целиком. Так умеет только более новая версия агента, с которой сервер вернули
+# на эту: здешние рецепты знают лишь службы app и db и, взявшись за такое приложение, оставили бы его без остальных и без данных.
+newer_parts() { [[ -f $APPS_ROOT/$1/shared/parts.json ]]; }
+
+refuse_newer_parts() {
+	newer_parts "$1" || return 0
+	local file=$APPS_ROOT/$1/compose.yml
+	[[ -f $file ]] ||
+		die "данные приложения $1 остались в томах Docker служб из его compose.yml, а эта версия агента их не подключит, поэтому ничего не меняли. Опубликуйте его после следующего обновления агента"
+	die "приложение $1 запущено из compose.yml целиком, а эта версия агента так не умеет, поэтому ничего не меняли. Дождитесь следующего обновления агента. Одну службу можно перезапустить и сейчас, на самом сервере: sudo docker compose -f ${file} restart СЛУЖБА"
+}
+
 # backup_command — команда копии данных и её таймер, общие для всех приложений сервера.
 backup_command() {
 	local changed=no
 	write_if_changed "$BACKUP_COMMAND" 0755 <<'EOF' || true
 #!/usr/bin/env bash
-# Копия данных приложения: airlok-backup ИМЯ — дамп базы и архив постоянной папки /data.
+# Копия данных приложения: airlok-backup ИМЯ — дамп базы и архив постоянной папки.
 # Хранит по 7 последних копий каждого.
 set -euo pipefail
 dir=/srv/apps/$1
 stamp=$(date +%Y%m%d-%H%M%S)
 compose=(docker compose -f "$dir/compose.yml" --project-directory "$dir")
 umask 077
+if [[ -f $dir/shared/parts.json ]]; then
+	echo "копии $1 нет: приложение запущено из compose.yml целиком, а его данные умеет копировать только более новая версия агента" >&2
+	exit 1
+fi
 if grep -q '^  db:' "$dir/compose.yml"; then
 	out=$dir/shared/backups/$stamp.sql.gz
 	"${compose[@]}" exec -T db pg_dump -U app app </dev/null | gzip >"$out.tmp"
 	mv "$out.tmp" "$out"
 	ls -1t "$dir"/shared/backups/*.sql.gz | tail -n +8 | xargs -r rm -f
 fi
-if grep -q '/shared/data:/data' "$dir/compose.yml"; then
+if grep -q '/shared/data:/' "$dir/compose.yml"; then
 	out=$dir/shared/backups/$stamp.data.tar.gz
 	# На время архива приложение замирает: иначе файл SQLite попал бы в копию посреди записи.
 	"${compose[@]}" pause app </dev/null >/dev/null 2>&1 || true

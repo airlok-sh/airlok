@@ -15,7 +15,9 @@ FAILS_BEFORE_ALERT=2
 diagnose() {
 	local name=$1 dir=$APPS_ROOT/$1 reasons=() cid state
 	cid=$(docker compose -f "$dir/compose.yml" --project-directory "$dir" ps -aq app </dev/null 2>/dev/null)
-	if [[ -z $cid ]]; then
+	if newer_parts "$name"; then
+		reasons+=("приложение запущено из compose.yml целиком, и его службы эта версия агента не проверяет; посмотреть их: sudo docker compose -f ${dir}/compose.yml ps -a")
+	elif [[ -z $cid ]]; then
 		reasons+=("контейнер приложения не найден")
 	else
 		state=$(docker inspect -f '{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}} {{.State.Restarting}}' "$cid" 2>/dev/null)
@@ -48,8 +50,8 @@ check_app() {
 	conf=/etc/nginx/sites-enabled/airlok-${name}.conf
 	if [[ -f $conf ]]; then
 		domain=$(awk '$1=="server_name"{gsub(";", "", $2); print $2; exit}' "$conf")
-	elif grep -qs '^    ports:' "$APPS_ROOT/$name/compose.yml"; then
-		# Сайт приложения отключён руками: проверять нечего.
+	elif newer_parts "$name" || grep -qs '^    ports:' "$APPS_ROOT/$name/compose.yml"; then
+		# Сайт приложения отключён руками: проверять нечего. А у запущенного из compose.yml целиком часть служб и должна стоять.
 		return
 	else
 		what="фоновое приложение"

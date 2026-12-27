@@ -323,6 +323,37 @@ class ServerTest(unittest.TestCase):
         self.ctl("update", "system")
         self.assertRegex(self.called(), r"systemd-run .*--unit=airlok-os-upgrade .*os-upgrade\.sh upgrade\n")
 
+    def test_copies_of_app_from_compose(self):
+        self.app("stack", {"parts.json": "{}"})
+        folder = os.path.join(self.root, "srv/apps/stack/shared/backups")
+        for name in ("20261222-100000.db.tar.gz", "20261222-100000.data.tar.gz", "20261223-100000-manual.db.tar.gz"):
+            with open(os.path.join(folder, name), "wb") as f:
+                f.truncate(3 << 20)
+        shown = self.ctl("backup")
+        self.fits(shown)
+        self.assertEqual(shown.count("20261222-100000"), 1, "две части — одна копия")
+        self.says("базы 3.0 МБ, остальные данные 3.0 МБ", shown)
+        self.says("в терминале", self.ctl("backup", "restore", "stack", code=1))
+        self.says("копии 20260101-000000 у stack нет", self.ctl("backup", "restore", "stack", "20260101-000000", code=1))
+        self.says("запущенных из compose", self.ctl("backup", "restore", "shop", code=1))
+        self.says("запущенных из compose", self.ctl("backup", "undo", "shop", code=1))
+        self.script(os.path.join(self.recipes, "app-data.sh"), f'#!/bin/bash\necho "app-data.sh $*" >>{self.calls}\n')
+        self.says("возвращать нечего", self.ctl("backup", "undo", "stack", code=1))
+        undo = os.path.join(self.root, "srv/apps/stack/shared/undo.json")
+        for undone, text in ((False, "Записанное после него с сайта пропадёт"), (True, "снова поставит данные из копии")):
+            with open(undo, "w", encoding="utf-8") as f:
+                json.dump({"at": 1798000000, "undone": undone}, f)
+            self.says("в терминале", self.ctl("backup", "undo", "stack", code=1))
+            screen, code = self.terminal(("Имя: ", "stack\r"), args=("backup", "undo", "stack"))
+            self.says(text, screen)
+            self.assertEqual((code, "app-data.sh undo stack\n" in self.called()), (0, True))
+            self.says("после него пропадёт" if not undone else "останутся на сервере ещё сутки", self.terminal(("Имя: ", "нет\r"), args=("backup", "restore", "stack"))[0])
+
+    def test_app_from_compose_without_volumes(self):
+        self.app("stack", {"parts.json": '{"volumes": []}'})
+        self.says("у его служб нет томов", self.ctl("backup", "now", "stack", code=1))
+        self.assertNotIn("stack: копия", self.ctl("doctor", code=1))
+
     def test_dangerous_needs_a_terminal(self):
         for args in (("remove", "shop"), ("remove", "shop", "--with-data"), ("repo", "bind", "shop", "owner/other")):
             self.says("в терминале", self.ctl(*args, stdin=b"shop\n", code=1))
@@ -398,13 +429,14 @@ class ServerTest(unittest.TestCase):
         out = subprocess.run(f"'{sys.executable}' '{self.recipes}/airlokctl.py' log | head -1", shell=True, env=self.env, capture_output=True, text=True)
         self.assertEqual(out.stderr, "")
 
-    def terminal(self, *steps, args=()):
-        """Диалог в псевдотерминале: пары «дождаться текста — ввести». Возвращает экран и код выхода."""
+    def terminal(self, *steps, args=(), typed=""):
+        """Диалог в псевдотерминале: пары «дождаться текста — ввести». typed набрано до запуска. Возвращает экран и код выхода."""
         pid, fd = pty.fork()
         if pid == 0:
             # Набор, запущенный оболочкой в фоне, получает от неё игнорируемый SIGINT.
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.execve(sys.executable, [sys.executable, os.path.join(self.recipes, "airlokctl.py"), *args], self.env)
+        os.write(fd, typed.encode())
         screen, seen, steps = b"", 0, list(steps)
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
@@ -543,6 +575,26 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 1)
         for part in ("  │ , secret FROM users", "\\u{1b}]0;спрятано\\u{7}\\u{202e}*/", "  │ , last_column", "  │ Готово"):
             self.assertIn(part, text)
+
+    def test_answer_typed_before_the_question_does_not_count(self):
+        self.enable("owner/shop", profile="confirm")
+        reboot = self.ask_server("os_upgrade", "reboot")
+        foreign = self.ask_server("deploy", "shop", "evil/shop", "main", "", "b" * 40, "")
+        for typed, question, args, want in (
+                ("да\n", "да или нет: ", ("approve", reboot), "Ничего не изменилось"),
+                ("shop\n", "Имя: ", ("approve", foreign), "имя не совпало"),
+                ("shop\nshop\n", "Имя: ", ("remove", "shop", "--with-data"), "имя не совпало")):
+            text, code = self.terminal((question, "нет\n"), args=args, typed=typed)
+            self.assertEqual(code, 1, text)
+            self.says(want, text)
+        self.assertEqual({i["state"] for i in json.loads(self.ctl("approvals", "--json"))}, {"pending"})
+        path = os.path.join(self.root, "q.json")
+        with open(path, "w") as f:
+            json.dump({"app": "shop", "statements": [{"sql": "\n".join(f"-- строка {i}" for i in range(60)), "params": []}], "max_rows": 5, "max_cell": 5}, f)
+        number = self.ask_server("db_query", path)
+        # Листать длинный запрос тоже должен человек, иначе он ответит, не увидев начала.
+        text, _ = self.terminal(*[("Enter — дальше", "\n")] * 4, ("да или нет", "нет\n"), args=("approve", number), typed="\n" * 9 + "да\n")
+        self.assertIn("Ничего не изменилось", text)
 
     def test_wide_and_invisible_symbols_do_not_push_the_query_away(self):
         text = "SELECT secret" + "\u3000" * 200 + "\ufe0f\u3164\u0301" + "проверено" + "漢" * 100

@@ -342,7 +342,7 @@ def compose_mode(given, stack, service):
 
 def kept_volumes():
     """Тома, которые у приложения уже есть (parts.json)."""
-    path = os.environ.get("AIRLOK_PARTS_FILE", "")
+    path = os.environ.get("AIRLOK_KNOWN_PARTS", "")
     if not os.path.exists(path):
         return []
     with open(path, encoding="utf-8") as f:

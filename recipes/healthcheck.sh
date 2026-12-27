@@ -28,7 +28,12 @@ diagnose() {
 		logs=logs
 		down=$(parts_down "$name")
 		[[ -z $down ]] || reasons+=("$down")
-		[[ ! -e $dir/shared/switching ]] || reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова или перезапустите приложение")
+		# keep-copy — вместе с версией меняли образ базы, и перезапуск с прежним откажет.
+		if [[ -e $dir/shared/switching && -e $dir/shared/keep-copy ]]; then
+			reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова")
+		elif [[ -e $dir/shared/switching ]]; then
+			reasons+=("публикация новой версии оборвалась на середине: опубликуйте снова или перезапустите приложение")
+		fi
 	else
 		diagnose_app
 	fi
@@ -94,7 +99,8 @@ check_app() {
 	app_busy "$name" && return
 	# Работа с данными оборвалась, а служба, которая её доделывает, почему-то не ждёт.
 	[[ ! -e $UNFINISHED_DIR/$name ]] || NAME=$name recover_later
-	! has_parts "$name" || APP_NAME=$name APP_DIR=$APPS_ROOT/$name parts_revive
+	# Поднимать службы в обход неё нельзя: часть томов уже могла смениться.
+	[[ -e $UNFINISHED_DIR/$name ]] || ! has_parts "$name" || APP_NAME=$name APP_DIR=$APPS_ROOT/$name parts_revive
 
 	local path=""
 	if [[ -n $domain ]]; then
@@ -146,6 +152,14 @@ HEARTBEAT_PY='
 import json, os, sys
 
 
+# compose_apps — приложения, запущенные из compose: их данные лежат в томах служб, и перевозить их надо иначе.
+def compose_apps(root):
+    try:
+        return [name for name in sorted(os.listdir(root)) if os.path.exists(os.path.join(root, name, "shared/parts.json")) and os.path.lexists(os.path.join(root, name, "current"))]
+    except OSError:
+        return []
+
+
 # local_backups — итоги копий, которые остались на сервере (app-backup.sh): строка «вид время», дальше состав.
 def local_backups(folder):
     out = []
@@ -163,7 +177,7 @@ def local_backups(folder):
     return out
 
 
-version, password, letsencrypt, env_key, ssh_report, os_report, strict, ai_report, ctl, policy, copies = sys.argv[1:12]
+version, password, letsencrypt, env_key, ssh_report, os_report, strict, ai_report, ctl, policy, copies, apps_root = sys.argv[1:13]
 backups = local_backups(copies)
 mem = {}
 with open("/proc/meminfo") as f:
@@ -213,10 +227,11 @@ print(json.dumps({
     "strict": strict == "1",
     # Что умеет агент. release_links — ссылки за пределы проекта не доходят до сборки: без этого
     # дашборд не даёт участникам проекта публиковать на сервер.
-    # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh).
-    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files"]
+    # ai_setup — умеет готовить сервер под ИИ-агента (recipes/ai-agent.sh). parts_data — копирует, восстанавливает и перевозит тома приложений из compose.
+    "caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data"]
             # Человеку на сервере можно советовать команды airlokctl.
             + (["airlokctl"] if ctl == "1" else []),
+    "compose_apps": compose_apps(apps_root),
     # Что в строгом режиме ответит сервер: по этому дашборд решает, показать кнопку или команду. Режим обычный или
     # правила не прочитались — поля нет.
     **({"policy": json.loads(policy)} if strict == "1" and policy else {}),
@@ -270,11 +285,11 @@ heartbeat() {
 	timeout 120 python3 "$RECIPES_DIR/osupdates.py" report "$STATE_DIR" >"$os" 2>/dev/null || echo '{}' >"$os"
 	timeout 60 python3 "$RECIPES_DIR/aiagent.py" report >"$ai" 2>/dev/null || echo '{}' >"$ai"
 	claim_copies
-	python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
+	python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" "$ssh" "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" "$APPS_ROOT" >"$body" || return
 	code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	# Дашборд старше описи ключей не примет большое тело: отмечаемся без неё, опись уйдёт позже.
 	if [[ $code == 413 ]]; then
-		python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" >"$body" || return
+		python3 -I -c "$HEARTBEAT_PY" "$(agent_version)" "$password" "$le" "$key" /dev/null "$os" "$strict" "$ai" "$ctl" "$policy" "$copies" "$APPS_ROOT" >"$body" || return
 		code=$(dashboard_call POST /agent/v1/heartbeat "@${body}") || code=000
 	elif [[ $code == 2?? ]] && ! ((strict)); then
 		python3 "$RECIPES_DIR/sshkeys.py" report-sent "$STATE_DIR"

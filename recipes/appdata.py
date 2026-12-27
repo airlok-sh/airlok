@@ -19,6 +19,8 @@ import tarfile
 import zlib
 
 CHUNK = 1 << 20
+# Опись, с которой начинается архив томов (volumes.py). У архива папки имена начинаются с «./», поэтому файлом приложения она быть не может.
+VOLUMES = ".airlok-volumes.json"
 BLOCK = 4096
 DUMP_END = b"-- PostgreSQL database dump complete"
 # Заголовок pax tarfile читает в память целиком, а его длину задаёт архив.
@@ -38,6 +40,8 @@ def check_dump(path):
     size, tail = 0, b""
     try:
         with gzip.open(path) as f:
+            if f.peek(len(VOLUMES)).startswith(VOLUMES.encode()):
+                raise DataError("это копия приложения, запущенного из compose, а здесь оно запускается иначе")
             while chunk := f.read(CHUNK):
                 size += len(chunk)
                 tail = (tail + chunk)[-BLOCK:]
@@ -90,6 +94,9 @@ def safe_link(name, target, root):
 
 
 class Unpacker:
+    # Права файлов и папок, которые берём из архива.
+    FILE_MODE, DIR_MODE = 0o777, 0o777
+
     def __init__(self, limit, setgid, root):
         self.left, self.limit, self.setgid, self.root = limit, limit, setgid, root
         self.dirs, self.skipped = {}, []
@@ -115,6 +122,15 @@ class Unpacker:
         os.mkdir(name, 0o700)
         self.dirs[name] = (mode, None)
 
+    def own(self, name, member):
+        """Чьё это: здесь всё создаёт сам пользователь приложения."""
+
+    def special(self, member, name):
+        raise DataError(f"в архиве устройство или другой особый файл: {name[:200]!r}")
+
+    def link_fits(self, name, target):
+        return safe_link(name, target, self.root)
+
     def clear(self, name):
         """tar допускает один путь дважды, верен последний."""
         try:
@@ -123,6 +139,9 @@ class Unpacker:
             os.unlink(name)
         except FileNotFoundError:
             pass
+
+    def linkable(self, mode):
+        return stat.S_ISREG(mode)
 
     def file(self, tar, member, name):
         self.clear(name)
@@ -146,11 +165,14 @@ class Unpacker:
                     out.write(chunk)
                     size -= len(chunk)
             out.truncate(member.size)
-        os.chmod(name, member.mode & 0o777)
+        self.own(name, member)
+        os.chmod(name, member.mode & self.FILE_MODE)
         os.utime(name, (member.mtime, member.mtime))
 
     def add(self, tar, member):
-        name = inside(member.name)
+        self.put(tar, member, inside(member.name))
+
+    def put(self, tar, member, name):
         if member.isdir():
             if name:
                 self.parents(name)
@@ -158,7 +180,8 @@ class Unpacker:
                     self.make_dir(name, 0)
                 elif not stat.S_ISDIR(os.lstat(name).st_mode):
                     raise DataError(f"в архиве и папка, и файл с одним именем: {name[:200]!r}")
-                self.dirs[name] = (member.mode & 0o777, member.mtime)
+                self.own(name, member)
+                self.dirs[name] = (member.mode & self.DIR_MODE, member.mtime)
             return
         if not name:
             raise DataError("в архиве вместо папки что-то другое")
@@ -166,22 +189,26 @@ class Unpacker:
         if member.isreg():
             self.file(tar, member, name)
         elif member.issym():
-            if not safe_link(name, member.linkname, self.root):
+            if not self.link_fits(name, member.linkname):
                 self.skipped.append(name)
                 return
             self.clear(name)
             self.spend(0)
             os.symlink(member.linkname, name)
+            self.own(name, member)
         elif member.islnk():
-            target = inside(member.linkname)
+            target = self.target(member.linkname)
             self.parents(target)
-            if target == name or not os.path.lexists(target) or not stat.S_ISREG(os.lstat(target).st_mode):
+            if target == name or not os.path.lexists(target) or not self.linkable(os.lstat(target).st_mode):
                 raise DataError(f"в архиве жёсткая ссылка в никуда: {name[:200]!r}")
             self.clear(name)
             self.spend(0)
-            os.link(target, name)
+            os.link(target, name, follow_symlinks=False)
         else:
-            raise DataError(f"в архиве устройство или другой особый файл: {name[:200]!r}")
+            self.special(member, name)
+
+    def target(self, name):
+        return inside(name)
 
     def finish(self):
         # Права каталогам — в конце и с самых глубоких: в закрытый на запись файл уже не положить.
@@ -201,36 +228,74 @@ def drop_root(uid, gid):
     os.setresuid(uid, uid, uid)
 
 
+def limit_memory():
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    if sys.platform == "linux":
+        resource.setrlimit(resource.RLIMIT_AS, (MEMORY, hard))
+
+
+def next_member(tar):
+    """Следующая запись. В файлах с дырами, которые писал GNU tar, tarfile ошибается дважды: вместо имени не из ASCII берёт служебное, а после файла
+    больше 8 ГБ ищет следующую запись не там."""
+    member = tar.next()
+    if member is None or member.pax_headers.get("GNU.sparse.major") != "1" or member.sparse is None:
+        return member
+    head = member.pax_headers
+    member.name = head.get("GNU.sparse.name", member.name)
+    member.size = int(head.get("GNU.sparse.realsize", member.size))
+    if "size" in head:
+        # Карта дыр лежит перед данными и входит в их размер.
+        listing = blocks(len(f"{len(member.sparse)}\n" + "".join(f"{offset}\n{size}\n" for offset, size in member.sparse)))
+        packed = blocks(int(head["size"]))
+        if packed < listing:
+            raise DataError("архив повреждён: неверный размер файла с дырами")
+        tar.offset = member.offset_data - listing + packed
+    return member
+
+
+def blocks(size):
+    return -(-size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
+
+
+def each_member(f, add, finish):
+    """Прочесть архив до последнего байта: add(tar, member) на каждую запись, finish() — после них."""
+    try:
+        with gzip.GzipFile(fileobj=f) as raw:
+            source = Source(raw)
+            with tarfile.open(fileobj=source, mode="r:") as tar:
+                while member := next_member(tar):
+                    add(tar, member)
+                    tar.members = []  # иначе список миллиона файлов остался бы в памяти
+            if source.last != bytes(tarfile.BLOCKSIZE):
+                raise DataError("архив обрезан или повреждён")
+            # Контрольная сумма gzip — в самом конце, до неё tarfile не дочитывает.
+            while raw.read(CHUNK):
+                pass
+            finish()
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, UnicodeError, ValueError, OverflowError) as e:
+        raise DataError(f"архив повреждён: {e}")
+    except MemoryError:
+        raise DataError("архив повреждён: заголовок не помещается в память")
+
+
 def unpack(archive, new, old, uid, limit):
     was = os.stat(old)
     os.mkdir(new, 0o700)
     os.chown(new, uid, was.st_gid)
     os.chmod(new, stat.S_IMODE(was.st_mode))
-    _, hard = resource.getrlimit(resource.RLIMIT_AS)
-    if sys.platform == "linux":
-        resource.setrlimit(resource.RLIMIT_AS, (MEMORY, hard))
+    limit_memory()
     with open(archive, "rb") as f:
         os.chdir(new)
         drop_root(uid, was.st_gid)
         os.umask(0o022)
         out = Unpacker(limit, was.st_mode & stat.S_ISGID, INSIDE[os.path.basename(old)])
-        try:
-            with gzip.GzipFile(fileobj=f) as raw:
-                source = Source(raw)
-                with tarfile.open(fileobj=source, mode="r:") as tar:
-                    while member := tar.next():
-                        out.add(tar, member)
-                        tar.members = []  # иначе список миллиона файлов остался бы в памяти
-                if source.last != bytes(tarfile.BLOCKSIZE):
-                    raise DataError("архив обрезан или повреждён")
-                # Контрольная сумма gzip — в самом конце, до неё tarfile не дочитывает.
-                while raw.read(CHUNK):
-                    pass
-            out.finish()
-        except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, UnicodeError, ValueError, OverflowError) as e:
-            raise DataError(f"архив повреждён: {e}")
-        except MemoryError:
-            raise DataError("архив повреждён: заголовок не помещается в память")
+
+        def add(tar, member):
+            if member.name == VOLUMES:
+                raise DataError("это копия приложения, запущенного из compose, а здесь оно запускается иначе")
+            out.add(tar, member)
+
+        each_member(f, add, out.finish)
     return out.skipped
 
 

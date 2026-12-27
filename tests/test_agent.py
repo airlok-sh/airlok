@@ -171,11 +171,14 @@ class ParseTest(unittest.TestCase):
     def test_data_move(self):
         url = "https://storage.yandexcloud.net/airlok/moves/1/db.sql.gz?X-Amz-Signature=ab%2Fc&X-Amz-Expires=7200"
         cmd = {"id": CID, "kind": "data_move", "data_move": {"op": "export", "app": "shop", "db_url": url, "files_url": ""}}
-        self.assertEqual(parse(cmd), ["ok", CID, "data_move", "export", "shop", url, "", ""])
+        self.assertEqual(parse(cmd), ["ok", CID, "data_move", "export", "shop", url, "", "", "0", "0"])
         self.assertEqual(parse({"id": CID, "kind": "data_move", "data_move": {"op": "resume", "app": "shop"}}),
-                         ["ok", CID, "data_move", "resume", "shop", "", "", ""])
+                         ["ok", CID, "data_move", "resume", "shop", "", "", "", "0", "0"])
         cmd = {"id": CID, "kind": "data_move", "data_move": {"op": "export", "app": "shop", "data_url": url}}
-        self.assertEqual(parse(cmd), ["ok", CID, "data_move", "export", "shop", "", "", url])
+        self.assertEqual(parse(cmd), ["ok", CID, "data_move", "export", "shop", "", "", url, "0", "0"])
+        for flag, want in (("volumes", ["1", "0"]), ("nightly", ["0", "1"])):
+            self.assertEqual(parse({"id": CID, "kind": "data_move", "data_move": {"op": "backup", "app": "shop", "db_url": url, flag: True}})[-2:], want)
+            self.assertEqual(parse({"id": CID, "kind": "data_move", "data_move": {"op": "backup", "app": "shop", "db_url": url, flag: 1}})[0], "bad")
         for m in (None, {"op": "drop", "app": "shop"}, {"op": "export", "app": "../shop"},
                   {"op": "import", "app": "shop", "db_url": "http://storage/x"},
                   {"op": "import", "app": "shop", "db_url": "https://s/x'; reboot"},
@@ -187,12 +190,12 @@ class ParseTest(unittest.TestCase):
         url = "https://storage.yandexcloud.net/airlok/backups/apps/1/2.sql.gz?X-Amz-Signature=ab%2Fc"
         for op in ("backup", "restore"):
             cmd = {"id": CID, "kind": "data_move", "data_move": {"op": op, "app": "shop", "db_url": url}}
-            self.assertEqual(parse(cmd), ["ok", CID, "data_move", op, "shop", url, "", ""])
+            self.assertEqual(parse(cmd), ["ok", CID, "data_move", op, "shop", url, "", "", "0", "0"])
             self.assertEqual(parse({"id": CID, "kind": "data_move", "data_move": {"op": op, "app": "shop"}})[0], "bad",
                              "без ссылки на копию агенту нечего делать")
         # У приложения без базы копия состоит из одной постоянной папки.
         cmd = {"id": CID, "kind": "data_move", "data_move": {"op": "restore", "app": "shop", "data_url": url}}
-        self.assertEqual(parse(cmd), ["ok", CID, "data_move", "restore", "shop", "", "", url])
+        self.assertEqual(parse(cmd), ["ok", CID, "data_move", "restore", "shop", "", "", url, "0", "0"])
 
     def test_deploy(self):
         sha = "a" * 40
@@ -224,7 +227,9 @@ class ParseTest(unittest.TestCase):
         deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
         for moved, want in ((True, "1"), (False, "0")):
             self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": moved}})[-1], want)
-        self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": "да"}})[0], "bad")
+        self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, "moved": True, "compose": True}})[-1], "compose")
+        for bad in ({"moved": "да"}, {"moved": True, "compose": 1}):
+            self.assertEqual(parse({"id": CID, "kind": "deploy", "deploy": {**deploy, **bad}})[0], "bad")
 
     def test_deploy_env(self):
         deploy = {"app": "shop", "repo": "acme/shop", "sha": "a" * 40}
@@ -318,6 +323,7 @@ class PayloadTest(unittest.TestCase):
         with open(os.path.join(self.tmp.name, "app-data.sh"), "w", encoding="utf-8") as f:
             f.write(f"""#!/bin/bash
 [[ $1 == start ]] && exit 0
+echo "тома $AIRLOK_VOLUMES ночью $AIRLOK_NIGHTLY" >"${{0%/*}}/flags"
 echo '{json.dumps(part)}' >>"$AIRLOK_PARTS_FILE"; printf '{{"part"' >>"$AIRLOK_PARTS_FILE"; exit 1
 """)
             os.chmod(f.name, 0o755)
@@ -326,11 +332,13 @@ CMD_LOG={self.tmp.name}/log RUN_DIR={self.tmp.name} RECIPES_DIR={self.tmp.name} 
 timeout() {{ "${{@:3}}"; }}; recipe_wait() {{ wait "$1"; }}
 send_result() {{ python3 -I -c "$PAYLOAD_PY" result "${{@:2}}"; }}
 {func}
-run_data_move 1 backup shop "" "" ""; run_data_move 2 start shop "" "" ""
+run_data_move 1 backup shop "" "" "" 1 0; run_data_move 2 start shop "" "" ""
 """
         out = subprocess.run(["bash", "-c", script], env={**os.environ, "PAYLOAD_PY": PAYLOAD_PY}, capture_output=True, text=True, check=True, timeout=30)
         copy, start = (json.loads(line) for line in out.stdout.splitlines() if line.startswith("{"))
         self.assertEqual((copy["status"], copy["parts"]), ("failed", [part]))
+        with open(os.path.join(self.tmp.name, "flags"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "тома 1 ночью 0\n")
         self.assertEqual(start["status"], "success")
         self.assertNotIn("parts", start, "состав прошлой копии к другой команде не относится")
 
@@ -750,7 +758,7 @@ class HeartbeatTest(unittest.TestCase):
             self.source = f.read()
         self.code = re.search(r"HEARTBEAT_PY='\n(.*?)\n'\n", self.source, re.S).group(1)
 
-    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None, copies=None):
+    def beat(self, strict="0", ctl="0", policy="", os_report=None, ai_report=None, copies=None, apps=None):
         if not os.path.exists("/proc/meminfo"):
             self.skipTest("отметка читает /proc, как на сервере")
         with tempfile.TemporaryDirectory() as tmp:
@@ -764,7 +772,9 @@ class HeartbeatTest(unittest.TestCase):
                 os.makedirs(folder, exist_ok=True)
                 with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
                     f.write(text)
-            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy, folder],
+            for path in apps or ():
+                os.makedirs(os.path.join(tmp, "apps", path))
+            out = subprocess.run([sys.executable, "-c", self.code, "v", "null", "false", "", os.devnull, paths[0], strict, paths[1], ctl, policy, folder, os.path.join(tmp, "apps")],
                                  capture_output=True, text=True, check=True)
         return json.loads(out.stdout)
 
@@ -796,10 +806,14 @@ class HeartbeatTest(unittest.TestCase):
     def test_reports_caps(self):
         code = self.code
         compile(code, "HEARTBEAT_PY", "exec")
-        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files"]', code)
+        self.assertIn('"caps": ["release_links", "ai_setup", "ai_login", "ai_tools", "ai_update", "ai_projects", "ai_mcp", "ai_sessions", "ai_chats", "ai_automations", "ai_files", "parts_data"]', code)
         beat = self.beat()
         self.assertIn("release_links", beat["caps"])
         self.assertNotIn("ai_agent", beat, "без агента поля нет: дашборд не покажет пустой блок")
+
+    def test_reports_apps_from_compose(self):
+        self.assertEqual(self.beat()["compose_apps"], [], "поле есть всегда: без него дашборд не отличит «таких нет» от прежнего агента")
+        self.assertEqual(self.beat(apps=("shop/shared/parts.json", "shop/current", "blog/current", "half/shared/parts.json"))["compose_apps"], ["shop"])
 
     def test_reports_copies_left_on_server(self):
         self.assertNotIn("local_backups", self.beat())
@@ -817,11 +831,11 @@ class HeartbeatTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             copies = os.path.join(tmp, "copies")
             script = f"""
-STATE_DIR={tmp} COPIES_DIR={copies} RECIPES_DIR={tmp} SERVER_CONF=/dev/null
+STATE_DIR={tmp} COPIES_DIR={copies} RECIPES_DIR={tmp} SERVER_CONF=/dev/null APPS_ROOT={tmp}/apps
 {sending}
 strict_mode() {{ return 0; }}; ctl_installed() {{ return 1; }}; ask_sshd() {{ return 1; }}; conf_value() {{ :; }}; agent_version() {{ echo v; }}
 timeout() {{ return 1; }}
-python3() {{ [[ $2 != -c ]] || cat "${{@: -1}}"/* 2>/dev/null || true; }}
+python3() {{ [[ $2 != -c ]] || cat "${{@: -2:1}}"/* 2>/dev/null || true; }}
 dashboard_call() {{ cat {tmp}/heartbeat.json >>{tmp}/sent; [[ -z ${{LATE:-}} ]] || echo "$LATE" >{copies}/shop; echo "$CODE"; }}
 {chr(10).join(funcs)}
 CODE=204 heartbeat
@@ -1600,7 +1614,7 @@ class StoreLinkTest(unittest.TestCase):
             src = f.read()
         self.funcs = "\n".join([re.search(r"^STORE_URL_RE=.*$", src, re.M).group(0),
                                 re.search(r"^check_store_url\(\) \{.*\}$", src, re.M).group(0)] + [
-            re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0) for name in ("put", "get")])
+            re.search(r"^%s\(\) \{\n.*?\n\}\n" % name, src, re.M | re.S).group(0) for name in ("upload", "download")])
         self.tmp = tempfile.TemporaryDirectory()
         self.bin = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.bin)
@@ -1625,7 +1639,7 @@ class StoreLinkTest(unittest.TestCase):
             return f.read()
 
     def test_link_not_in_argv(self):
-        for call in ('put "$3" "$4"', 'get "$4" "$3"'):
+        for call in ('upload "$3" "$4"', 'download "$4" "$3"'):
             with self.subTest(call=call):
                 out = self.run_func(call, self.LINK)
                 self.assertEqual(out.returncode, 0, out.stderr)
@@ -1637,7 +1651,7 @@ class StoreLinkTest(unittest.TestCase):
     def test_rejects_link_that_breaks_config(self):
         for link in ('https://s3.example/x"\nupload-file = "/etc/shadow', "https://s3.example/x\\y", "https://s3.example/x'y",
                      "http://s3.example/x", ""):
-            for call in ('put "$3" "$4"', 'get "$4" "$3"'):
+            for call in ('upload "$3" "$4"', 'download "$4" "$3"'):
                 with self.subTest(link=link, call=call):
                     out = self.run_func(call, link)
                     self.assertNotEqual(out.returncode, 0)

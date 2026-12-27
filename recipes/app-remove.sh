@@ -32,7 +32,7 @@ stop_jobs() {
 # last_backup — свежий дамп перед остановкой: забрать данные из файла проще, чем из тома.
 last_backup() {
 	if [[ -f $APP_DIR/shared/parts.json ]]; then
-		note "копии данных приложений из compose пока не снимаются, тома остаются на диске"
+		note "данные служб остаются на диске, в томах Docker"
 		return
 	fi
 	[[ -f $APP_DIR/compose.yml && -n $(compose ps -q --status running db 2>/dev/null) ]] || return 0

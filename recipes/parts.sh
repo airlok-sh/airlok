@@ -34,7 +34,7 @@ parts_work() {
 	WORK=$(mktemp -d -p "${PARTS_RUN:-/run}" airlok-parts.XXXXXX) || die "не удалось создать временную папку"
 	# У публикации и перезапуска свои ловушки, и папку убирают они; эта — для отказа до них.
 	[[ -n $(trap -p EXIT) ]] || trap 'rm -rf "$WORK"' EXIT
-	export AIRLOK_PLAN_FILE=$WORK/plan.json AIRLOK_PARTS_FILE=$APP_DIR/shared/parts.json
+	export AIRLOK_PLAN_FILE=$WORK/plan.json AIRLOK_KNOWN_PARTS=$APP_DIR/shared/parts.json
 	export AIRLOK_ENV_FILES=$APP_DIR/shared/user.env:${AIRLOK_PANEL_ENV:-$APP_DIR/shared/panel.env}
 }
 
@@ -189,7 +189,7 @@ parts_pull() {
 			ref=$before
 			if [[ $keep == 1 ]]; then
 				note "${image}: остаёмся на прежнем образе. В имени нет версии, а новая версия базы может не открыть её данные"
-			else
+			elif [[ $keep == 2 ]]; then
 				note "${image}: берём образ, с которым эта версия работала"
 			fi
 		else
@@ -431,7 +431,8 @@ parts_revive() {
 # parts_settled — записать в parts.json, какие службы своё уже сделали: ни откат, ни перезапуск их не повторят. Видно это по контейнерам, но пока есть
 # shared/switching, судить по ним нельзя: смену версии оборвали, и службы остановили мы сами, или они от другой версии.
 parts_settled() {
-	[[ ! -e $APP_DIR/shared/switching ]] || return 0
+	# После выгрузки для переезда стоят все: бот, которому велели закончить, выглядит как разовая служба, которая сделала своё.
+	[[ ! -e $APP_DIR/shared/switching && ! -e $APP_DIR/shared/moved-out ]] || return 0
 	parts_revive
 	parts_containers | parts "done" "$APP_DIR/shared/parts.json" || true
 }
@@ -490,15 +491,32 @@ parts_save() {
 
 parts_install() { put "$WORK/parts.json" "$APP_DIR/shared/parts.json" && put "$WORK/compose.yml" "$APP_DIR/compose.yml"; }
 
-# parts_up ЛОГ [аргументы] — образы уже на месте, поэтому из реестра здесь ничего не берём. Лишние службы убираем, только если все контейнеры
-# проекта наши: Docker Compose удалил бы и те, что человек поднял сам под тем же именем.
+# parts_up ЛОГ [аргументы] — запустить. На паузе, которую ставит копия, Docker помечает службу нездоровой до её следующей проверки, а это бывает и пять
+# минут, и не запускает никого, кто её ждёт. Сама она при этом работает: настоящий сбой отличается счётчиком неудач, у него он не ноль. Таких не ждём.
 parts_up() {
-	local rc=0 foreign file=${PARTS_FILE:-$APP_DIR/compose.yml}
+	local rc=0 foreign file=${UP_FILE:-$APP_DIR/compose.yml} rested=()
+	# Лишние службы убираем, только если все контейнеры проекта наши: Docker Compose удалил бы и те, что человек поднял сам под тем же именем.
 	foreign=$(foreign_containers "$APP_NAME" "$APP_DIR") && [[ -z $foreign ]] && set -- "$@" --remove-orphans
+	parts_compose_up "$file" "$@" || rc=$?
+	if ((rc)); then
+		mapfile -t rested < <(docker ps -q --filter "label=com.docker.compose.project=$APP_NAME" --filter health=unhealthy |
+			xargs -r docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Health.FailingStreak}}' 2>/dev/null | awk '$2 == "0" {print $1}')
+		if ((${#rested[@]})) && parts unwait "$file" "$WORK/up.json" "${rested[@]}"; then
+			rc=0
+			parts_compose_up "$WORK/up.json" "$@" || rc=$?
+		fi
+	fi
+	((rc)) || rm -f "$APP_DIR/shared/moved-out"
+	return "$rc"
+}
+
+# parts_compose_up COMPOSE ЛОГ [аргументы] — образы уже на месте, поэтому из реестра здесь ничего не берём.
+parts_compose_up() {
+	local rc=0
 	# Сначала в свой файл: в журнале уже могут быть строки самих служб, а в строгом режиме им нельзя в вывод публикации.
-	timeout "$PARTS_UP_WAIT" docker compose -f "$file" -p "$APP_NAME" --env-file /dev/null --project-directory "$APP_DIR" \
-		up -d --pull never "${@:2}" >"$WORK/up.log" 2>&1 </dev/null || rc=$?
-	cat "$WORK/up.log" >>"$1"
+	timeout "$PARTS_UP_WAIT" docker compose -f "$1" -p "$APP_NAME" --env-file /dev/null --project-directory "$APP_DIR" \
+		up -d --pull never "${@:3}" >"$WORK/up.log" 2>&1 </dev/null || rc=$?
+	cat "$WORK/up.log" >>"$2"
 	return "$rc"
 }
 
@@ -636,7 +654,7 @@ parts_back() {
 		if cmp -s "$shared/compose.prev.yml" "$APP_DIR/compose.yml" || put "$shared/compose.prev.yml" "$APP_DIR/compose.yml"; then
 			put "$shared/parts.prev.json" "$shared/parts.json" || true
 		else
-			local PARTS_FILE=$shared/compose.prev.yml
+			local UP_FILE=$shared/compose.prev.yml
 		fi
 		parts_drop_done "$shared/parts.prev.json"
 		mapfile -t names < <(parts get "$shared/parts.prev.json" alive)
@@ -652,18 +670,40 @@ parts_back() {
 	rm -f "$shared/switching"
 }
 
+# parts_proven — базы открыли свои файлы и держатся: на чужих файлах они падают не сразу, а сайт тем временем отвечает. Нет — причина в WHY, код 1 — упала,
+# 2 — так и не запустилась.
+parts_proven() {
+	local until=$((SECONDS + PARTS_UP_WAIT)) said reason service
+	WHY="базы не запустились за $((PARTS_UP_WAIT / 60)) минут"
+	while ((SECONDS < until)); do
+		said=$(parts_containers | python3 "$RECIPES_DIR/volumes.py" proven "$APP_DIR/shared" "$WORK/bases.json") || said="wait"
+		case $said in
+		ok) return 0 ;;
+		wait) sleep 2 ;;
+		*)
+			service=${said#служба }
+			reason=$(app_reason "${service%% *}")
+			WHY="база не открыла эти файлы (${said}${reason:+, ${reason}})"
+			return 1
+			;;
+		esac
+	done
+	return 2
+}
+
 # parts_answers — прежняя версия после отката снова работает; если нет — в BACK_TROUBLE, что с ней. Одного ответа сайта мало: главная страница бывает
 # и без базы.
 parts_answers() {
 	local until=$((SECONDS + PARTS_BACK_WAIT)) code=200 state bad=""
 	BACK_TROUBLE="после возврата не отвечает"
-	while ((SECONDS < until)); do
+	while :; do
 		[[ $APP_KIND == worker ]] || code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${APP_PORT}/" || true)
 		state=$(parts_state)
 		bad=$(parts_bad "$state")
 		if health_ok "$code" "" && parts_fine "$state"; then
 			BACK_TROUBLE="" && return 0
 		fi
+		((SECONDS < until)) || break
 		sleep 2
 	done
 	# Встаёт долго, но не падает.
@@ -682,9 +722,64 @@ parts_failed_base() {
 	rm -f "$APP_DIR/shared/db.env"
 }
 
+# parts_copy БАЗА… — копия данных перед сменой версии, её имя — в COPY. Не снялась — публикацию останавливаем, только если у базы новый образ: он переведёт
+# файлы в свой формат, и вернуться было бы не к чему. Иначе служба, которая сломала копию, не дала бы опубликовать и своё исправление.
+parts_copy() {
+	local out why="" missed shared=$APP_DIR/shared
+	COPY=""
+	has_parts || return 0
+	if out=$(AIRLOK_COPY_OUT=$WORK/copy "$RECIPES_DIR/app-backup.sh" "$APP_NAME" --before-deploy 2>&1); then
+		printf '%s\n' "$out"
+		COPY=$(sed -n 's/^stamp //p' "$WORK/copy" 2>/dev/null) || true
+		if (($#)); then
+			if why=$(python3 "$RECIPES_DIR/volumes.py" uncovered "$shared" "$WORK/parts.json" "$shared/backups/${COPY:-нет}" "$@" 2>&1); then
+				missed=$(sed -n 's/^.*в копию не вошло: //p' <<<"$out" | paste -sd ';' -)
+				[[ -z $why ]] || why="в ней нет томов базы: ${why}${missed:+. Не вошло: ${missed}}"
+			else
+				why="она не читается: ${why}"
+			fi
+			# Прошлую публикацию оборвали после смены базы: её копия — единственная, где файлы ещё прежние.
+			[[ -n $why || -n $(parts_kept) ]] || printf '%s\n' "$COPY" >"$shared/keep-copy" || why="не удалось её запомнить: проверьте, есть ли место на диске"
+		fi
+	else
+		printf '%s\n' "$out"
+		why=$(sed -n 's/^.*Ошибка:[^ ]* //p' <<<"$out" | tail -1)
+		why=${why:-она оборвалась}
+	fi
+	[[ -n $why ]] || return 0
+	if (($#)); then
+		parts_leftovers
+		die "копия данных перед публикацией не удалась (${why}), а у базы (${*}) новый образ: без копии вернуться к прежнему было бы нельзя. Публикация остановлена, работает прежняя версия"
+	fi
+	note "внимание: копия данных перед публикацией не снялась: ${why}"
+}
+
+# parts_kept — копия, снятая до того, как файлы базы увидел новый образ. Лежит, пока работающая версия не доказала, что открывает свои файлы.
+parts_kept() {
+	local copy
+	copy=$(cat "$APP_DIR/shared/keep-copy" 2>/dev/null) && compgen -G "$APP_DIR/shared/backups/$copy.*.tar.gz" >/dev/null || return 0
+	echo "$copy"
+}
+
+# parts_data_back КОПИЯ — вернуть данные: новый образ базы успел перевести её файлы, и прежний их не открывает.
+# parts_copied_at КОПИЯ — когда её сняли, словами.
+parts_copied_at() {
+	if [[ $1 =~ ([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2}) ]]; then
+		echo "${BASH_REMATCH[3]}.${BASH_REMATCH[2]}.${BASH_REMATCH[1]} в ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}"
+	else
+		echo "перед публикацией"
+	fi
+}
+
+parts_data_back() {
+	note "прежняя версия не открывает файлы базы после новой: возвращаем данные из копии $1"
+	"$RECIPES_DIR/app-data.sh" restore-local "$APP_NAME" "$1"
+}
+
 # parts_deploy — смена версии. Всё, что можно сделать до неё, делается до job_phase finish: дальше публикацию уже не остановить.
 parts_deploy() {
-	local prev="" log=$APP_DIR/shared/deploy.log moved="" why="" failed=0 name from to bases=""
+	local prev="" log=$APP_DIR/shared/deploy.log moved="" why="" failed=0 name from to returned="" kept="" opened=0 before
+	local -A bases=()
 	LOCAL_PORT="" LOOPS=""
 	step "Запуск"
 	stage start
@@ -693,10 +788,15 @@ parts_deploy() {
 	parts_inspect
 	parts_slice
 	parts_render
+	before=("$APP_DIR/shared/parts.json")
+	# Прошлую публикацию оборвали: файлы базы могла открыть и та версия, и работающая.
+	parts_consistent && [[ ! -e $APP_DIR/shared/switching ]] || before+=("$APP_DIR/shared/parts.prev.json")
 	while [[ -n $prev ]] && IFS=$'\t' read -r name from to; do
-		bases+=${bases:+, }$name
-		note "внимание: у базы ${name} новый образ: был ${from}, теперь ${to}. Он переводит файлы базы в свой формат, и прежний их уже не откроет, а копий таких данных Airlok пока не снимает"
-	done < <(parts bases "$APP_DIR/shared/parts.json" "$WORK/parts.json")
+		[[ -z ${bases[$name]:-} ]] || continue
+		bases[$name]=1
+		[[ $from != "$to" ]] || from="прежний ${from}"
+		note "внимание: у базы ${name} новый образ: был ${from}, теперь ${to}. Он может перевести файлы базы в свой формат, и прежний их уже не откроет"
+	done < <(for from in "${before[@]}"; do parts bases "$from" "$WORK/parts.json"; done)
 	parts_failed_base "$log"
 	FAILED=""
 	if ! parts_volumes; then
@@ -706,6 +806,8 @@ parts_deploy() {
 	# Ещё раз: сборка и скачивание идут минутами.
 	refuse_foreign
 	job_phase "$PUBLISH_UNIT" finish
+	[[ -z $prev ]] || parts_containers | python3 "$RECIPES_DIR/volumes.py" resting "$APP_DIR/shared" "$WORK/bases.json" || true
+	parts_copy "${!bases[@]}"
 	parts_save || die "не удалось запомнить работающую версию: проверьте, есть ли место на диске сервера"
 	if [[ -n $prev ]]; then
 		# Порт сайта на сервере один: новая служба не займёт его, пока прежняя не остановлена.
@@ -732,14 +834,37 @@ parts_deploy() {
 			why+=". Если compose в проекте только для разработки, укажите в airlok.yml, как запускать приложение: app.stack: docker (по Dockerfile), node, python или go"
 		parts_back "$prev" "$log"
 		[[ -n $prev ]] || die "${why}"
-		parts_answers || die "новая версия не запустилась (${why}), а предыдущая ($(release_id "$prev")) ${BACK_TROUBLE}${bases:+. Файлы базы (${bases}) новая версия могла перевести в свой формат: исправьте ошибку и опубликуйте снова, с новым образом базы}"
-		ROLLED_BACK=$(release_id "$prev")
-		die "новая версия не запустилась (${why}), вернули предыдущую (${ROLLED_BACK})"
+		why="новая версия не запустилась (${why})" name=$(release_id "$prev") kept=$(parts_kept)
+		if [[ -n $kept ]]; then
+			parts_proven || opened=$?
+			# Молчит сайт или база ещё запускается — не повод трогать данные: возвращаем их, только если она упала на своих файлах.
+			if ((opened == 1)) && parts_data_back "$kept"; then returned=1 opened=0; fi
+			((opened)) || rm -f "$APP_DIR/shared/keep-copy"
+		fi
+		if ((opened)); then
+			why+=", а предыдущая (${name}) после возврата работает не вся: ${WHY}. Файлы базы новая версия могла перевести в свой формат: исправьте ошибку и опубликуйте"
+			die "${why} снова, с новым образом базы. Данные до публикации — в копии: sudo airlokctl backup restore ${APP_NAME} ${kept}"
+		fi
+		if [[ -n $returned ]]; then
+			why+=". Она успела обновить файлы базы, а прежняя версия такие не открывает, поэтому вернули и прежнюю версию (${name}), и данные из копии, снятой"
+			why+=" $(parts_copied_at "$kept"). Записи, сделанные позже, не сохранились"
+			parts_answers || die "${why}. Прежняя версия ${BACK_TROUBLE}"
+		fi
+		if ! parts_answers; then
+			why+=", а предыдущая (${name}) ${BACK_TROUBLE}"
+			# Встаёт дольше обычного, а данные целы: послушавшись совета вернуть копию, человек сам стёр бы новые записи.
+			[[ -z $kept ]] || die "${why}. Её база работает, данные на месте"
+			[[ -n $COPY ]] || die "$why"
+			die "${why}. Если данные испортила новая версия, верните копию, снятую до неё: sudo airlokctl backup restore ${APP_NAME} ${COPY}. Записи после неё пропадут"
+		fi
+		ROLLED_BACK=$name
+		[[ -z $returned ]] || die "$why"
+		die "${why}, вернули предыдущую (${ROLLED_BACK})"
 	fi
 	# Тома новой версии уже в parts.json. После смены current их список принял бы за остатки и том с её зависимостями.
 	rm -f "$APP_DIR/shared/volumes.new"
 	release_works
-	rm -f "$APP_DIR/shared/switching" "$APP_DIR/shared/owners/"*@*
+	rm -f "$APP_DIR/shared/switching" "$APP_DIR/shared/keep-copy" "$APP_DIR/shared/owners/"*@*
 	# Сразу: контейнер разовой службы может удалить docker system prune, и перезапуск повторил бы её.
 	parts_settled
 	put "$APP_DIR/shared/parts.json" "${RELEASE}.parts.json" || true
@@ -749,7 +874,6 @@ parts_deploy() {
 	why="все службы работают"
 	[[ -z $TROUBLE ]] || why="остальные службы работают"
 	if [[ $APP_KIND == worker ]]; then ok "$why"; else ok "сайт отвечает на 127.0.0.1:${APP_PORT}, $why"; fi
-	note "данные служб — в томах Docker на этом сервере. Копии таких данных Airlok пока не снимает"
 	clean_releases
 	parts_clean
 }
@@ -757,7 +881,7 @@ parts_deploy() {
 # parts_restart ИМЯ — та же версия с новыми переменными: службы получают их из compose.yml, поэтому он собирается заново по коду выпуска. Не
 # собрался — остаётся прежний, и приложение работает как работало.
 parts_restart() {
-	local log=$APP_DIR/shared/deploy.log name=$1 why alive=() release service
+	local log=$APP_DIR/shared/deploy.log name=$1 why alive=() release service kept
 	LOCAL_PORT="" LOOPS=""
 	RELEASE=$(readlink -f "$APP_DIR/current")
 	release=$(basename "$RELEASE")
@@ -773,6 +897,9 @@ parts_restart() {
 	[[ $APP_KIND != web ]] || APP_PORT=$(<"$APP_DIR/shared/port")
 	private_log "$log"
 	if ! parts_consistent && [[ $(parts get "$APP_DIR/shared/parts.prev.json" release 2>/dev/null) == "$release" ]]; then
+		# База оборванной версии могла уже перевести файлы в свой формат, и с прежним образом приложение осталось бы без неё.
+		[[ -z $(parts bases "$APP_DIR/shared/parts.prev.json" "$APP_DIR/shared/parts.json") ]] ||
+			die "публикация с новым образом базы оборвалась на середине, с прежним образом база может не запуститься. Опубликуйте приложение снова: если новая версия не заработает, вернутся и прежняя, и её данные"
 		# Публикацию оборвали посреди смены версии: на диске образы той, что так и не заработала.
 		parts remember "$APP_DIR/shared/parts.prev.json" "$APP_DIR/shared/parts.json"
 		put "$APP_DIR/shared/compose.prev.yml" "$APP_DIR/compose.yml" && put "$APP_DIR/shared/parts.prev.json" "$APP_DIR/shared/parts.json"
@@ -804,9 +931,12 @@ parts_restart() {
 	elif parts_wait "$log" "$PARTS_WAIT" restart && ! parts_loops; then
 		mv -f "$APP_DIR/shared/parts.next.env" "$APP_DIR/shared/parts.env"
 		parts_clean
+		rm -f "$APP_DIR/shared/keep-copy"
 		return 0
 	fi
 	why=$(parts_why "$log") || why="причину узнать не удалось, смотрите $log на сервере"
+	kept=$(parts_kept)
+	[[ -z $kept ]] || why+=". Если база не открывает свои файлы, их обновила неудачная публикация. Копия до неё: sudo airlokctl backup restore ${name} ${kept}. Записи после $(parts_copied_at "$kept") пропадут"
 	die "приложение не запустилось после перезапуска: ${why}"
 }
 

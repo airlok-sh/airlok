@@ -7,14 +7,21 @@
 #   app-data.sh resume ИМЯ  — запустить остановленное переездом снова: перенос не удался
 #   app-data.sh backup ИМЯ  — копия базы и постоянной папки в хранилище, приложение работает
 #   app-data.sh restore ИМЯ — заменить их копией из хранилища (на время замены приложение стоит)
+#   app-data.sh restore-local ИМЯ [КОПИЯ] — заменить данные служб из compose копией с этого сервера, без имени — последней
+#   app-data.sh undo ИМЯ    — вернуть данные служб, которые были до восстановления
 #   app-data.sh recover ИМЯ — доделать то, что оборвалось: снять с паузы, закончить или отменить замену
 #
 # Ссылки — в AIRLOK_DB_URL, AIRLOK_FILES_URL и AIRLOK_DATA_URL (PUT при выгрузке, GET при загрузке),
 # а не в аргументах: там их было бы видно в ps. Пустая ссылка — эта часть не нужна. Приложение
 # останавливается целиком, кроме базы, и задачи по расписанию тоже: иначе записи, сделанные
 # во время переноса, остались бы только на старом месте.
+#
+# У приложения из compose данные — тома его служб (volumes.sh). Выгрузить и загрузить их при переезде агент согласен, только если дашборд знает, что это
+# тома (AIRLOK_VOLUMES=1): иначе он положил бы их не туда.
 
 source "$(dirname "$0")/lib.sh"
+source "$RECIPES_DIR/parts.sh"
+source "$RECIPES_DIR/volumes.sh"
 
 # Больше этого постоянная папка в хранилище не копируется: 11 копий такого размера на каждое приложение
 # бесплатного сервера. Копии на самом сервере это не ограничивает.
@@ -39,7 +46,12 @@ stop_app() {
 }
 
 start_app() {
-	compose up -d || return 1
+	if has_parts; then
+		volumes_alive
+		volumes_run alive || return 1
+	else
+		compose up -d || return 1
+	fi
 	start_cron_timers "$NAME"
 	ok "приложение запущено"
 }
@@ -53,16 +65,16 @@ no_room() { die "$(no_room_text "$1")"; }
 STORE_URL_RE='^https://[^[:space:]"'\''\\]+$'
 check_store_url() { [[ $1 =~ $STORE_URL_RE ]] || die "некорректная ссылка хранилища"; }
 
-# put ФАЙЛ ССЫЛКА — выгрузить по временной ссылке хранилища. Не вышло — 1 и причина в LOST, как и у save_part.
-put() {
+# upload ФАЙЛ ССЫЛКА — выгрузить по временной ссылке хранилища. Не вышло — 1 и причина в LOST, как и у save_part.
+upload() {
 	check_store_url "$2"
 	curl -sS --fail --retry 3 --max-time 3600 -T "$1" -o /dev/null -K - <<<"url = \"$2\"" && return 0
 	part_lost failed "не удалось передать в хранилище Airlok" "не удалось выгрузить $(basename "$1") в хранилище"
 	return 1
 }
 
-# get ССЫЛКА ФАЙЛ — скачать по временной ссылке хранилища.
-get() {
+# download ССЫЛКА ФАЙЛ — скачать по временной ссылке хранилища.
+download() {
 	local room rc=0
 	check_store_url "$1"
 	room=$(disk_room "$WORK")
@@ -90,6 +102,117 @@ save_part() {
 
 dump_db() { compose exec -T db pg_dump -U app --no-owner --no-privileges app; }
 
+# part_url ЧАСТЬ — ссылка на неё в хранилище.
+part_url() { if [[ $1 == db ]]; then echo "${AIRLOK_DB_URL:-}"; else echo "${AIRLOK_DATA_URL:-}"; fi; }
+
+need_volumes() { [[ ${AIRLOK_VOLUMES:-} == 1 ]] || die "приложение запущено из compose, а дашборд этой версии не умеет перевозить данные его служб. Данные и приложение не тронуты"; }
+
+# export_volumes — всё или ничего: переезд без части данных закончился бы словом «готово», а старое место потом удаляют. Что не поместится, узнаём до остановки.
+export_volumes() {
+	local part missed rc
+	need_volumes
+	volumes_whole
+	# shellcheck disable=SC2034 # читает volumes.sh
+	PICK=$WORK/pick.json STAMP=$(date +%Y%m%d-%H%M%S)
+	PARTS_FILE=${AIRLOK_PARTS_FILE:-}
+	vols choose "$SHARED" "$NAME" "$VOLUMES" export "$(disk_room "$WORK")" "$PICK" >/dev/null || die "приложение не остановлено, данные на месте"
+	missed=$(vols missed "$PICK" db) && part=$(vols missed "$PICK" data) || die "приложение не остановлено, данные на месте"
+	missed+=${missed:+${part:+; }}$part
+	[[ -z $missed ]] || die "эти данные не переедут: ${missed}. Через Airlok проходит до 10 ГБ баз и до 10 ГБ остальных данных. Приложение не остановлено"
+	# shellcheck disable=SC2034 # читает volumes.sh
+	OP="export" RUN=alive STAGE_DIR="" SWAP=()
+	volumes_alive
+	volumes_journal start || die "не удалось записать шаг работы на диск. Приложение не остановлено"
+	recover_later
+	: >"$SHARED/moved-out" || die "не удалось записать шаг работы на диск. Приложение не остановлено"
+	volumes_stop || die "службы приложения не остановились"
+	ok "приложение остановлено"
+	for part in db data; do
+		if [[ -z $(vols dirs "$PICK" "$part") ]]; then
+			missed=$(vols report "$PICK" "$part" 0 "") || die "состав данных не записался"
+			[[ -z $PARTS_FILE ]] || printf '%s\n' "$missed" >>"$PARTS_FILE"
+			[[ $missed == *'"status":"absent"'* ]] || die "часть данных приложения не собрать: $(sed 's/.*"reason":"\([^"]*\)".*/\1/' <<<"$missed")"
+			continue
+		fi
+		[[ -n $(part_url "$part") ]] || die "дашборд не дал ссылки для части данных"
+		step "Выгрузка: $([[ $part == db ]] && echo "базы" || echo "остальные данные")"
+		rc=0
+		GZIP_FAST=1 write_gz "$WORK/$part.tar.gz" "$(($(disk_room "$WORK") < SEND_MAX ? $(disk_room "$WORK") : SEND_MAX))" volumes_stream "$part" 0 || rc=$?
+		((rc != 2)) || die "данные не помещаются: в сжатом виде их больше 5 ГБ или на сервере кончилось место"
+		((rc == 0)) || die "данные не собрались — причина выше"
+		COPY_PART=$part
+		upload "$WORK/$part.tar.gz" "$(part_url "$part")" || die "$LOST"
+		vols report "$PICK" "$part" "$(stat -c %s "$WORK/$part.tar.gz")" "" >>"${PARTS_FILE:-/dev/null}"
+		ok "$(mb "$(stat -c %s "$WORK/$part.tar.gz")") в сжатом виде"
+		: >"$WORK/$part.tar.gz"
+	done
+	unfinished_done
+	printf 'Готово: данные выгружены, приложение остановлено — дальше оно работает на новом месте\n'
+}
+
+# load_volumes import|restore — заменить данные служб архивами из хранилища.
+load_volumes() {
+	local part files=()
+	[[ $1 != import ]] || need_volumes
+	[[ -z ${AIRLOK_FILES_URL:-} ]] || die "у приложения из compose нет отдельных загрузок: их архив не от него. Данные остались прежними"
+	step "Загрузка данных"
+	for part in db data; do
+		[[ -n $(part_url "$part") ]] || continue
+		download "$(part_url "$part")" "$WORK/$part.tar.gz"
+		files+=("$part=$WORK/$part.tar.gz")
+	done
+	((${#files[@]})) || die "дашборд не дал ссылок на данные. Данные остались прежними"
+	SAYS="данные $([[ $1 == import ]] && echo "перенесены" || echo "восстановлены")"
+	volumes_put "$1" 1 "${files[@]}"
+	volumes_result
+}
+
+# restore_local [КОПИЯ] — из копии на этом сервере.
+restore_local() {
+	local copy=${1:-} dir=$APP_DIR/shared/backups part files=()
+	has_parts || die "из копии на сервере Airlok пока восстанавливает только приложения из compose"
+	[[ -z $copy || $copy =~ ^(before-deploy/)?[0-9]{8}-[0-9]{6}(-manual)?$ ]] || die "некорректное имя копии: ${copy}. Список: sudo airlokctl backup"
+	if [[ -z $copy ]]; then
+		copy=$(cd "$dir" 2>/dev/null && find . -type f \( -name '*.db.tar.gz' -o -name '*.data.tar.gz' \) -printf '%f %P\n' | sort | tail -1 | cut -d' ' -f2) || true
+		copy=${copy%.*.tar.gz}
+		[[ -n $copy ]] || die "копий этого приложения на сервере нет"
+	fi
+	for part in db data; do
+		[[ ! -f $dir/$copy.$part.tar.gz || -L $dir/$copy.$part.tar.gz ]] || files+=("$part=$dir/$copy.$part.tar.gz")
+	done
+	((${#files[@]})) || die "копии ${copy} на сервере нет. Список: sudo airlokctl backup"
+	SAYS="данные восстановлены"
+	volumes_put restore 0 "${files[@]}"
+	volumes_result
+}
+
+# backup_volumes — копия в хранилище: она же остаётся и на сервере, поэтому ночной таймер второй раз приложение не морозит.
+backup_volumes() {
+	local out=$WORK/copy part line file kind=()
+	[[ ${AIRLOK_NIGHTLY:-} != 1 ]] || kind=(--nightly)
+	step "Копия данных"
+	rm -f "$out" "$out.parts"
+	AIRLOK_COPY_OUT=$out "$RECIPES_DIR/app-backup.sh" "$NAME" "${kind[@]}" --store || LOST="копия не снялась — причина выше"
+	PARTS_FILE=${AIRLOK_PARTS_FILE:-}
+	while IFS= read -r line; do
+		part=$(sed -n 's/.*"part": *"\([a-z]*\)".*/\1/p' <<<"$line")
+		file=$(sed -n "s/^$part //p" "$out")
+		if [[ -n $file ]]; then
+			COPY_PART=$part
+			# Не выгрузилась — отметку поставит сама upload.
+			if [[ -z $(part_url "$part") ]]; then
+				part_lost failed "дашборд не дал для неё ссылки" "дашборд не дал ссылки для части данных"
+				continue
+			fi
+			upload "$file" "$(part_url "$part")" || continue
+			ok "$(basename "$file") — в хранилище"
+		fi
+		[[ -z $PARTS_FILE ]] || printf '%s\n' "$line" >>"$PARTS_FILE"
+	done < <(cat "$out.parts" 2>/dev/null)
+	[[ -z $LOST ]] || die "$LOST"
+	printf 'Готово: копия в хранилище\n'
+}
+
 export_data() {
 	# Оборвётся — приложение запустит on_exit или служба airlok-recover: старое место не должно остаться без сайта.
 	unfinished_save phase=start
@@ -97,18 +220,18 @@ export_data() {
 	stop_app
 	if [[ -n ${AIRLOK_DB_URL:-} ]] && has_db; then
 		step "Выгрузка базы"
-		{ save_part db.sql.gz dump_db && put "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || die "$LOST"
+		{ save_part db.sql.gz dump_db && upload "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || die "$LOST"
 		ok "база: $(du -h "$WORK/db.sql.gz" | cut -f1) в сжатом виде"
 	fi
 	local uploads=$APP_DIR/shared/uploads
 	if [[ -n ${AIRLOK_FILES_URL:-} && -d $uploads ]]; then
 		step "Выгрузка загрузок"
-		{ save_part files.tar.gz pack_dir "$uploads" && put "$WORK/files.tar.gz" "$AIRLOK_FILES_URL"; } || die "$LOST"
+		{ save_part files.tar.gz pack_dir "$uploads" && upload "$WORK/files.tar.gz" "$AIRLOK_FILES_URL"; } || die "$LOST"
 		ok "загрузки: $(du -h "$WORK/files.tar.gz" | cut -f1) в сжатом виде"
 	fi
 	if [[ -n ${AIRLOK_DATA_URL:-} ]] && has_data; then
 		step "Выгрузка постоянной папки"
-		{ save_part data.tar.gz pack_dir "$APP_DIR/shared/data" && put "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"; } || die "$LOST"
+		{ save_part data.tar.gz pack_dir "$APP_DIR/shared/data" && upload "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"; } || die "$LOST"
 		ok "постоянная папка: $(du -h "$WORK/data.tar.gz" | cut -f1) в сжатом виде"
 	fi
 	unfinished_done
@@ -226,6 +349,13 @@ settle() {
 	local dir old now phase new=0 rc=0
 	clean_work
 	phase=$(unfinished phase)
+	if [[ $(unfinished kind) == volumes ]]; then
+		volumes_open
+		volumes_settle || return 1
+		clean_work
+		start_cron_timers "$NAME"
+		return 0
+	fi
 	case $phase in
 	paused)
 		unpause_app || return 1
@@ -274,7 +404,7 @@ settle() {
 stage_dir() {
 	local dir=$1 out uid
 	uid=$(id -u "app-$NAME") || die "нет пользователя app-${NAME}: опубликуйте приложение заново"
-	get "$2" "$WORK/$3"
+	download "$2" "$WORK/$3"
 	out=$(python3 "$RECIPES_DIR/appdata.py" unpack "$WORK/$3" "$STAGE/$dir" "$APP_DIR/shared/$dir" "$uid" "$(disk_room "$STAGE")" 2>&1) ||
 		die "копия папки не подошла, данные остались прежними: ${out}"
 	[[ -z $out ]] || note "$out"
@@ -285,7 +415,7 @@ stage_dir() {
 # stage_dump — скачать дамп и дочитать его до конца.
 stage_dump() {
 	local raw volume
-	get "$AIRLOK_DB_URL" "$WORK/db.sql.gz"
+	download "$AIRLOK_DB_URL" "$WORK/db.sql.gz"
 	raw=$(python3 "$RECIPES_DIR/appdata.py" dump "$WORK/db.sql.gz" 2>&1) || die "копия базы не подошла, данные остались прежними: ${raw}"
 	volume=$(docker volume inspect -f '{{.Mountpoint}}' "${NAME}_pgdata" 2>/dev/null) || return 0
 	# Прежняя база уступит место только после загрузки, и ещё столько же, но не больше 1 ГБ, займёт журнал Postgres.
@@ -364,6 +494,11 @@ import_data() {
 	printf 'Готово: %s\n' "${1:-данные перенесены, приложение запущено}"
 }
 
+resume_app() {
+	start_app || die "приложение не запустилось: docker compose -f ${APP_DIR}/compose.yml logs"
+	printf 'Готово: приложение снова запущено\n'
+}
+
 # backup_data — копия базы и постоянной папки в хранилище. Не снялась папка — команда закончится ошибкой, хотя база уже
 # выгружена: по составу копии дашборд это увидит и базу сохранит, а дашборд, который о составе не знает, не примет её
 # за полную копию. Копировать нечего — файлов в хранилище не появится.
@@ -394,7 +529,7 @@ backup_data() {
 }
 
 backup_db() {
-	{ save_part db.sql.gz dump_db && put "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || return 0
+	{ save_part db.sql.gz dump_db && upload "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || return 0
 	part_done "$WORK/db.sql.gz"
 	ok "база: $(du -h "$WORK/db.sql.gz" | cut -f1) в сжатом виде"
 }
@@ -418,7 +553,7 @@ backup_dir() {
 		part_lost no_space "на сервере не хватило места: свободно $(free_mb)" "$(no_room_text "чтобы собрать копию постоянной папки")"
 	elif ((rc)); then
 		part_lost failed "папку не удалось упаковать" "постоянная папка не скопировалась — причина выше"
-	elif put "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"; then
+	elif upload "$WORK/data.tar.gz" "$AIRLOK_DATA_URL"; then
 		part_done "$WORK/data.tar.gz"
 		ok "постоянная папка: $(du -h "$WORK/data.tar.gz" | cut -f1) в сжатом виде"
 	fi
@@ -433,11 +568,16 @@ on_exit() {
 	trap '' TERM INT HUP
 	part_cut
 	if [[ -e $UNFINISHED_DIR/$NAME ]]; then
-		[[ $(unfinished phase) == unpacking ]] || echo "не получилось — возвращаем приложение в работу"
+		[[ $(unfinished phase) =~ ^(unpacking|replaced)$ ]] || echo "не получилось — возвращаем приложение в работу"
 		settle || echo "приложение не вернулось в работу: служба airlok-recover@${NAME} попробует ещё раз"
 	else
 		clean_work
 		app_rm "$STAGE"
+	fi
+	# Данные уже заменены, и «не получилось» было бы неправдой: оборвалась только проверка сайта.
+	if ((rc)) && [[ -n $REPLACED ]]; then
+		printf 'Готово: %s, но проверить, работает ли с ними приложение, не успели. Откройте его и посмотрите%s\n' "$SAYS" "${SAID:+; ${SAID}}"
+		rc=0
 	fi
 	exit "$rc"
 }
@@ -445,7 +585,11 @@ on_exit() {
 # recover — её зовут служба airlok-recover@ИМЯ и app_lock, если под замком осталась незаконченная работа.
 recover() {
 	app_lock "$NAME" recover 7200 || die "замок приложения ${NAME} занят больше двух часов"
-	[[ -e $UNFINISHED_DIR/$NAME ]] || return 0
+	if [[ ! -e $UNFINISHED_DIR/$NAME ]]; then
+		# Замок у нас, значит, скачанное и распакованное здесь уже никому не нужно.
+		clean_work
+		return 0
+	fi
 	step "Возвращаем ${NAME} в работу после обрыва"
 	settle || die "приложение ${NAME} не вернулось в работу: docker compose -f ${APP_DIR}/compose.yml logs app"
 	ok "готово"
@@ -463,7 +607,7 @@ recover_all() {
 main() {
 	need_root
 	local op=${1:-}
-	NAME=${2:-}
+	NAME=${2:-} REPLACED="" SAYS="" SAID=""
 	if [[ $op == recover && $NAME == _all ]]; then
 		recover_all
 		return
@@ -478,7 +622,6 @@ main() {
 		return
 	fi
 	[[ -f $APP_DIR/compose.yml ]] || die "приложение ${NAME} на этом сервере ещё не публиковали"
-	[[ $op == resume || ! -f $APP_DIR/shared/parts.json ]] || die "$PARTS_NO_COPY"
 	# Копия в хранилище для остальных — обычная копия: публикация её подождёт.
 	local who=data
 	[[ $op != backup ]] || who=copy
@@ -488,19 +631,32 @@ main() {
 	install -d -m 700 "$WORK"
 	# Прежние версии складывали части прямо сюда, и после kill -9 они оставались.
 	find /var/lib/airlok/move -maxdepth 1 -type f -name '*.gz' -mmin +1440 -delete
+	if has_parts; then
+		volumes_open
+		case $op in
+		export) export_volumes ;;
+		import | restore) load_volumes "$op" ;;
+		backup) backup_volumes ;;
+		restore-local) restore_local "${3:-}" ;;
+		undo)
+			volumes_undo
+			volumes_result
+			;;
+		*) resume_app ;;
+		esac
+		return
+	fi
 	case $op in
 	export) export_data ;;
 	import) import_data ;;
-	resume)
-		start_app || die "приложение не запустилось: docker compose -f ${APP_DIR}/compose.yml logs"
-		printf 'Готово: приложение снова запущено\n'
-		;;
+	resume) resume_app ;;
+	restore-local | undo) die "из копии на сервере Airlok пока восстанавливает только приложения из compose" ;;
 	backup) backup_data ;;
 	restore)
 		[[ -n ${AIRLOK_DB_URL:-}${AIRLOK_DATA_URL:-} ]] || die "нет ссылки на копию"
 		AIRLOK_FILES_URL="" import_data "данные восстановлены из копии, приложение запущено"
 		;;
-	*) die "app-data.sh export|import|resume|backup|restore|recover ИМЯ" ;;
+	*) die "app-data.sh export|import|resume|backup|restore|restore-local|undo|recover ИМЯ" ;;
 	esac
 }
 

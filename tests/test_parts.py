@@ -1,5 +1,6 @@
 """Приложение из compose целиком: parts.py (данные) и parts.sh (публикация, откат, перезапуск) с поддельным Docker."""
 import copy
+import gzip
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import dockerfile  # noqa: E402
 import manifest  # noqa: E402
 import parts  # noqa: E402
 import secretmask  # noqa: E402
+import volumes  # noqa: E402
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
 COMPOSE = {"services": {
@@ -99,9 +101,10 @@ class PartsTest(Data):
     def test_ready_images(self):
         plan = self.plan({"services": {"web": {"image": "nginx:latest", "ports": ["80:80"]}, "db": {"image": "mysql"}, "old": {"image": "postgres:16"}}})
         before = {"services": {name: {"built": False, "source": source, "image": source + "@old"} for name, source in (("web", "nginx:latest"), ("db", "mysql"), ("old", "postgres:16"))}}
-        self.assertEqual(parts.ready(plan, before, {}), [("nginx:latest", "nginx:latest@old", 0), ("mysql", "mysql@old", 1), ("postgres:16", "postgres:16@old", 0)])
+        self.assertEqual(parts.ready(plan, before, {}), [("nginx:latest", "nginx:latest@old", 0), ("mysql", "mysql@old", 1), ("postgres:16", "postgres:16@old", 3)],
+                         "как у docker compose: образ базы сам не обновляется, пока его имя не сменят")
         back = {"services": {name: {**s, "image": s["source"] + "@first"} for name, s in before["services"].items()}}
-        self.assertEqual(parts.ready(plan, before, back), [("nginx:latest", "nginx:latest@first", 2), ("mysql", "mysql@old", 1), ("postgres:16", "postgres:16@old", 0)], "базу назад не возвращаем")
+        self.assertEqual(parts.ready(plan, before, back), [("nginx:latest", "nginx:latest@first", 2), ("mysql", "mysql@old", 1), ("postgres:16", "postgres:16@old", 3)], "базу назад не возвращаем")
         self.assertEqual(parts.ready(plan, {}, {}), [("nginx:latest", "", 0), ("mysql", "", 0), ("postgres:16", "", 0)])
 
     def test_database_without_version(self):
@@ -113,7 +116,8 @@ class PartsTest(Data):
         ours, saved = self.render(COMPOSE, before={"volumes": ["old_data", "pg"]})
         self.assertEqual((saved["release"], saved["site"], saved["owners"]), ("r2_7", {"service": "web", "port": 8080}, {"dir-data": "app", "pg": "image"}))
         self.assertEqual(saved["volumes"], ["dir-data", "old_data", "pg"], "том службы, которой больше нет, остаётся за приложением")
-        self.assertEqual(saved["services"]["db"], {"built": False, "source": "postgres:16", "image": "postgres@sha256:" + "a" * 64, "once": False, "store": True})
+        self.assertEqual(saved["services"]["db"], {"built": False, "source": "postgres:16", "base": "", "image": "postgres@sha256:" + "a" * 64, "once": False, "store": True})
+        self.assertEqual((saved["stores"], saved["uses"]), (["pg"], {"dir-data": ["web"], "pg": ["db"]}))
         self.assertEqual(ours["services"]["db"]["image"], "postgres@sha256:" + "a" * 64, "откат вернёт ровно тот же образ")
         self.assertEqual(os.stat(os.path.join(self.work, "compose.yml")).st_mode & 0o777, 0o600)
 
@@ -200,6 +204,20 @@ class PartsTest(Data):
         self.assertEqual(parts.bases(saved("redis:7.2"), saved("redis:8")), [("db", "redis:7.2", "redis:8")])
         self.assertEqual(parts.bases(saved("redis:8"), saved("redis:8")), [])
         self.assertEqual(parts.bases({}, saved("redis:8")), [])
+
+    def test_other_image_of_a_database(self):
+        """Имя в compose прежнее, а образ другой; базу собирают сами; службу переименовали — файлы всё равно откроет другая версия."""
+        def saved(name="db", source="mysql:9", image="mysql@sha256:1", base="", store=True):
+            return {"services": {name: {"source": source, "image": image, "base": base, "built": not source, "store": store}}, "uses": {"pg": [name]}, "volumes": ["pg"]}
+
+        own = {"source": "", "image": "airlok-shop:1.db", "base": "postgres:16"}
+        for was, now, want in (
+                (saved(), saved(image="mysql@sha256:2"), [("db", "mysql:9", "mysql:9")]), (saved(), saved(), []),
+                (saved(), saved("mysql"), []), (saved(source="mysql:8"), saved("mysql"), [("mysql", "mysql:8", "mysql:9")]),
+                (saved(**own), saved(**{**own, "image": "airlok-shop:2.db"}), []), (saved(**own), saved(**{**own, "base": "postgres:17"}), [("db", "postgres:16", "postgres:17")]),
+                (saved(source="postgres:16"), saved(**own), []), (saved(source="nginx:1", store=False), saved(source="nginx:2", store=False), [])):
+            with self.subTest(was=was, now=now):
+                self.assertEqual(parts.bases(was, now), want)
 
     def test_where_the_site_sends(self):
         plan = self.plan({"services": {"web": {"build": ".", "ports": ["80:80"], "environment": {"APP_URL": "http://localhost:3000", "API": "http://api:5000/v1"}}, "api": {"build": "."}}})
@@ -424,10 +442,10 @@ class ModeTest(unittest.TestCase):
         """В папке с данными появился файл с кодом: приложение остаётся на своём томе."""
         with tempfile.TemporaryDirectory() as folder:
             parts.save(json.dumps({"volumes": ["dir-data"]}), folder, "parts.json")
-            os.environ["AIRLOK_PARTS_FILE"] = os.path.join(folder, "parts.json")
-            self.addCleanup(os.environ.pop, "AIRLOK_PARTS_FILE", None)
+            os.environ["AIRLOK_KNOWN_PARTS"] = os.path.join(folder, "parts.json")
+            self.addCleanup(os.environ.pop, "AIRLOK_KNOWN_PARTS", None)
             self.assertEqual(manifest.kept_volumes(), ["dir-data"])
-            os.environ["AIRLOK_PARTS_FILE"] = os.path.join(folder, "none.json")
+            os.environ["AIRLOK_KNOWN_PARTS"] = os.path.join(folder, "none.json")
             self.assertEqual(manifest.kept_volumes(), [])
 
     def settings(self, compose, data=None, built="", **files):
@@ -554,7 +572,7 @@ elif args[:2] == ["image", "rm"] and os.path.exists(path("images", image)):
     for n in [n for n in os.listdir(path("images")) if "@" in last and read("images", n) == read("images", image)] or [image]: os.remove(path("images", n))
 elif args[:2] == ["rm", "-f"]:
     for name in args[2:]: os.path.exists(path("svc", name.removeprefix("shop_"))) and os.remove(path("svc", name.removeprefix("shop_")))
-elif args[0] == "ps": sys.stdout.write(read("foreign") if "--format" in args else "")
+elif args[0] == "ps": sys.stdout.write(read("foreign") if "--format" in args else "cid-db\\n" if "health=unhealthy" in args and read("rested") else "")
 elif args[:2] == ["volume", "create"]:
     os.makedirs(path("volumes", last))
     if "airlok.fresh=1" in args: write("", "fresh", last)
@@ -566,6 +584,7 @@ elif args[:2] == ["volume", "rm"]:
     for name in args[2:]: shutil.rmtree(path("volumes", name), ignore_errors=True)
 elif args[:2] == ["volume", "ls"]: sys.stdout.write("".join(n + "\n" for n in os.listdir(path("volumes")) if os.path.exists(path("fresh", n)) or "--filter" not in args))
 elif args[0] == "create": sys.exit(0 if "-v" in args else 1)
+elif args[0] == "inspect" and "FailingStreak" in " ".join(args): print("db " + read("rested"))
 elif args[0] == "inspect" and "-f" in args: print("172.18.0.2 ")
 elif args[0] == "inspect": print(json.dumps([service(cid) for cid in args[1:]]))
 elif args[0] == "compose":
@@ -584,6 +603,8 @@ elif args[0] == "compose":
         for s in ours["services"].values():
             if not os.path.exists(path("images", s["image"].replace("/", "_"))): sys.exit("No such image: " + s["image"])
         write(open(file, encoding="utf-8").read(), f"up.{len([n for n in os.listdir(F) if n.startswith('up.')]) + 1}")
+        if read("rested") and any(d["condition"] == "service_healthy" for s in ours["services"].values() for d in s.get("depends_on", {}).values()):
+            sys.exit("dependency failed to start: container shop_db is unhealthy")
         for name in running:
             if name not in ours["services"] and "--remove-orphans" in args: os.remove(path("svc", name))
         for name in names or ours["services"]:
@@ -605,6 +626,7 @@ APPS_ROOT=$T/apps APP_DIR=$T/apps/shop BASE_STAMPS=$T/stamps JOBS_DIR=$T/jobs PA
 APP_NAME=shop APP_USER=root APP_DOMAIN= PUBLISH_UNIT=airlok-publish-shop STARTED=0 RELEASE="" INTERRUPTED=0 BUILD_USER=root
 notify() { :; }; report_deploy() { echo "итог: $5 $7"; }; build_limits() { :; }; build_slice() { :; }; slice_cleanup() { :; }; docker_cache() { :; }; heap_works() { :; }
 build_image() { printf '%s\n' "$DOCKER_FILE $RUN_IMAGE ${PART_ARGS[*]@Q}" >>"$FAKE/builds"; grep -qs broken "$RELEASE/Dockerfile" && return 1; : >"$FAKE/images/$RUN_IMAGE"; }
+[[ $STUBS == *RECIPES_DIR=* ]] || parts_copy() { COPY=""; }
 eval "$STUBS"
 AIRLOK_BUILT_AS=$(built_as); export AIRLOK_BUILT_AS
 parts_work; load_manifest "$T/src"; APP_NAME=shop
@@ -698,6 +720,123 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(self.read("fake/volumes/shop_dir-data/seed.txt"), "изменил человек")
         self.assertFalse([name for name in os.listdir(self.t) if name.startswith("airlok-parts")], "папка со значениями переменных удалена")
 
+    def copies(self, backup, data="exit 1"):
+        """Рецепты с поддельными копией и восстановлением: их проверяет tests.test_volumes."""
+        folder = os.path.join(self.t, "recipes")
+        os.makedirs(folder, exist_ok=True)
+        for name in os.listdir(RECIPES):
+            if not os.path.lexists(os.path.join(folder, name)) and name not in ("app-backup.sh", "app-data.sh"):
+                os.symlink(os.path.abspath(os.path.join(RECIPES, name)), os.path.join(folder, name))
+        for name, body in (("app-backup.sh", backup), ("app-data.sh", data)):
+            self.write(f"recipes/{name}", f'#!/bin/bash\necho "{name} $*" >>"$T/copies"\n{body}\n')
+            os.chmod(os.path.join(folder, name), 0o755)
+        return f"RECIPES_DIR={folder}"
+
+    def test_base_after_the_pause(self):
+        """Копия поставила базу на паузу, и Docker назвал её нездоровой до следующей проверки: ждать её сайту незачем. Настоящий сбой — другое дело."""
+        document = copy.deepcopy(COMPOSE)
+        document["services"]["db"]["healthcheck"] = {"test": "true", "interval": "5m"}
+        document["services"]["web"]["depends_on"] = {"db": {"condition": "service_healthy"}}
+        self.compose(document)
+        self.publish("r1")
+        self.write("fake/rested", "0")
+        self.publish("r2")
+        self.works_on("r2")
+        self.assertIn('"service_healthy"', self.read("apps/shop/compose.yml"), "на диске всё как у автора")
+        self.write("fake/rested", "4")
+        self.assertIn("container shop_db is unhealthy", self.publish("r3", 1))
+
+    def copied(self, volume="pg"):
+        """Поддельная копия перед публикацией: before-deploy/1, 2 и так далее, с описью одного тома."""
+        about = volumes.about(os.path.join(self.app, "shared"), "shop", os.path.join(self.t, "fake/volumes"),
+                              {"volumes": [{"dir": f"shop_{volume}/_data", "part": "db"}], "missed": []}, "db", "1", False)
+        with open(os.path.join(self.t, "copy.tar.gz"), "wb") as f:
+            f.write(gzip.compress(volumes.head(about) + bytes(1024)))
+        return """n=$(($(cat "$T/n" 2>/dev/null || echo 0) + 1)); echo $n >"$T/n"; dir=$T/apps/shop/shared/backups/before-deploy; mkdir -p "$dir"
+cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\\n' $n >"$AIRLOK_COPY_OUT\""""
+
+    def test_data_stay_when_only_the_site_is_silent(self):
+        """Прежняя база работает, а сайт встаёт долго: записанное во время публикации терять не за что."""
+        self.publish("r1")
+        self.new_base()
+        self.write("fake/bad", "web r2\n")
+        silent = "parts_proven() { return 0; }; parts_answers() { BACK_TROUBLE='после возврата не отвечает'; return 1; }"
+        out = self.publish("r2", 1, STUBS=self.copies(self.copied()) + "\n" + silent)
+        self.assertIn("а предыдущая (r1) после возврата не отвечает. Её база работает, данные на месте", out)
+        self.assertNotIn("backup restore", out, "данные целы, а совет вернуть копию стёр бы новые записи")
+        self.assertNotIn("restore-local", self.read("copies"))
+        self.write("fake/bad", "web r3\n")
+        out = self.publish("r3", 1, STUBS=self.copies(self.copied()) + "\nparts_proven() { WHY='базы не запустились'; return 2; }")
+        self.assertIn("(r1) после возврата работает не вся: базы не запустились. Файлы базы новая версия могла перевести", out)
+        self.assertNotIn("restore-local", self.read("copies"), "ещё запускается — не значит, что не открыла")
+
+    def test_new_base_after_a_cut_publication(self):
+        """Базу перевела оборванная публикация. Следующая неудачная возвращает копию, снятую до неё, а не свою: в своей файлы уже новые."""
+        self.publish("r1")
+        self.new_base()
+        self.publish("r2", -9, STUBS=self.copies(self.copied()) + "\nparts_wait() { kill -9 $$; }")
+        self.write("fake/bad", "web r3\n")
+        fell = "parts_proven() { WHY='база не открыла эти файлы'; return 1; }"
+        out = self.publish("r3", 1, STUBS=self.copies(self.copied(), "exit 0") + "\n" + fell)
+        self.assertIn("у базы db новый образ: был postgres:16, теперь postgres:99", out)
+        self.assertIn("app-data.sh restore-local shop before-deploy/1\n", self.read("copies"))
+        self.assertNotIn("before-deploy/2\n", self.read("copies"))
+        self.works_on("r1")
+
+    def test_restart_after_a_cut_publication_with_a_new_base(self):
+        """Прежний образ не открыл бы файлы, которые успел перевести новый: отказ ничего не портит, а перезапуск оставил бы приложение без базы."""
+        self.publish("r1")
+        self.new_base()
+        self.publish("r2", -9, STUBS=self.copies(self.copied()) + "\nparts_wait() { kill -9 $$; }")
+        self.write("apps/shop/shared/port", "3100")
+        before = self.read("apps/shop/compose.yml")
+        self.assertIn("Опубликуйте приложение снова", self.run_sh(RESTART, 1))
+        self.assertEqual(self.read("apps/shop/compose.yml"), before)
+        self.assertIn("postgres@", self.read("apps/shop/shared/parts.json"))
+        self.publish("r3", STUBS=self.copies(self.copied()))
+        self.works_on("r3")
+        self.run_sh(RESTART)
+
+    def new_base(self):
+        document = copy.deepcopy(COMPOSE)
+        document["services"]["db"]["image"] = "postgres:99"
+        self.compose(document)
+
+    def test_copy_before_new_version(self):
+        self.publish("r1", STUBS=self.copies("exit 1"))
+        self.assertFalse(os.path.exists(os.path.join(self.t, "copies")), "у первой публикации копировать нечего")
+        failed = self.copies('echo "  Ошибка: на диске нет места" >&2; exit 1')
+        self.assertIn("копия данных перед публикацией не снялась: на диске нет места", self.publish("r2", STUBS=failed))
+        self.works_on("r2")
+        self.new_base()
+        self.assertIn("Публикация остановлена, работает прежняя версия", self.publish("r3", 1, STUBS=failed))
+        self.assertIn("не удалась (она оборвалась), а у базы (db) новый образ", self.publish("r3", 1, STUBS=self.copies("kill -9 $$")))
+        partial = self.copied("dir-data") + '; echo "  в копию не вошло: pg (9 ГБ) — на сервере не хватило места"'
+        self.assertIn("в ней нет томов базы: pg. Не вошло: pg (9 ГБ) — на сервере не хватило места), а у базы", self.publish("r3", 1, STUBS=self.copies(partial)))
+        self.works_on("r2")
+        self.publish("r4", STUBS=self.copies(self.copied()))
+        self.works_on("r4")
+        self.assertFalse(os.path.exists(os.path.join(self.app, "shared/keep-copy")))
+
+    def test_data_comes_back_with_the_version(self):
+        self.publish("r1")
+        self.new_base()
+        self.write("fake/bad", "web r2\n")
+        # Сайт прежней версии отвечает сразу, а база на новых файлах падает чуть позже.
+        answers = "parts_proven() { WHY='база не открыла эти файлы'; return 1; }"
+        out = self.publish("r2", 1, STUBS=self.copies(self.copied(), 'touch "$T/restored"') + "\n" + answers)
+        self.assertIn("вернули и прежнюю версию (r1), и данные из копии", out)
+        self.assertIn("снятой 25.12.2026 в 23:29.", self.run_sh('source "$T/deploy.sh"; echo "снятой $(parts_copied_at before-deploy/20261225-232911)."'))
+        self.assertIn("app-data.sh restore-local shop before-deploy/1\n", self.read("copies"))
+        self.assertFalse(os.path.exists(os.path.join(self.app, "shared/keep-copy")), "данные прежние, и следующая попытка снимет копию заново")
+        self.works_on("r1")
+        os.unlink(os.path.join(self.t, "restored"))
+        self.write("fake/bad", "web r3\n")
+        out = self.publish("r3", 1, STUBS=self.copies(self.copied()) + "\n" + answers)
+        self.assertIn("работает не вся: база не открыла эти файлы", out)
+        self.assertIn("Данные до публикации — в копии: sudo airlokctl backup restore shop before-deploy/2", out)
+        self.assertEqual(self.read("apps/shop/shared/keep-copy"), "before-deploy/2\n", "данные вернуть не вышло, и эту копию не вытеснят следующие попытки")
+
     def test_rollback(self):
         self.publish("r1")
         for service in ("web", "worker"):
@@ -741,9 +880,11 @@ class DeployTest(unittest.TestCase):
 
     def test_registry_is_down(self):
         self.publish("r1")
-        self.write("fake/missing", "postgres:16")
-        self.assertIn("обновить не удалось, берём прежний", self.publish("r2"))
-        self.works_on("r2")
+        self.compose({**COMPOSE, "services": {**COMPOSE["services"], "proxy": {"image": "nginx:latest"}}})
+        self.publish("r2")
+        self.write("fake/missing", "nginx:latest postgres:16")
+        self.assertIn("обновить не удалось, берём прежний", self.publish("r3"))
+        self.works_on("r3")
 
     def test_new_image_under_the_same_name(self):
         """Docker забывает образ, как только его имя получил другой: откату и перезапуску нужна точная версия."""
@@ -758,8 +899,18 @@ class DeployTest(unittest.TestCase):
         for number in "34":
             self.write("fake/registry", number)
             self.publish("r" + number)
-        self.assertNotEqual(self.images()["db"], first)
-        kept = [name for name in os.listdir(os.path.join(self.t, "fake/images")) if name.startswith("postgres")]
+        self.assertEqual(self.images()["db"], first, "образ базы меняется только вместе с именем в compose")
+
+    def test_new_images_push_the_old_ones_out(self):
+        document = {**COMPOSE, "services": {**COMPOSE["services"], "proxy": {"image": "nginx:latest"}}}
+        self.compose(document)
+        self.publish("r1")
+        first = self.images()["proxy"]
+        for number in "234":
+            self.write("fake/registry", number)
+            self.publish("r" + number)
+        self.assertNotEqual(self.images()["proxy"], first)
+        kept = [name for name in os.listdir(os.path.join(self.t, "fake/images")) if name.startswith("nginx")]
         self.assertEqual(len(kept), 3, "имя и две версии: рабочая и та, к которой можно откатиться")
         self.assertNotIn(first, kept)
 
@@ -957,9 +1108,9 @@ class DeployTest(unittest.TestCase):
         self.publish("r1")
         self.compose({**COMPOSE, "services": {**COMPOSE["services"], "db": {"image": "redis:8"}}})
         self.write("fake/bad", "web :r2.\ndb redis@")
-        out = self.publish("r2", 1)
+        out = self.publish("r2", 1, STUBS="PARTS_BACK_WAIT=0")
         self.assertIn("у базы db новый образ: был redis:7, теперь redis:8", out)
-        self.assertRegex(out, r"а предыдущая \(r1\) после возврата работает не вся: служба db: .*Файлы базы \(db\) новая версия могла перевести")
+        self.assertRegex(out, r"а предыдущая \(r1\) после возврата работает не вся: служба db: ")
         self.assertIn("итог: failed", out)
         self.assertNotIn("вернули", out)
 
@@ -1185,7 +1336,7 @@ class DeployTest(unittest.TestCase):
         self.assertIn("берём образ, с которым эта версия работала", self.publish("r1"))
         self.works_on("r1")
         self.assertEqual(self.images()["proxy"], proxy)
-        self.assertNotEqual(self.images()["db"], db, "базу назад не возвращаем: её файлы уже открывал новый образ")
+        self.assertEqual(self.images()["db"], db, "образ базы не менялся: его имя в compose прежнее")
         self.write("fake/registry", "3")
         self.write("fake/bad", "web :r3.")
         self.publish("r2")

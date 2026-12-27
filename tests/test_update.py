@@ -240,6 +240,22 @@ class UpdateScriptTest(unittest.TestCase):
         self.assertEqual(self.head(), sha)
         self.assertFalse(os.path.exists(self.conf))
 
+    def test_strict_server_shows_a_long_list(self):
+        """Команда обновления — в самом конце, после списка коммитов: длинный список не должен её отрезать."""
+        base = self.commit("base")
+        self.install()
+        with open(self.policy, "w", encoding="utf-8") as f:
+            f.write("AIRLOK_MODE=strict\n")
+        for n in range(40):
+            git("commit", "-q", "--allow-empty", "-m", f"fix(agent):\n- {n} " + "изменение " * 400, cwd=self.origin)
+        out = self.run_update()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(f"update.sh --to {git('rev-parse', '--short', 'HEAD', cwd=self.origin)}", out.stdout)
+        shown = [line for line in out.stdout.splitlines() if "fix(agent)" in line]
+        self.assertEqual(len(shown), 30)
+        self.assertLess(max(map(len, shown)), 180)
+        self.assertEqual(self.head(), base)
+
     def test_bad_arguments_are_refused(self):
         base = self.commit("base")
         self.install()

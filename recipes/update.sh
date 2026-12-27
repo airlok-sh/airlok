@@ -26,7 +26,7 @@ if strict_mode && [[ -z $to ]]; then
 		echo "Строгий режим: уже последняя версия ${before}"
 		exit 0
 	fi
-	git -C "$dir" log --oneline HEAD..FETCH_HEAD | head -30
+	git -C "$dir" log -30 --format='%h %<(150,trunc)%s' HEAD..FETCH_HEAD
 	git -C "$dir" diff --stat HEAD FETCH_HEAD | tail -15
 	signature="ключи Airlok на сервере не заданы, подпись не проверяется"
 	if has_signers "$SIGNERS_CONF"; then

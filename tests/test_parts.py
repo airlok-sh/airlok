@@ -1922,7 +1922,7 @@ cp "$T/copy.tar.gz" "$dir/$n.db.tar.gz"; printf 'stamp before-deploy/%s\\ndb /x\
         """Сайт открылся на последней проверке: перезапуск удался."""
         self.publish("r1")
         self.write("apps/shop/shared/port", "3100")
-        self.one("web", STUBS='sleep() { SECONDS=$((SECONDS + 2)); }; site_answers() { LAST_HEALTH_CODE=000; echo x >>"$T/asked"; (($(wc -l <"$T/asked") > 2)); }')
+        self.one("web", STUBS='sleep() { SECONDS=$((SECONDS + 2)); }; site_answers() { LAST_HEALTH_CODE=000; ((SECONDS - since >= PARTS_WAIT)); }')
 
     def test_app_built_another_way_stays(self):
         os.makedirs(os.path.join(self.app, "shared/data"))

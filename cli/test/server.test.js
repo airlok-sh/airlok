@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
+import { deviceName } from '../src/device.js'
 import { main } from '../src/main.js'
 import { withProgress } from '../src/progress.js'
 import { defaultName, installCommand, installFailure, installInput, parseTarget, osUpdatesText, sshFailure, system } from '../src/server.js'
@@ -165,6 +166,7 @@ async function fakeDashboard(servers = [], { devices = true, installs = true } =
       return send(201, { server: s, agent_token: 'airlok_srv_secret', ...issued() })
     }
     if (devices && p === '/api/cli/v1/devices' && req.method === 'POST') {
+      if (state.takenNames?.includes(body.name)) return send(409, { error: { code: 'name_taken', message: 'x' } })
       const d = { id: `d-${body.name}`, name: body.name, public_key: body.public_key, server_ids: body.server_ids }
       state.devices.push(d)
       return send(201, d)
@@ -348,6 +350,26 @@ test('server connect works with a dashboard that has no devices yet', async (t) 
   assert.equal(await main(['server', 'connect', '1.2.3.4', '--json'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: await home() }, sys), 0)
   assert.equal(JSON.parse(io.outLines[0]).device, '')
   assert.doesNotMatch(io.errLines.join('\n'), /не добавился/)
+})
+
+test('server connect does not offer its own --name when names for this computer ran out', async (t) => {
+  for (const ownKey of [false, true]) {
+    const dash = await fakeDashboard()
+    t.after(dash.close)
+    dash.state.takenNames = [deviceName(), `${deviceName()} (2)`, `${deviceName()} (3)`]
+    const dir = await home()
+    if (ownKey) {
+      await mkdir(join(dir, '.ssh'))
+      await writeFile(join(dir, '.ssh', 'airlok_ed25519'), 'key')
+    }
+    const io = captureIO()
+    const sys = fakeSystem(dash, [{ code: 0 }, { code: 0, online: true }])
+    assert.equal(await main(['server', 'connect', '1.2.3.4', '--json'], io, { AIRLOK_URL: dash.url, AIRLOK_TOKEN: 't', HOME: dir }, sys), 0)
+    // Здесь --name — имя сервера, а второй раз эту команду не запустить: сервер уже подключён.
+    const said = io.errLines.find((l) => l.includes('не добавился'))
+    assert.doesNotMatch(said, /через --name/)
+    assert.ok(said.endsWith(`npx @airlok/cli device add --name <имя> --server "1.2.3.4" --key ${join(dir, '.ssh', ownKey ? 'airlok_ed25519.pub' : 'id_ed25519.pub')}`), said)
+  }
 })
 
 test('server connect falls back to the user keys when the Airlok key is from another server', async (t) => {

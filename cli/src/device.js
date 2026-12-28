@@ -48,7 +48,7 @@ export async function ensureDevice(api, key, name, serverIds, { autoName = false
       if (!(err instanceof ApiError)) throw err
       if (err.code === 'key_taken') break
       if (err.code === 'name_taken' && n !== names.at(-1)) continue
-      if (err.code === 'name_taken') throw new DeviceError(`Устройство «${n}» уже есть: задайте другое имя через --name.`)
+      if (err.code === 'name_taken') throw Object.assign(new DeviceError(`Устройство «${n}» уже есть: задайте другое имя через --name.`), { takenName: n })
       throw err
     }
   }

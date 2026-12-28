@@ -289,7 +289,7 @@ export async function serverCommand(api, origin, sub, rest, opts, io, home, sys 
   let keysOnly = false
   if (opts['ssh-keys-only']) keysOnly = await confirmKeysOnly(target, usedKey, port, io, sys)
   // В строгом режиме сервер принял бы это за просьбу дашборда о SSH-ключе и отказал бы или спросил человека.
-  const device = opts.strict ? '' : await connectDevice(api, server.id, usedKey, home, io, sys)
+  const device = opts.strict ? '' : await connectDevice(api, server, usedKey, home, io, sys)
 
   io.err('\nЖду, когда агент выйдет на связь…')
   const online = await waitOnline(api, server.id, sys)
@@ -425,16 +425,21 @@ async function osCommand(api, origin, action, rest, opts, io, sys) {
 
 // connectDevice заводит ключ этого компьютера устройством с доступом к новому серверу: тогда этот
 // доступ виден в дашборде и закрывается там же. Сбой здесь подключению не мешает; '' — не завелось.
-async function connectDevice(api, serverId, usedKey, home, io, sys) {
+async function connectDevice(api, server, usedKey, home, io, sys) {
+  let found
   try {
-    const found = usedKey ? { key: parsePublicKey(await sys.readFile(`${usedKey}.pub`)) } : await findPublicKey(home, sys)
+    found = usedKey ? { path: `${usedKey}.pub`, key: parsePublicKey(await sys.readFile(`${usedKey}.pub`)) } : await findPublicKey(home, sys)
     if (!found) return ''
-    const { device } = await ensureDevice(api, found.key, deviceName(), [serverId], { autoName: true })
+    const { device } = await ensureDevice(api, found.key, deviceName(), [server.id], { autoName: true })
     return device.name
   } catch (err) {
     // Дашборд ещё без устройств.
     if (err instanceof ApiError && err.status === 404) return ''
-    io.err(`Ключ этого компьютера не добавился в «Устройства»: ${err.message}`)
+    // --name этой команды — имя сервера, и второй раз её не запустить: сервер уже подключён.
+    const why = err.takenName
+      ? `устройство «${err.takenName}» уже есть. Назовите компьютер иначе: npx @airlok/cli device add --name <имя> --server "${server.name}" --key ${/\s/.test(found.path) ? `"${found.path}"` : found.path}`
+      : err.message
+    io.err(`Ключ этого компьютера не добавился в «Устройства»: ${why}`)
     return ''
   }
 }

@@ -305,6 +305,10 @@ def deployed(app):
     return os.path.isfile(os.path.join(app_dir, "compose.yml")) and os.path.islink(os.path.join(app_dir, "current"))
 
 
+def moved_out(app):
+    return os.path.exists(os.path.join(APPS_ROOT, app, "shared", "moved-out"))
+
+
 def wait_deploy(app, limit):
     """Дождаться конца идущей публикации или копии и вернуть замок приложения, None — не дождались. Во время публикации
     compose.yml уже указывает на новую версию, которая ещё может не подняться и откатиться. Замок общий: задачи одного
@@ -363,6 +367,11 @@ def run(instance, now=None):
     if not lock:
         report(app, "", started, first, [], 0, f"{label} не запущена: публикация или копия данных идёт дольше {job['timeout_min']} мин")
         return 1
+    # После переезда приложение стоит, а включённые таймеры systemd запускает снова при каждой загрузке сервера.
+    if moved_out(app):
+        lock.close()
+        print(f"{label}: запуск пропущен — приложение переехало на новое место", flush=True)
+        return 0
     # Выкатка, которой задача дождалась, могла убрать её из airlok.yml или поменять команду.
     jobs = load_jobs(app)
     if int(index) >= len(jobs) or jobs[int(index)]["name"] != job["name"]:

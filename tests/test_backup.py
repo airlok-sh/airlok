@@ -37,7 +37,7 @@ case "$*" in
 "ps -q -a"*) echo c0ffee ;;
 *"exec -T db pg_dump"*) [ -e "$FAKE/dump-fails" ] && { echo "нет связи с базой" >&2; exit 1; }
 	printf -- '-- VALUE %s\n%s' "$(cat "$FAKE/db")" "$DUMP_END" ;;
-*pg_database_size*) echo 1000 ;;
+*pg_database_size*) [ -e "$FAKE/db-down" ] && exit 1; echo 1000 ;;
 *txid_status*) [ -e "$FAKE/db-down" ] && exit 1
 	grep -qx 77 "$FAKE/committed" 2>/dev/null && echo committed || echo aborted ;;
 *"exec -T db psql"*)
@@ -642,6 +642,59 @@ class StartTest(ServerCase):
         s.write(os.path.join(s.fake, "cut"), "")
         self.assertEqual(s.run("app-data.sh", "export", "shop").returncode, 143)
         self.assertEqual((s.state, s.read(os.path.join(s.fake, "dying"))), ((WAS, []), "0"))
+
+
+class MoveTest(ServerCase):
+    """Выгрузка при переезде: что не поместится, известно до остановки приложения."""
+
+    def setUp(self):
+        super().setUp()
+        path = os.path.join(self.server.recipes, "volumes.sh")
+        source, count = re.subn(r"(?m)^SEND_MAX=.*$", "SEND_MAX=1000000", self.server.read(path))
+        self.assertEqual(count, 1)
+        self.server.write(path, source + "\n", 0o755)
+
+    def fill(self, data):
+        with open(os.path.join(self.server.data, "big"), "wb") as f:
+            f.write(data)
+
+    def refused(self, reason):
+        s = self.server
+        out = s.run("app-data.sh", "export", "shop")
+        self.failed(out, reason)
+        self.assertIn("Приложение не остановлено", out.stdout + out.stderr)
+        self.assertNotIn(" stop app", s.read(os.path.join(s.fake, "calls")))
+        self.assertEqual((s.state, os.listdir(s.store)), ((WAS, []), []))
+
+    def test_too_big(self):
+        self.fill(os.urandom(3 << 20))
+        self.refused("не переедет постоянная папка: в сжатом виде больше 5 ГБ")
+
+    def test_no_room(self):
+        self.fill(os.urandom(3 << 20))
+        self.server.write(os.path.join(self.server.fake, "free"), str(1 << 20))
+        self.refused("не хватает места на диске, чтобы выгрузить данные (постоянная папка): свободно 1 МБ")
+
+    def test_base_does_not_answer(self):
+        self.server.write(os.path.join(self.server.fake, "db-down"), "")
+        self.refused("база не ответила")
+
+    def test_big_but_compressible(self):
+        self.fill(b"a" * (3 << 20))
+        out = self.ok(self.server.run("app-data.sh", "export", "shop"))
+        self.assertIn("проверяем, поместится ли в сжатом виде: постоянная папка", out.stdout)
+        self.assertEqual(sorted(os.listdir(self.server.store)), ["data.tar.gz", "db.sql.gz"])
+
+    def test_mark_lives_until_the_app_is_back(self):
+        s, mark = self.server, os.path.join(self.server.app, "shared/moved-out")
+        self.ok(s.run("app-data.sh", "export", "shop"))
+        self.assertTrue(os.path.exists(mark), "по ней задачи не запускаются и после перезагрузки сервера")
+        self.assertEqual(s.read(os.path.join(s.fake, "app")), "stopped")
+        self.ok(s.run("app-data.sh", "resume", "shop"))
+        self.assertFalse(os.path.exists(mark))
+        s.write(os.path.join(s.fake, "no-put-data.tar.gz"), "")
+        self.failed(s.run("app-data.sh", "export", "shop"), "не удалось выгрузить data.tar.gz")
+        self.assertEqual((s.state, os.path.exists(mark)), ((WAS, []), False), "выгрузка не вышла — приложение снова здесь")
 
 
 class RestoreTest(ServerCase):

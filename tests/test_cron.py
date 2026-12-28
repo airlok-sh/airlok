@@ -253,6 +253,20 @@ class RunTest(unittest.TestCase):
             code, calls = self.run_with((0, [], 0))
         self.assertEqual((code, calls), (0, []), "публикация, которую ждали, убрала задачу")
 
+    def test_moved_out_app(self):
+        mark = os.path.join(self.server.apps, "shop", "shared", "moved-out")
+
+        def moved(app, limit):
+            with open(mark, "w", encoding="utf-8"):
+                return open(os.devnull)
+
+        with mock.patch.object(cron, "wait_deploy", moved):
+            self.assertEqual(self.run_with((0, [], 0)), (0, []), "приложение переехало, пока задача ждала")
+        self.assertEqual(self.run_with((0, [], 0)), (0, []), "таймер ожил после перезагрузки сервера")
+        self.assertEqual(self.spooled, [], "раз в минуту писать об этом в логи приложения незачем")
+        os.unlink(mark)
+        self.assertEqual(len(self.run_with((0, [], 0))[1]), 1)
+
     def test_removed_job_and_bad_instance(self):
         self.server.jobs("shop", [])
         code, calls = self.run_with((0, [], 0))

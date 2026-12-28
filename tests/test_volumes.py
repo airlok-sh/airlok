@@ -1232,6 +1232,21 @@ class RestoreTest(RecipeCase):
         self.assertIn("Готово: данные перенесены, приложение работает", self.ok(s.run("app-data.sh", "import", "shop", AIRLOK_VOLUMES="1")).stdout)
         self.quiet(["прежнее", "прежнее"])
 
+    def test_too_big_to_move(self):
+        """Больше предела хранилища: узнаём это, пока службы работают."""
+        s = self.server
+        path = os.path.join(s.recipes, "volumes.sh")
+        s.write(path, re.sub(r"(?m)^SEND_MAX=.*$", "SEND_MAX=1000000", s.whole(path)), 0o755)
+        big = os.path.join(s.volumes, "shop_files/_data/big")
+        with open(big, "wb") as f:
+            f.write(os.urandom(3 << 20))
+        self.failed(s.run("app-data.sh", "export", "shop", AIRLOK_VOLUMES="1"), "не переедет часть данных, кроме баз: в сжатом виде больше 5 ГБ")
+        self.assertEqual((s.docker(), [c for c in s.calls("compose") if " stop" in c]), (self.running, []))
+        self.assertFalse(os.path.exists(os.path.join(s.shared, "moved-out")))
+        with open(big, "wb") as f:
+            f.write(b"a" * (3 << 20))
+        self.ok(s.run("app-data.sh", "export", "shop", AIRLOK_VOLUMES="1"))
+
     def test_stopped_anywhere(self):
         """Обрыв на любой команде замены: после recover данные либо целиком прежние, либо целиком новые, и службы работают."""
         def attempt(op, sig, at):

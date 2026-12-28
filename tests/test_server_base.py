@@ -636,11 +636,16 @@ LISTEN 0 4096 [::ffff:127.0.0.1]:6379 *:*
 LISTEN 0 4096 *:8443 *:*
 LISTEN 0 4096 [::]:22 [::]:*
 LISTEN 0 4096 203.0.113.5:2053 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:5355 0.0.0.0:*
+LISTEN 0 4096 [::]:5355 [::]:*
 """
 SS_UDP = """UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*
 UNCONN 0 0 127.0.0.54:53 0.0.0.0:*
 UNCONN 0 0 [fe80::1%eth0]:546 [::]:*
 UNCONN 0 0 [::]:51820 [::]:*
+UNCONN 0 0 0.0.0.0:5355 0.0.0.0:*
+UNCONN 0 0 203.0.113.5%eth0:68 0.0.0.0:*
+UNCONN 0 0 0.0.0.0:5353 0.0.0.0:*
 """
 
 
@@ -650,9 +655,12 @@ class PortsTest(unittest.TestCase):
         self.assertEqual(serverbase.ssh_ports(sshd, "[::]:2222 (Stream) 0.0.0.0:2022 (Stream)"), [22, 2022, 2200, 2222])
         self.assertEqual(serverbase.ssh_ports("", ""), [22], "без sshd -T не закрываем стандартный порт")
 
-    def test_listening_ports_skip_localhost(self):
+    def test_listening_ports_skip_localhost_and_system_services(self):
+        """5355 на чистой Debian 13 слушает systemd-resolved, 68 — получатель адреса по DHCP: снаружи они не нужны никому."""
         self.assertEqual(serverbase.listening_ports(SS_TCP, SS_UDP),
                          ["22/tcp", "80/tcp", "2053/tcp", "8443/tcp", "51820/udp"])
+        self.assertEqual(serverbase.listening_ports("LISTEN 0 5 0.0.0.0:68 0.0.0.0:*\n", "UNCONN 0 0 0.0.0.0:53 0.0.0.0:*\n"), ["53/udp", "68/tcp"],
+                         "программы человека на тех же номерах остаются")
 
 
 class FirewallTest(AptCase):

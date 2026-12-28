@@ -4,7 +4,7 @@
   serverbase.py daemon-json ФАЙЛ [--dockerd-flags ФЛАГИ] [--swarm] [--no-new-privileges]
       дописать в настройки Docker ротацию логов и live-restore, не трогая заданное человеком
   serverbase.py firewall-ports [--listening]
-      порты SSH, 80 и 443, а с --listening ещё все, что слушают не только на localhost
+      порты SSH, 80 и 443, а с --listening ещё все, что слушают не только на localhost, кроме служебных портов системы
   serverbase.py nginx-has ДИРЕКТИВА
       есть ли директива на уровне http в чужих файлах; nginx-has, nginx-reads и nginx-includes читают вывод nginx -T из
       stdin и выходят с кодом 0, если да, 10 — если нет
@@ -287,8 +287,13 @@ def is_local(host):
     return ip.is_loopback or ip.is_link_local
 
 
+# Их слушает сама система, а не программа человека: получатель адреса по DHCP и поиск имён в локальной сети (на чистой Debian 13
+# открыт LLMNR, 5355). Отвечать на это интернету незачем, а DHCP и mDNS в своей сети ufw пропускает и сам.
+SYSTEM_PORTS = {(68, "udp"), (546, "udp"), (5353, "udp"), (5355, "tcp"), (5355, "udp")}
+
+
 def listening_ports(tcp, udp):
-    """Порты из ss -H -tln и ss -H -uln, кроме тех, что слушают только на localhost."""
+    """Порты из ss -H -tln и ss -H -uln, кроме тех, что слушают только на localhost, и служебных портов системы."""
     ports = set()
     for proto, text in (("tcp", tcp), ("udp", udp)):
         for line in text.splitlines():
@@ -298,7 +303,7 @@ def listening_ports(tcp, udp):
             host, _, port = cols[3].rpartition(":")
             if port.isdigit() and not is_local(host):
                 ports.add((int(port), proto))
-    return [f"{port}/{proto}" for port, proto in sorted(ports)]
+    return [f"{port}/{proto}" for port, proto in sorted(ports - SYSTEM_PORTS)]
 
 
 def run(*cmd):

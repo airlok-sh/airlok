@@ -31,7 +31,7 @@
 # просить человека открыть второе окно не нужно. Переменная, а не опция: старый install.sh её
 # просто не заметит, а неизвестную опцию отверг бы.
 # AIRLOK_INSTALL_ID — номер попытки из команды дашборда: с ним в дашборд уходит ход установки (report_start), без него
-# ничего не отправляется. AIRLOK_TELEMETRY=off — не отправлять и с ним.
+# ничего не отправляется. По нему же дашборд узнаёт токен другого сервера. AIRLOK_TELEMETRY=off — не отправлять и с ним.
 
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
@@ -78,11 +78,14 @@ die_as() {
 	die "${@:2}"
 }
 
-# report_start АРГУМЕНТЫ_УСТАНОВЩИКА… — начать отправку, если команду с номером попытки дал дашборд.
+# report_start АРГУМЕНТЫ_УСТАНОВЩИКА… — начать отправку, если команду с номером попытки дал дашборд. Проверенный номер
+# остаётся в install_id: в окружение он не попадает.
+install_id=""
 report_start() {
 	local id=${AIRLOK_INSTALL_ID:-} dashboard=${1:-} strict=0 facts="" what tmp
 	unset AIRLOK_INSTALL_ID AIRLOK_INSTALL_FD
 	[[ ${AIRLOK_TELEMETRY:-on} == on && $id =~ ^[A-Z2-7]{26}$ && ${dashboard%/} =~ $DASHBOARD_RE ]] || return 0
+	install_id=$id
 	command -v curl >/dev/null || return 0
 	# До разбора опций: в строгом режиме лишнее не должно уйти и тогда, когда сама команда с ошибкой. Какой режим
 	# записан, не разбираем: файл мог быть испорчен.
@@ -368,7 +371,7 @@ installed_before() {
 }
 
 # token_ok — годится ли токен из $token; нет — причина в $token_problem и её код в $token_code. Проверяем до установки, чтобы
-# опечатка не всплыла через десять минут. Дашборд без этой ручки отвечает 404: отказ — только 401, а
+# опечатка не всплыла через десять минут. Дашборд без этой ручки отвечает 404: отказ — только 401 и 409, а
 # окончательно токен проверит notify.sh.
 token_ok() {
 	local out code attempt
@@ -386,7 +389,8 @@ token_ok() {
 	for attempt in 1 2 3; do
 		# Токен — через -K из stdin: аргументы видны в ps.
 		out=$(curl -sS --max-time 10 -o /dev/null -w '\n%{http_code}\n' -d '' -K - 2>&1 <<<"url = \"${dashboard}/install/v1/token\"
-header = \"Authorization: Bearer ${token}\"") || true
+header = \"Authorization: Bearer ${token}\"
+${install_id:+header = \"X-Airlok-Install: ${install_id}\"}") || true
 		code=$(grep -xE '[0-9]{3}' <<<"$out" | tail -1) || code=000
 		[[ $code == 000 && $attempt != 3 ]] || break
 		sleep 2
@@ -396,6 +400,11 @@ header = \"Authorization: Bearer ${token}\"") || true
 	401)
 		token_code=token_rejected
 		token_problem="дашборд не принял токен: сервер удалён или ему уже выпустили новый токен. Возьмите новый в дашборде: «Серверы» → «Что делать» → «Выпустить новую команду»"
+		return 1
+		;;
+	409)
+		token_code=token_other_server
+		token_problem="это токен другого сервера: у каждого сервера он свой. Вставьте токен, который показан вместе с этой командой, а если не сохранили его, возьмите новую команду в дашборде: «Серверы» → «Что делать» → «Выпустить новую команду»"
 		return 1
 		;;
 	204) echo "  ✓ токен принят" ;;

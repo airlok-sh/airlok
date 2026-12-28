@@ -398,26 +398,37 @@ class TokenTest(AptCase):
     """Токен проверяется до установки, а не через несколько минут."""
     GOOD = "airlok_srv_" + "a" * 43
 
-    def token(self, value, code=204, body=""):
+    def token(self, value, code=204, body="", install_id=""):
         # curl печатает код ответа по -w, а свою ошибку — в stderr.
         self.fake("curl", "cat >'%s/stdin'; %s printf '\\n%s\\n'" % (os.path.dirname(self.bin), body, code))
         script = ('set -euo pipefail; sleep() { :; }; eval "$1"; '
-                  'dashboard=https://d.ru token=$2; token_ok || die_as "$token_code" "$token_problem"')
-        return subprocess.run(["bash", "-c", script, "bash", DIE + func("token_ok", src=INSTALL_SRC), value], capture_output=True, text=True,
+                  'dashboard=https://d.ru token=$2 install_id=$3; token_ok || die_as "$token_code" "$token_problem"')
+        return subprocess.run(["bash", "-c", script, "bash", DIE + func("token_ok", src=INSTALL_SRC), value, install_id], capture_output=True, text=True,
                               env={**os.environ, **MARKS, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
     def curls(self):
         return [c for c in self.called() if c.startswith("curl")] if os.path.exists(self.calls) else []
+
+    def sent(self):
+        with open(os.path.join(os.path.dirname(self.bin), "stdin"), encoding="utf-8") as f:
+            return f.read()
 
     def test_accepted(self):
         out = self.token(self.GOOD)
         self.assertEqual((out.returncode, out.stderr), (0, ""))
         self.assertIn("токен принят", out.stdout)
         self.assertNotIn(self.GOOD, "".join(self.curls()), "токена нет в аргументах: они видны в ps")
-        with open(os.path.join(os.path.dirname(self.bin), "stdin"), encoding="utf-8") as f:
-            sent = f.read()
-        self.assertIn('url = "https://d.ru/install/v1/token"', sent)
-        self.assertIn("Authorization: Bearer " + self.GOOD, sent)
+        self.assertIn('url = "https://d.ru/install/v1/token"', self.sent())
+        self.assertIn("Authorization: Bearer " + self.GOOD, self.sent())
+        self.assertNotIn("X-Airlok-Install", self.sent())
+
+    def test_other_server(self):
+        key = "K3VQ7M2XJ5TB4ZC6WN2YRA5HDE"
+        out = self.token(self.GOOD, code=409, install_id=key)
+        self.assertEqual((out.returncode, out.stdout), (1, "fail token_other_server\n"))
+        self.assertIn("это токен другого сервера", out.stderr)
+        self.assertIn('header = "X-Airlok-Install: %s"' % key, self.sent())
+        self.assertNotIn(key, "".join(self.curls()), "номера нет в аргументах")
 
     def test_wrong_format_is_refused_without_network(self):
         for bad in ("", "airlok_srv_short", "sudo bash -c", "ghp_" + "a" * 40, self.GOOD + '"'):

@@ -26,7 +26,7 @@ SYSTEM = {"ufw_failed", "nginx_config", "nginx_conflict", "apt_failed"}
 CONTRACT = {
     "start": {"not_root", "os_unsupported", "bad_option"},
     "preflight": {"os_version", "low_memory", "low_disk", "ports_busy", "iptables_rules"},
-    "token": {"token_empty", "token_format", "token_rejected", "dashboard_unreachable"},
+    "token": {"token_empty", "token_format", "token_rejected", "token_other_server", "dashboard_unreachable"},
     "fetch": {"apt_busy", "apt_failed", "github_unreachable", "bad_signature", "dir_not_git"},
     "packages": SETUP, "docker": SETUP,
     "firewall": SYSTEM, "nginx": SYSTEM, "certbot": SYSTEM,
@@ -64,6 +64,7 @@ class Dashboard(http.server.ThreadingHTTPServer):
 
     def __init__(self):
         self.events, self.raw, self.token_code, self.code, self.delay = [], [], 204, 204, 0
+        self.install_id = None
         super().__init__(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -81,6 +82,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.events.append(json.loads(body))
             time.sleep(self.server.delay)
             code = self.server.code
+        else:
+            self.server.install_id = self.headers.get("X-Airlok-Install")
         try:
             self.send_response(code)
             self.send_header("Content-Length", "0")
@@ -193,6 +196,7 @@ class ProgressTest(InstallCase):
         steps = ["start", "preflight", "token", "fetch", "packages", "docker", "firewall", "nginx", "certbot", "connect"]
         self.assertEqual(self.seen(), {(s, st) for s in steps for st in ("started", "done")})
         self.assertEqual(len(self.dash.events), 20)
+        self.assertEqual(self.dash.install_id, KEY)
         self.assertEqual(len({e["run"] for e in self.dash.events}), 1, "один номер на весь запуск")
         for e in self.dash.events:
             self.assertEqual({k: e[k] for k in FACTS}, {"os": "ubuntu", "os_version": "24.04", "mem_mb": 2000, "disk_mb": 20000})
@@ -314,6 +318,8 @@ class FailureTest(InstallCase):
         self.refused("token", "token_format", token="ghp_123")
         self.dash.token_code = 401
         self.refused("token", "token_rejected")
+        self.dash.token_code = 409
+        self.refused("token", "token_other_server")
 
     def test_fetch(self):
         env = {"FAKE_GIT": "no-such-git"}
@@ -450,7 +456,7 @@ class StrictTest(InstallCase):
 class OffTest(InstallCase):
     def quiet(self, *opts, **kw):
         code, out, err = self.install(*opts, **kw)
-        self.assertEqual((code, self.dash.raw), (0, []), err)
+        self.assertEqual((code, self.dash.raw, self.dash.install_id), (0, [], None), err)
         self.assertNotIn("AIRLOK_TELEMETRY", out)
 
     def test_off(self):

@@ -58,6 +58,8 @@ start_app() {
 
 free_mb() { mb "$(df -B1 --output=avail "$WORK" | tail -1)"; }
 no_room_text() { echo "не хватает места на диске, ${1}: свободно $(free_mb). Освободите место и повторите"; }
+# dir_bytes ПАПКА — сколько она занимает. Файлы работающего приложения исчезают на ходу, и du на это жалуется.
+dir_bytes() { du -sB1 "$1" 2>/dev/null | cut -f1 || true; }
 no_room() { die "$(no_room_text "$1")"; }
 
 # Ссылка уходит в curl конфигом из stdin (-K -): в аргументах её прочитал бы любой пользователь
@@ -102,6 +104,26 @@ save_part() {
 
 dump_db() { compose exec -T db pg_dump -U app --no-owner --no-privileges app; }
 
+# gz_over ПРЕДЕЛ КОМАНДА… — больше ли ПРЕДЕЛА байт её вывод в сжатом виде. Дальше предела не читает.
+gz_over() {
+	local size
+	size=$("${@:2}" 2>/dev/null | gzip -1 | head -c "$(($1 + 1))" | wc -c) || true
+	((size > $1))
+}
+
+# send_fits ЧТО РАЗМЕР КОМАНДА… — поместится ли часть переезда на диск и в хранилище: там файл до SEND_MAX. Узнать это надо,
+# пока приложение работает. Несжатое больше предела — сжимаем вхолостую.
+send_fits() {
+	local room limit
+	room=$(disk_room "$WORK")
+	limit=$((room < SEND_MAX ? room : SEND_MAX))
+	(($2 > limit)) || return 0
+	note "проверяем, поместится ли в сжатом виде: ${1}. Это несколько минут, приложение пока работает"
+	gz_over "$limit" "${@:3}" || return 0
+	((room >= SEND_MAX)) || die "$(no_room_text "чтобы выгрузить данные (${1})"). Приложение не остановлено"
+	die "не переедет ${1}: в сжатом виде больше 5 ГБ, а через Airlok столько не проходит. Приложение не остановлено"
+}
+
 # part_url ЧАСТЬ — ссылка на неё в хранилище.
 part_url() { if [[ $1 == db ]]; then echo "${AIRLOK_DB_URL:-}"; else echo "${AIRLOK_DATA_URL:-}"; fi; }
 
@@ -119,6 +141,8 @@ export_volumes() {
 	missed=$(vols missed "$PICK" db) && part=$(vols missed "$PICK" data) || die "приложение не остановлено, данные на месте"
 	missed+=${missed:+${part:+; }}$part
 	[[ -z $missed ]] || die "эти данные не переедут: ${missed}. Через Airlok проходит до 10 ГБ баз и до 10 ГБ остальных данных. Приложение не остановлено"
+	send_fits "база" "$(vols bytes "$PICK" db)" volumes_tar db 0
+	send_fits "часть данных, кроме баз" "$(vols bytes "$PICK" data)" volumes_tar data 0
 	# shellcheck disable=SC2034 # читает volumes.sh
 	OP="export" RUN=alive STAGE_DIR="" SWAP=()
 	volumes_alive
@@ -214,6 +238,13 @@ backup_volumes() {
 }
 
 export_data() {
+	local size uploads=$APP_DIR/shared/uploads loose
+	if [[ -n ${AIRLOK_DB_URL:-} ]] && has_db; then
+		size=$(compose exec -T db psql -U app -d app -tAc "SELECT pg_database_size('app')") || die "база не ответила — причина выше. Приложение не остановлено"
+		send_fits "база" "$size" dump_db
+	fi
+	[[ -z ${AIRLOK_FILES_URL:-} || ! -d $uploads ]] || send_fits "папка загрузок" "$(dir_bytes "$uploads")" pack_dir "$uploads"
+	[[ -z ${AIRLOK_DATA_URL:-} ]] || ! has_data || send_fits "постоянная папка" "$(dir_bytes "$APP_DIR/shared/data")" pack_dir "$APP_DIR/shared/data"
 	# Оборвётся — приложение запустит on_exit или служба airlok-recover: старое место не должно остаться без сайта.
 	unfinished_save phase=start
 	recover_later
@@ -222,12 +253,14 @@ export_data() {
 		step "Выгрузка базы"
 		{ save_part db.sql.gz dump_db && upload "$WORK/db.sql.gz" "$AIRLOK_DB_URL"; } || die "$LOST"
 		ok "база: $(du -h "$WORK/db.sql.gz" | cut -f1) в сжатом виде"
+		# Место нужно следующей части.
+		: >"$WORK/db.sql.gz"
 	fi
-	local uploads=$APP_DIR/shared/uploads loose
 	if [[ -n ${AIRLOK_FILES_URL:-} && -d $uploads ]]; then
 		step "Выгрузка загрузок"
 		{ save_part files.tar.gz pack_dir "$uploads" && upload "$WORK/files.tar.gz" "$AIRLOK_FILES_URL"; } || die "$LOST"
 		ok "загрузки: $(du -h "$WORK/files.tar.gz" | cut -f1) в сжатом виде"
+		: >"$WORK/files.tar.gz"
 	fi
 	if [[ -n ${AIRLOK_DATA_URL:-} ]] && has_data; then
 		step "Выгрузка постоянной папки"
@@ -236,6 +269,7 @@ export_data() {
 	fi
 	loose=$(own_mounts | paste -sd ' ' -) || loose=""
 	[[ -z $loose ]] || note "внимание: приложение хранит файлы и в томах Docker (${loose}). Они не выгружены и остаются на этом сервере"
+	: >"$APP_DIR/shared/moved-out" || die "не удалось записать, что приложение переехало"
 	unfinished_done
 	printf 'Готово: данные выгружены, приложение остановлено — дальше оно работает на новом месте\n'
 }

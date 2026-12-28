@@ -758,6 +758,8 @@ def main(argv):
             for v in load(args[0])["volumes"]:
                 if v["part"] == args[1]:
                     print(v["dir"])
+        elif op == "bytes" and len(args) == 2:
+            print(sum(v["bytes"] for v in load(args[0])["volumes"] if v["part"] == args[1]))
         elif op == "seal" and len(args) == 5:
             with open(args[2], "rb") as f, open(args[4], encoding="utf-8", errors="replace") as log:
                 save(seal(load(args[0]), args[1], f, args[3], log.read()), args[0])

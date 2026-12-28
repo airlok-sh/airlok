@@ -787,9 +787,11 @@ load_manifest() {
 stop_cron() { systemctl stop "airlok-cron@${1}_*.timer" "airlok-cron@${1}_*.service" 2>/dev/null || true; }
 
 # start_cron_timers ИМЯ — снова запустить включённые задачи по расписанию приложения, которые
-# остановил перенос данных. Без задач systemctl отвечает ошибкой — это не сбой.
+# остановил перенос данных. Без задач systemctl отвечает ошибкой — это не сбой. Отметку о переезде
+# снимаем: с ней задачи не выполняются.
 start_cron_timers() {
 	local timers
+	rm -f "$APPS_ROOT/$1/shared/moved-out"
 	timers=$(systemctl list-unit-files "airlok-cron@${1}_*.timer" --state=enabled --no-legend 2>/dev/null | awk '{print $1}') || true
 	[[ -z $timers ]] || echo "$timers" | xargs systemctl start
 }

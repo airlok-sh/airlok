@@ -1811,6 +1811,8 @@ release_command() {
 # задачи выключаются. Версия уже работает, поэтому неудача здесь выкатку не роняет.
 cron_setup() {
 	local n
+	# С отметкой о переезде задачи не выполняются, а приложение здесь снова работает.
+	rm -f "$APP_DIR/shared/moved-out"
 	printf '%s\n' "$CRON_JOBS" | write_if_changed "$APP_DIR/shared/cron.json" 0600 || true
 	if ! n=$(python3 "$RECIPES_DIR/cron.py" sync "$APP_NAME"); then
 		note "задачи по расписанию не настроены — причина выше, опубликуйте приложение снова"

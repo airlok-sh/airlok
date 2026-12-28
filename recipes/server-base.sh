@@ -363,7 +363,7 @@ swap() {
 	ok "создан swap 2 ГБ"
 }
 
-make_swap() { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap -q /swapfile && swapon /swapfile; }
+make_swap() { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile; }
 
 # docker_daemon дописывает в daemon.json ротацию логов и live-restore, только если их не задали
 # сами: data-root, зеркала и прочие ключи человека остаются. Битый файл не трогаем.

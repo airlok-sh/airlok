@@ -776,14 +776,17 @@ class SwapTest(AptCase):
             open(self.file, "w").close()
         self.fake("awk", '[[ $1 == *MemTotal* ]] && echo 1000 || echo 0')
         self.fake("fallocate", 'touch "$3"')
-        self.fake("mkswap", "exit 0")
+        # mkswap из Ubuntu 22.04 (util-linux 2.37) не знает -q и останавливается.
+        self.fake("mkswap", "[[ $1 != -* ]] || { echo \"mkswap: invalid option -- '${1#-}'\" >&2; exit 1; }; echo 'Setting up swapspace version 1'")
         self.fake("swapon", swapon)
         funcs = func("swap", "make_swap").replace("/etc/fstab", self.fstab).replace(" /swapfile", " " + self.file)
         return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; swap; echo дальше', "bash", LIB, funcs], capture_output=True, text=True,
                               env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
 
     def test_created(self):
-        self.assertIn("создан swap", self.swap().stdout)
+        out = self.swap().stdout
+        self.assertIn("создан swap", out)
+        self.assertNotIn("Setting up", out)
         with open(self.fstab) as f:
             self.assertIn("none swap sw 0 0", f.read())
 

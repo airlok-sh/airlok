@@ -498,6 +498,42 @@ class FirewallTest(AptCase):
         self.assertIn("FIREWALL=off\n", self.state())
 
 
+class SwapTest(AptCase):
+    def swap(self, swapon="exit 0", existing=False):
+        root = os.path.dirname(self.bin)
+        self.file, self.fstab = os.path.join(root, "swapfile"), os.path.join(root, "fstab")
+        open(self.fstab, "w").close()
+        if existing:
+            open(self.file, "w").close()
+        self.fake("awk", '[[ $1 == *MemTotal* ]] && echo 1000 || echo 0')
+        self.fake("fallocate", 'touch "$3"')
+        # mkswap из Ubuntu 22.04 (util-linux 2.37) не знает -q и останавливается.
+        self.fake("mkswap", "[[ $1 != -* ]] || { echo \"mkswap: invalid option -- '${1#-}'\" >&2; exit 1; }; echo 'Setting up swapspace version 1'")
+        self.fake("swapon", swapon)
+        funcs = func("swap", "make_swap").replace("/etc/fstab", self.fstab).replace(" /swapfile", " " + self.file)
+        return subprocess.run(["bash", "-c", 'source "$1"; eval "$2"; swap; echo дальше', "bash", LIB, funcs], capture_output=True, text=True,
+                              env={**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"]})
+
+    def test_created(self):
+        out = self.swap().stdout
+        self.assertIn("создан swap", out)
+        self.assertNotIn("Setting up", out)
+        with open(self.fstab) as f:
+            self.assertIn("none swap sw 0 0", f.read())
+
+    def test_failure_is_a_warning(self):
+        out = self.swap("echo 'swapon: /swapfile: swapon failed: Operation not permitted' >&2; exit 255")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("swap не создался (swapon: /swapfile: swapon failed: Operation not permitted)", out.stdout)
+        self.assertTrue(out.stdout.endswith("дальше\n"))
+        self.assertFalse(os.path.exists(self.file), "2 ГБ на диске не остаются")
+        self.assertEqual(os.path.getsize(self.fstab), 0)
+
+    def test_file_that_was_there_is_not_removed(self):
+        self.swap("exit 255", existing=True)
+        self.assertTrue(os.path.exists(self.file))
+
+
 class NginxTest(AptCase):
     """web с подставным nginx: он, как настоящий, не принимает вторую server_tokens на уровне http и печатает настройки по -T."""
     NGINX = """refuse() { echo "nginx: [emerg] 51#51: $1" >&2; echo 'nginx: configuration file test failed' >&2; exit 1; }

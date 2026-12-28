@@ -250,20 +250,24 @@ EOF
 
 swap() {
 	step "Swap"
-	local mem swap
+	local mem swap out existed=0
 	mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
 	swap=$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo)
 	if ((swap > 0 || mem >= 4096)); then
 		ok "не нужен или уже есть (${swap} МБ)"
 		return
 	fi
-	fallocate -l 2G /swapfile
-	chmod 600 /swapfile
-	mkswap -q /swapfile
-	swapon /swapfile
+	[[ -e /swapfile ]] && existed=1
+	if ! out=$(make_swap 2>&1); then
+		((existed)) || rm -f /swapfile
+		note "swap не создался (${out##*$'\n'}): так бывает на OpenVZ и LXC. Сервер работает и без него, но если сборкам не хватит памяти, увеличьте её в панели хостера"
+		return
+	fi
 	grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
 	ok "создан swap 2 ГБ"
 }
+
+make_swap() { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile; }
 
 # docker_daemon дописывает в daemon.json ротацию логов и live-restore, только если их не задали
 # сами: data-root, зеркала и прочие ключи человека остаются. Битый файл не трогаем.
